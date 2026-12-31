@@ -1,0 +1,203 @@
+namespace specular_core
+
+// Modifier double-tap cadence derived from 0.5x macOS NSEvent.doubleClickInterval (500 ms),
+// 8-pt grid screen zones, and 250 ms (15-frame @ 60Hz) lock-free runloop watchdog.
+pub const TAP_HOLD_LIMIT_MS: u64 = 240
+pub const TAP_INTERVAL_LIMIT_MS: u64 = 320
+pub const CHORD_GUARD_MS: u64 = 75
+
+pub const DOCK_BAND_PT: f64 = 96.0
+pub const STASH_EDGE_PT: f64 = 8.0
+
+pub const GUARD_BYPASS_MS: u64 = 250
+pub const GUARD_EXIT_MS: u64 = 8000
+pub const GUARD_BATCH_MS: u64 = 120000
+
+@derive(Copy)
+pub struct TapDetector {
+    pub step: u32
+    pub press1_ms: u64
+    pub release1_ms: u64
+    pub press2_ms: u64
+    pub release2_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum TapStatus {
+    Waiting
+    PendingGuard
+    Fired
+    Aborted
+}
+
+@derive(Copy, Eq, Show)
+pub enum CursorRegion {
+    DesktopRegion
+    DirectoryNode
+    FileAssetNode
+    TopBarRegion
+    DockStripRegion
+    StashEdgeRegion
+    WindowFrameRegion
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceModule {
+    NoModule
+    FolderRouter
+    MediaPrivacyForge
+    SiliconPowerDrawer
+    WindowSwitcher
+    StashShelf
+    GridTiler
+}
+
+@derive(Copy, Eq, Show)
+pub enum GuardAction {
+    Nominal
+    BypassHooks
+    TerminateCleanly
+}
+
+pub fn tap_detector_new() -> TapDetector {
+    TapDetector { step: 0, press1_ms: 0, release1_ms: 0, press2_ms: 0, release2_ms: 0 }
+}
+
+pub fn tap_detector_clear(mut d: TapDetector) {
+    d.step = 0
+    d.press1_ms = 0
+    d.release1_ms = 0
+    d.press2_ms = 0
+    d.release2_ms = 0
+}
+
+pub fn tap_detector_cancel_on_key(mut d: TapDetector) {
+    if (d.step == 1 || d.step == 3) {
+        d.step = 5
+    } else {
+        tap_detector_clear(mut d)
+    }
+}
+
+// mod_kind: 0 = released, 1 = target single modifier pressed, 2 = multi-modifier chord.
+pub fn tap_detector_on_modifier(
+    mut d: TapDetector,
+    now_ms: u64,
+    mod_kind: u32,
+) -> TapStatus {
+    if (mod_kind == 2) {
+        d.step = 5
+        return .Aborted
+    }
+    if (d.step == 5) {
+        if (mod_kind == 0) {
+            tap_detector_clear(mut d)
+        }
+        return .Waiting
+    }
+    if (mod_kind == 1) {
+        if (d.step == 2 && now_ms >= d.release1_ms && (now_ms - d.release1_ms) <= TAP_INTERVAL_LIMIT_MS) {
+            d.step = 3
+            d.press2_ms = now_ms
+            return .Waiting
+        }
+        d.step = 1
+        d.press1_ms = now_ms
+        return .Waiting
+    }
+    if (d.step == 1) {
+        if (now_ms >= d.press1_ms && (now_ms - d.press1_ms) <= TAP_HOLD_LIMIT_MS) {
+            d.step = 2
+            d.release1_ms = now_ms
+            return .Waiting
+        }
+        tap_detector_clear(mut d)
+        return .Aborted
+    }
+    if (d.step == 3) {
+        if (now_ms >= d.press2_ms && (now_ms - d.press2_ms) <= TAP_HOLD_LIMIT_MS) {
+            d.step = 4
+            d.release2_ms = now_ms
+            return .PendingGuard
+        }
+        tap_detector_clear(mut d)
+        return .Aborted
+    }
+    .Waiting
+}
+
+pub fn tap_detector_check_guard(mut d: TapDetector, now_ms: u64) -> TapStatus {
+    if (d.step != 4) {
+        return .Waiting
+    }
+    if (now_ms >= d.release2_ms && (now_ms - d.release2_ms) >= CHORD_GUARD_MS) {
+        tap_detector_clear(mut d)
+        return .Fired
+    }
+    .PendingGuard
+}
+
+pub fn select_module(cursor_zone: CursorRegion, carrying_payload: u32) -> WorkspaceModule {
+    if (carrying_payload != 0) {
+        return match (cursor_zone) {
+            .DirectoryNode => .FolderRouter
+            .DockStripRegion => .WindowSwitcher
+            .StashEdgeRegion => .StashShelf
+            _ => .NoModule
+        }
+    }
+    match (cursor_zone) {
+        .DirectoryNode => .FolderRouter
+        .FileAssetNode => .MediaPrivacyForge
+        .TopBarRegion => .SiliconPowerDrawer
+        .DockStripRegion => .WindowSwitcher
+        .StashEdgeRegion => .StashShelf
+        .WindowFrameRegion => .GridTiler
+        .DesktopRegion => .NoModule
+    }
+}
+
+pub fn in_dock_band(cx: f64, cy: f64, display: BoxRect, orientation: u32) -> bool {
+    if (!box_contains(display, cx, cy)) {
+        return false
+    }
+    match (orientation) {
+        1 => (cx - display.x) <= DOCK_BAND_PT
+        2 => ((display.x + display.w) - cx) <= DOCK_BAND_PT
+        _ => (cy - display.y) <= DOCK_BAND_PT
+    }
+}
+
+pub fn hit_stash_edge(cx: f64, cy: f64, display: BoxRect, band_pt: f64) -> u32 {
+    if (!box_contains(display, cx, cy)) {
+        return 0
+    }
+    if ((cx - display.x) <= band_pt) {
+        return 1
+    }
+    if (((display.x + display.w) - cx) <= band_pt) {
+        return 2
+    }
+    0
+}
+
+// batch_active: 0 = interactive idle, 1 = media/PDF worker wait.
+pub fn check_runloop_guard(
+    last_tick_ms: u64,
+    now_ms: u64,
+    batch_active: u32,
+    consecutive_stalls: u32,
+) -> GuardAction {
+    if (now_ms <= last_tick_ms) {
+        return .Nominal
+    }
+    let lag = now_ms - last_tick_ms
+    let ceiling = if (batch_active != 0) { GUARD_BATCH_MS } else { GUARD_EXIT_MS }
+    if (lag >= ceiling && consecutive_stalls >= 2) {
+        return .TerminateCleanly
+    }
+    if (lag >= GUARD_BYPASS_MS) {
+        return .BypassHooks
+    }
+    .Nominal
+}

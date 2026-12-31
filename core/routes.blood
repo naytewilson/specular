@@ -1,0 +1,245 @@
+namespace specular_core
+
+// Power-of-two 256-entry LRU folder route cache, subsequence path scorer,
+// dash-numbered sibling collision resolver, and 32-entry Undo ring.
+pub const ROUTE_CACHE_CAP: u64 = 256
+pub const UNDO_RING_CAP: u64 = 32
+
+@derive(std.Json, Eq, Show)
+pub struct RouteEntry {
+    pub content_type: str
+    pub tag: str
+    pub target_dir: str
+    pub uses: u64
+    pub updated_sec: u64
+}
+
+@derive(std.Json)
+pub struct FolderRouteCache {
+    pub items: Vec<RouteEntry>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UndoRecord {
+    pub action: str
+    pub origin_path: str
+    pub result_path: str
+    pub timestamp_ms: u64
+}
+
+@derive(std.Json)
+pub struct UndoHistory {
+    pub items: Vec<UndoRecord>
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if (b >= 65 && b <= 90) { b + 32 } else { b }
+}
+
+priv fn is_boundary_char(b: u8) -> bool {
+    b == 32 || b == 45 || b == 95 || b == 46 || b == 47
+}
+
+pub fn score_subsequence(needle: str, target: str) -> i64 {
+    if (needle.is_empty()) {
+        return 0
+    }
+    let nlen = needle.len()
+    let tlen = target.len()
+    if (nlen > tlen) {
+        return -1
+    }
+    let ni: u64 = 0
+    let score: i64 = 0
+    let run: i64 = 0
+    for ti in 0u64..tlen {
+        if (ni < nlen) {
+            if (lower_ascii(needle.byte(ni)) == lower_ascii(target.byte(ti))) {
+                score += 12
+                if (ti == 0) {
+                    score += 24
+                } else if (is_boundary_char(target.byte(ti - 1))) {
+                    score += 16
+                }
+                run += 1
+                score += run * 5
+                ni += 1
+            } else {
+                run = 0
+                score -= 1
+            }
+        }
+    }
+    if (ni < nlen) {
+        return -1
+    }
+    if (nlen == tlen) { score + 24 } else { score }
+}
+
+pub fn top_matching_indices(needle: str, labels: [str], max_results: u64) -> Vec<u64> {
+    let hits: Vec<(i64, u64)> = []
+    for i in 0u64..labels.len {
+        let sc = score_subsequence(needle, labels[i])
+        if (sc >= 0) {
+            hits.push((sc, i))
+        }
+    }
+    hits.sort_by({ a, b =>
+        if (a.0 > b.0) { .Less } else if (a.0 < b.0) { .Greater } else if (a.1 < b.1) { .Less } else if (a.1 > b.1) { .Greater } else { .Equal }
+    })
+    let out: Vec<u64> = []
+    let n = std.num.min(max_results, hits.len())
+    for i in 0u64..n {
+        out.push(hits[i].1)
+    }
+    out
+}
+
+pub fn classify_document_tag(filename: str, preview_text: str) -> str {
+    let low_f = std.text.ascii_lower_str(filename)
+    let low_t = std.text.ascii_lower_str(preview_text)
+    if (low_f.contains(".gguf") || low_f.contains(".safetensors") || low_f.contains(".mlpackage")) {
+        return "weights"
+    }
+    if (low_f.contains("invoice") || low_t.contains("invoice")) {
+        return "billing"
+    }
+    if (low_f.contains("receipt") || low_t.contains("receipt")) {
+        return "expense"
+    }
+    if (low_f.contains("bench") || low_t.contains("throughput")) {
+        return "benchmark"
+    }
+    ""
+}
+
+pub fn route_cache_new() -> FolderRouteCache {
+    let items: Vec<RouteEntry> = []
+    FolderRouteCache { items: items }
+}
+
+pub fn record_folder_route(
+    mut cache: FolderRouteCache,
+    content_type: str,
+    tag: str,
+    target_dir: str,
+    now_sec: u64,
+) {
+    for i in 0u64..cache.items.len() {
+        if (cache.items[i].content_type == content_type
+            && cache.items[i].tag == tag
+            && cache.items[i].target_dir == target_dir) {
+            cache.items[i].uses += 1
+            cache.items[i].updated_sec = now_sec
+            return
+        }
+    }
+    if (cache.items.len() >= ROUTE_CACHE_CAP) {
+        let evict: u64 = 0
+        let lowest = cache.items[0].updated_sec + cache.items[0].uses * 1800
+        for i in 1u64..cache.items.len() {
+            let rank = cache.items[i].updated_sec + cache.items[i].uses * 1800
+            if (rank < lowest) {
+                lowest = rank
+                evict = i
+            }
+        }
+        cache.items[evict] = RouteEntry {
+            content_type: content_type.clone()
+            tag: tag.clone()
+            target_dir: target_dir.clone()
+            uses: 1
+            updated_sec: now_sec
+        }
+        return
+    }
+    cache.items.push(RouteEntry {
+        content_type: content_type.clone()
+        tag: tag.clone()
+        target_dir: target_dir.clone()
+        uses: 1
+        updated_sec: now_sec
+    })
+}
+
+pub fn recommend_routes(
+    cache: FolderRouteCache,
+    content_type: str,
+    tag: str,
+    limit: u64,
+) -> Vec<str> {
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0u64..cache.items.len() {
+        let ct_ok = !content_type.is_empty() && cache.items[i].content_type == content_type
+        let tag_ok = !tag.is_empty() && cache.items[i].tag == tag
+        if (ct_ok || tag_ok) {
+            let w = cache.items[i].uses * 64
+                + (if (tag_ok) { 256u64 } else { 0u64 })
+                + (if (ct_ok) { 128u64 } else { 0u64 })
+            ranked.push((w, i))
+        }
+    }
+    ranked.sort_by({ a, b =>
+        if (a.0 > b.0) { .Less } else if (a.0 < b.0) { .Greater } else { .Equal }
+    })
+    let out: Vec<str> = []
+    for i in 0u64..ranked.len() {
+        if (out.len() >= limit) {
+            return out
+        }
+        let dir = cache.items[ranked[i].1].target_dir.clone()
+        if (!out.contains(dir)) {
+            out.push(move dir)
+        }
+    }
+    out
+}
+
+priv fn exists_ignore_case(candidate: str, names: [str]) -> bool {
+    for i in 0u64..names.len {
+        if (std.text.eq_ignore_ascii_case(candidate, names[i])) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn unique_output_name(stem: str, ext: str, siblings: [str]) -> str {
+    let initial = if (ext.is_empty()) { stem.clone() } else { "$stem.$ext" }
+    if (!exists_ignore_case(initial, siblings)) {
+        return initial
+    }
+    loop (seq: u64 = 2) {
+        let next = if (ext.is_empty()) { "$stem-$seq" } else { "$stem-$seq.$ext" }
+        if (!exists_ignore_case(next, siblings)) {
+            return next
+        }
+        continue(seq + 1)
+    }
+}
+
+pub fn undo_history_new() -> UndoHistory {
+    let items: Vec<UndoRecord> = []
+    UndoHistory { items: items }
+}
+
+pub fn record_undo(mut hist: UndoHistory, move rec: UndoRecord) {
+    if (hist.items.len() >= UNDO_RING_CAP) {
+        let trimmed: Vec<UndoRecord> = []
+        for i in 1u64..hist.items.len() {
+            trimmed.push(hist.items[i].clone())
+        }
+        hist.items = move trimmed
+    }
+    hist.items.push(move rec)
+}
+
+pub fn take_latest_undo(mut hist: UndoHistory) -> Option<UndoRecord> {
+    if (hist.items.is_empty()) {
+        return .None
+    }
+    let last = hist.items.len() - 1
+    let item = hist.items[last].clone()
+    hist.items.truncate(last)
+    .Some(item)
+}

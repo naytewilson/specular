@@ -1,0 +1,141 @@
+namespace specular_core
+
+// Four WCAG-calibrated surface material presets on Apple's 8-point spatial grid.
+@derive(Copy, Eq, Show)
+pub enum MaterialPreset {
+    Refractive
+    Frosted
+    Nocturne
+    Daylight
+}
+
+@derive(Copy)
+pub struct MaterialTokens {
+    // 1 = macOS 26/27 NSGlassEffectView + NSGlassEffectContainerView, 0 = opaque CALayer
+    pub uses_native_glass: u32
+    // NSGlassEffectViewStyle: 0 = Regular, 1 = Clear
+    pub glass_style: u32
+    // macOS 27 NSGlassEffectView.effectIsInteractive (1 = YES, 0 = NO)
+    pub interactive: u32
+    pub merge_spacing_pt: f64
+    pub corner_radius_pt: f64
+    pub border_width_pt: f64
+    // Packed 0xRRGGBBAA sRGB tokens
+    pub fill_rgba: u32
+    pub border_rgba: u32
+    pub text_rgba: u32
+    // 1 = monospaced technical headers, 0 = SF Pro Rounded system headers
+    pub mono_headers: u32
+}
+
+@derive(Copy, std.Json)
+pub struct Point2 {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, std.Json)
+pub struct BoxRect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+@derive(Copy)
+pub struct Segment2 {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+pub fn version() -> str {
+    "1.0.0"
+}
+
+pub fn material_from_id(id: u32) -> MaterialPreset {
+    match (id) {
+        0 => .Refractive
+        1 => .Frosted
+        2 => .Nocturne
+        _ => .Daylight
+    }
+}
+
+pub fn material_to_id(preset: MaterialPreset) -> u32 {
+    match (preset) {
+        .Refractive => 0
+        .Frosted => 1
+        .Nocturne => 2
+        .Daylight => 3
+    }
+}
+
+pub fn material_label(preset: MaterialPreset) -> str {
+    match (preset) {
+        .Refractive => "refractive"
+        .Frosted => "frosted"
+        .Nocturne => "nocturne"
+        .Daylight => "daylight"
+    }
+}
+
+// dark_mode: 1 for dark appearance, 0 for light appearance.
+pub fn material_tokens(preset: MaterialPreset, dark_mode: u32) -> MaterialTokens {
+    let dark = dark_mode != 0
+    match (preset) {
+        .Refractive => MaterialTokens {
+            uses_native_glass: 1
+            glass_style: 1
+            interactive: 1
+            merge_spacing_pt: 16.0
+            corner_radius_pt: 16.0
+            border_width_pt: 1.0
+            fill_rgba: if (dark) { 0xDCEEFF14u32 } else { 0xFFFFFF22u32 }
+            border_rgba: if (dark) { 0xDCEEFF58u32 } else { 0xFFFFFF78u32 }
+            text_rgba: if (dark) { 0xF8FAFCFFu32 } else { 0x0F172AFFu32 }
+            mono_headers: 0
+        }
+        .Frosted => MaterialTokens {
+            uses_native_glass: 1
+            glass_style: 0
+            interactive: 0
+            merge_spacing_pt: 16.0
+            corner_radius_pt: 16.0
+            border_width_pt: 1.0
+            fill_rgba: if (dark) { 0x11182728u32 } else { 0xFFFFFF34u32 }
+            border_rgba: if (dark) { 0xFFFFFF30u32 } else { 0x0F172A1Eu32 }
+            text_rgba: if (dark) { 0xF8FAFCFFu32 } else { 0x0F172AFFu32 }
+            mono_headers: 0
+        }
+        .Nocturne => MaterialTokens {
+            uses_native_glass: 1
+            glass_style: 1
+            interactive: 1
+            merge_spacing_pt: 16.0
+            corner_radius_pt: 16.0
+            border_width_pt: 1.0
+            fill_rgba: if (dark) { 0x0B101CE0u32 } else { 0x111827D8u32 }
+            border_rgba: 0x7CC4FF48u32
+            text_rgba: 0xF1F5F9FFu32
+            mono_headers: 0
+        }
+        .Daylight => MaterialTokens {
+            uses_native_glass: 0
+            glass_style: 0
+            interactive: 0
+            merge_spacing_pt: 0.0
+            corner_radius_pt: 16.0
+            border_width_pt: 1.0
+            fill_rgba: if (dark) { 0x141923FFu32 } else { 0xF4F6F9FFu32 }
+            border_rgba: if (dark) { 0x2A3446FFu32 } else { 0xCBD5E1FFu32 }
+            text_rgba: if (dark) { 0xF1F5F9FFu32 } else { 0x0F172AFFu32 }
+            mono_headers: 1
+        }
+    }
+}
+
+pub fn box_contains(r: BoxRect, px: f64, py: f64) -> bool {
+    px >= r.x && px <= (r.x + r.w) && py >= r.y && py <= (r.y + r.h)
+}

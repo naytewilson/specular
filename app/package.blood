@@ -1,0 +1,29 @@
+Package {
+    name: "specular"
+    version: "1.0.0"
+    entry: "specular.main"
+    deps: [
+        Dep { name: "specular_core" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "specular_host_*"
+            "specular_cb_*"
+        ]
+        macos: Link {
+            c_sources: ["native/specular_host.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: [
+                "AppKit"
+                "Foundation"
+                "CoreGraphics"
+                "ApplicationServices"
+                "QuartzCore"
+                "IOKit"
+                "CoreAudio"
+                "ImageIO"
+                "UniformTypeIdentifiers"
+            ]
+        }
+    }
+}

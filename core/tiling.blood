@@ -1,0 +1,212 @@
+namespace specular_core
+
+// Apple 8-point spatial grid tiling constants and golden-ratio / center-stage layout solver.
+pub const TILE_GUTTER_PT: f64 = 16.0
+pub const SNAP_ZONE_PT: f64 = 64.0
+pub const RELEASE_ZONE_PT: f64 = 112.0
+pub const MIN_PANE_SHARE: f64 = 0.20
+pub const GOLDEN_PRIMARY_SHARE: f64 = 0.618
+
+@derive(Copy, Eq, Show)
+pub enum TileTopology {
+    SplitColumns
+    QuadMatrix
+    GoldenFocus
+    CenterStage
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnapState {
+    Separate
+    Approaching
+    Snapped
+    Detached
+}
+
+pub fn display_pane_limit(display_w: f64, display_h: f64) -> u64 {
+    if (display_w <= 0.0 || display_h <= 0.0) {
+        return 2
+    }
+    let cols = std.f64.floor(display_w / 560.0).to_u64()
+    let rows = std.num.max(std.f64.floor(display_h / 360.0).to_u64(), 1u64)
+    std.num.clamp(cols * rows, 2u64, 8u64)
+}
+
+pub fn box_distance(a: BoxRect, b: BoxRect) -> f64 {
+    let dx = std.f64.max(std.f64.max(a.x - (b.x + b.w), b.x - (a.x + a.w)), 0.0)
+    let dy = std.f64.max(std.f64.max(a.y - (b.y + b.h), b.y - (a.y + a.h)), 0.0)
+    std.f64.hypot(dx, dy)
+}
+
+// Schmitt-trigger hysteresis: engages at 64 pt (8x8 grid), releases at 112 pt (14x8 grid).
+pub fn evaluate_snap_state(moving: BoxRect, anchor: BoxRect, currently_snapped: u32) -> SnapState {
+    let d = box_distance(moving, anchor)
+    if (currently_snapped != 0) {
+        if (d > RELEASE_ZONE_PT) { .Detached } else { .Snapped }
+    } else if (d <= SNAP_ZONE_PT) {
+        .Snapped
+    } else if (d <= RELEASE_ZONE_PT) {
+        .Approaching
+    } else {
+        .Separate
+    }
+}
+
+pub fn normalize_weights(weights: [f64], count: u64) -> Vec<f64> {
+    if (count == 0) {
+        let empty: Vec<f64> = []
+        return empty
+    }
+    let out = Vec.filled(count, 1.0 / count.to_f64())
+    let total = 0.0
+    for i in 0u64..count {
+        let w = if (i < weights.len && weights[i] >= 0.02) {
+            weights[i]
+        } else {
+            1.0 / count.to_f64()
+        }
+        out[i] = w
+        total += w
+    }
+    if (total > 0.000001) {
+        for i in 0u64..count {
+            out[i] = out[i] / total
+        }
+    }
+    out
+}
+
+pub fn adjust_divider_weight(weights: [f64], seam_idx: u64, delta: f64) -> Vec<f64> {
+    let out = normalize_weights(weights, weights.len)
+    if (weights.len < 2 || seam_idx + 1 >= out.len()) {
+        return out
+    }
+    let combined = out[seam_idx] + out[seam_idx + 1]
+    let floor_share = std.f64.min(MIN_PANE_SHARE, combined * 0.45)
+    let left = std.f64.clamp(out[seam_idx] + delta, floor_share, combined - floor_share)
+    out[seam_idx] = left
+    out[seam_idx + 1] = combined - left
+    out
+}
+
+priv fn layout_split_columns(stage: BoxRect, norm: [f64], count: u64) -> Vec<BoxRect> {
+    let out: Vec<BoxRect> = []
+    let avail_w = std.f64.max(stage.w - TILE_GUTTER_PT * (count - 1).to_f64(), count.to_f64() * 64.0)
+    let x = stage.x
+    for i in 0u64..count {
+        let w = if (i + 1 == count) {
+            std.f64.max(stage.x + stage.w - x, 64.0)
+        } else {
+            std.f64.round(avail_w * norm[i])
+        }
+        out.push(BoxRect { x: x, y: stage.y, w: w, h: stage.h })
+        x += w + TILE_GUTTER_PT
+    }
+    out
+}
+
+priv fn layout_quad_matrix(stage: BoxRect, norm: [f64], count: u64) -> Vec<BoxRect> {
+    let out: Vec<BoxRect> = []
+    if (count == 2) {
+        let avail_h = std.f64.max(stage.h - TILE_GUTTER_PT, 128.0)
+        let h0 = std.f64.round(avail_h * norm[0])
+        let h1 = std.f64.max(stage.h - TILE_GUTTER_PT - h0, 64.0)
+        out.push(BoxRect { x: stage.x, y: stage.y, w: stage.w, h: h0 })
+        out.push(BoxRect { x: stage.x, y: stage.y + h0 + TILE_GUTTER_PT, w: stage.w, h: h1 })
+        return out
+    }
+    let cols = std.f64.ceil(std.f64.sqrt(count.to_f64())).to_u64()
+    let rows = (count + cols - 1) / cols
+    let cw = std.f64.floor((stage.w - TILE_GUTTER_PT * (cols - 1).to_f64()) / cols.to_f64())
+    let ch = std.f64.floor((stage.h - TILE_GUTTER_PT * (rows - 1).to_f64()) / rows.to_f64())
+    for i in 0u64..count {
+        let r = i / cols
+        let c = i % cols
+        out.push(BoxRect {
+            x: stage.x + c.to_f64() * (cw + TILE_GUTTER_PT)
+            y: stage.y + r.to_f64() * (ch + TILE_GUTTER_PT)
+            w: cw
+            h: ch
+        })
+    }
+    out
+}
+
+priv fn layout_golden_focus(stage: BoxRect, norm: [f64], count: u64) -> Vec<BoxRect> {
+    let out: Vec<BoxRect> = []
+    let primary_ratio = if (norm.len > 0 && norm[0] >= 0.30 && norm[0] <= 0.75) {
+        norm[0]
+    } else {
+        GOLDEN_PRIMARY_SHARE
+    }
+    let avail_w = std.f64.max(stage.w - TILE_GUTTER_PT, 160.0)
+    let left_w = std.f64.round(avail_w * primary_ratio)
+    let rail_w = std.f64.max(avail_w - left_w, 80.0)
+    out.push(BoxRect { x: stage.x, y: stage.y, w: left_w, h: stage.h })
+
+    let rail_count = count - 1
+    let avail_h = std.f64.max(stage.h - TILE_GUTTER_PT * (rail_count - 1).to_f64(), rail_count.to_f64() * 64.0)
+    let cell_h = std.f64.floor(avail_h / rail_count.to_f64())
+    let rx = stage.x + left_w + TILE_GUTTER_PT
+    let ry = stage.y
+    for i in 0u64..rail_count {
+        let h = if (i + 1 == rail_count) { std.f64.max(stage.y + stage.h - ry, 64.0) } else { cell_h }
+        out.push(BoxRect { x: rx, y: ry, w: rail_w, h: h })
+        ry += h + TILE_GUTTER_PT
+    }
+    out
+}
+
+priv fn layout_center_stage(stage: BoxRect, norm: [f64], count: u64) -> Vec<BoxRect> {
+    if (count < 3) {
+        return layout_golden_focus(stage, norm, count)
+    }
+    let out: Vec<BoxRect> = []
+    let avail_w = std.f64.max(stage.w - TILE_GUTTER_PT * 2.0, 240.0)
+    let center_w = std.f64.round(avail_w * 0.56)
+    let wing_w = std.f64.floor((avail_w - center_w) * 0.5)
+    let right_w = std.f64.max(avail_w - center_w - wing_w, 64.0)
+
+    let left_x = stage.x
+    let center_x = left_x + wing_w + TILE_GUTTER_PT
+    let right_x = center_x + center_w + TILE_GUTTER_PT
+
+    // Slot 0 = Center primary stage; Slot 1 = Left reference rail; Slots 2..N = Right inspector stack.
+    out.push(BoxRect { x: center_x, y: stage.y, w: center_w, h: stage.h })
+    out.push(BoxRect { x: left_x, y: stage.y, w: wing_w, h: stage.h })
+
+    let right_n = count - 2
+    let avail_h = std.f64.max(stage.h - TILE_GUTTER_PT * (right_n - 1).to_f64(), right_n.to_f64() * 64.0)
+    let rh = std.f64.floor(avail_h / right_n.to_f64())
+    let cy = stage.y
+    for i in 0u64..right_n {
+        let h = if (i + 1 == right_n) { std.f64.max(stage.y + stage.h - cy, 64.0) } else { rh }
+        out.push(BoxRect { x: right_x, y: cy, w: right_w, h: h })
+        cy += h + TILE_GUTTER_PT
+    }
+    out
+}
+
+pub fn compute_tile_frames(
+    stage: BoxRect,
+    topology: TileTopology,
+    weights: [f64],
+    count: u64,
+) -> Vec<BoxRect> {
+    let out: Vec<BoxRect> = []
+    if (count == 0) {
+        return out
+    }
+    if (count == 1) {
+        out.push(stage)
+        return out
+    }
+    let norm = normalize_weights(weights, count)
+    let nv = norm.view_of()
+    match (topology) {
+        .SplitColumns => layout_split_columns(stage, nv, count)
+        .QuadMatrix => layout_quad_matrix(stage, nv, count)
+        .GoldenFocus => layout_golden_focus(stage, nv, count)
+        .CenterStage => layout_center_stage(stage, nv, count)
+    }
+}

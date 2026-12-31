@@ -1,0 +1,13 @@
+# Build artifacts & archives
+build/
+*.dSYM/
+*.dmg
+*.dmg.sha256
+
+# macOS metadata
+.DS_Store
+._*
+
+# Local Blood & editor caches
+.blood/
+*.swp

@@ -1,0 +1,163 @@
+namespace specular_core
+
+@derive(std.Json)
+pub struct PaneSpec {
+    pub bundle_id: str
+    pub app_title: str
+    pub window_hint: str
+    pub v_weight: f64
+}
+
+@derive(std.Json)
+pub struct ColumnSpec {
+    pub h_weight: f64
+    pub panes: Vec<PaneSpec>
+}
+
+@derive(std.Json)
+pub struct WorkspaceProfile {
+    pub id: str
+    pub title: str
+    pub stage_box: BoxRect
+    pub topology_id: u32
+    pub updated_sec: u64
+    pub columns: Vec<ColumnSpec>
+}
+
+@derive(std.Json)
+pub struct ProfileRegistry {
+    pub profiles: Vec<WorkspaceProfile>
+}
+
+pub struct RunningWindowInfo {
+    pub window_id: u32
+    pub bundle_id: str
+    pub app_title: str
+    pub window_title: str
+}
+
+@derive(Copy)
+pub struct WindowPlacement {
+    pub col_index: u32
+    pub pane_index: u32
+    pub window_id: u32
+    pub frame: BoxRect
+}
+
+pub fn profile_registry_new() -> ProfileRegistry {
+    let profiles: Vec<WorkspaceProfile> = []
+    ProfileRegistry { profiles: profiles }
+}
+
+pub fn upsert_profile(mut reg: ProfileRegistry, move prof: WorkspaceProfile) {
+    for i in 0u64..reg.profiles.len() {
+        if (reg.profiles[i].id == prof.id || reg.profiles[i].title == prof.title) {
+            reg.profiles[i] = move prof
+            return
+        }
+    }
+    reg.profiles.push(move prof)
+}
+
+pub fn unlaunched_bundles(
+    prof: WorkspaceProfile,
+    windows: [RunningWindowInfo],
+) -> Vec<str> {
+    let missing: Vec<str> = []
+    for c in 0u64..prof.columns.len() {
+        for p in 0u64..prof.columns[c].panes.len() {
+            let bid = prof.columns[c].panes[p].bundle_id.clone()
+            if (!bid.is_empty() && !missing.contains(bid)) {
+                let running = for w in 0u64..windows.len {
+                    if (windows[w].bundle_id == bid) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if (!running) {
+                    missing.push(move bid)
+                }
+            }
+        }
+    }
+    missing
+}
+
+priv fn match_window_score(spec: PaneSpec, win: RunningWindowInfo) -> i64 {
+    let bid_ok = !spec.bundle_id.is_empty() && spec.bundle_id == win.bundle_id
+    let app_ok = !spec.app_title.is_empty() && std.text.eq_ignore_ascii_case(spec.app_title, win.app_title)
+    if (!bid_ok && !app_ok) {
+        return -1
+    }
+    let base: i64 = if (bid_ok) { 512 } else { 256 }
+    if (!spec.window_hint.is_empty()) {
+        let sub = score_subsequence(spec.window_hint, win.window_title)
+        if (sub > 0) {
+            return base + sub
+        }
+    }
+    base
+}
+
+pub fn solve_profile_placements(
+    prof: WorkspaceProfile,
+    windows: [RunningWindowInfo],
+) -> Vec<WindowPlacement> {
+    let out: Vec<WindowPlacement> = []
+    let ncols = prof.columns.len()
+    if (ncols == 0) {
+        return out
+    }
+    let col_weights: Vec<f64> = []
+    for c in 0u64..ncols {
+        col_weights.push(prof.columns[c].h_weight)
+    }
+    let col_boxes = compute_tile_frames(prof.stage_box, .SplitColumns, col_weights.view_of(), ncols)
+    let claimed = Vec.filled(windows.len, false)
+
+    for c in 0u64..ncols {
+        let npanes = prof.columns[c].panes.len()
+        if (npanes > 0) {
+            let vw: Vec<f64> = []
+            for p in 0u64..npanes {
+                vw.push(prof.columns[c].panes[p].v_weight)
+            }
+            let norm_v = normalize_weights(vw.view_of(), npanes)
+            let cbox = col_boxes[c]
+            let avail_h = std.f64.max(cbox.h - TILE_GUTTER_PT * (npanes - 1).to_f64(), npanes.to_f64() * 64.0)
+            let y = cbox.y
+            for p in 0u64..npanes {
+                let ph = if (p + 1 == npanes) {
+                    std.f64.max(cbox.y + cbox.h - y, 64.0)
+                } else {
+                    std.f64.round(avail_h * norm_v[p])
+                }
+                let target_box = BoxRect { x: cbox.x, y: y, w: cbox.w, h: ph }
+                y += ph + TILE_GUTTER_PT
+
+                let best_w: Option<u64> = .None
+                let best_sc: i64 = -1
+                for w in 0u64..windows.len {
+                    if (!claimed[w]) {
+                        let sc = match_window_score(prof.columns[c].panes[p], windows[w])
+                        if (sc > best_sc) {
+                            best_sc = sc
+                            best_w = .Some(w)
+                        }
+                    }
+                }
+                if (best_w is .Some(wi)) {
+                    claimed[wi] = true
+                    out.push(WindowPlacement {
+                        col_index: std.num.min(c, std.u32.MAX.to_u64()).to_u32()
+                        pane_index: std.num.min(p, std.u32.MAX.to_u64()).to_u32()
+                        window_id: windows[wi].window_id
+                        frame: target_box
+                    })
+                }
+            }
+        }
+    }
+    out
+}

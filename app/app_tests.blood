@@ -1,0 +1,11 @@
+namespace specular
+
+test "bridge_and_daylight_wcag_tokens" {
+    assert(verify_core_bridge_contracts())
+    let mf: [f64; 3] = [0.0, 0.0, 0.0]
+    let mu: [u32; 7] = [0, 0, 0, 0, 0, 0, 0]
+    assert(impl_material_tokens(3, 0, mut mf, mut mu) == 3)
+    assert(mu[0] == 0)
+    assert(mu[3] == 0xF4F6F9FFu32)
+    assert(mu[6] == 1)
+}

@@ -1,0 +1,348 @@
+namespace specular
+
+extern service NativeHost {
+    fn glass_supported() -> i32 = "specular_host_glass_supported"
+    fn run_daemon(data_dir: [u8], initial_material: u32, open_hud_on_boot: u32) -> i32 = "specular_host_run_daemon"
+    fn run_worker(
+        op: [u8],
+        arg1: [u8],
+        arg2: [u8],
+        arg3: [u8],
+        mut out_json: [u8],
+    ) -> i64 = "specular_host_run_worker"
+    fn run_self_test(scratch_dir: [u8], mut out_json: [u8]) -> i64 = "specular_host_run_self_test"
+}
+
+priv struct WorkerJob {
+    op: str
+    a1: str
+    a2: str
+    a3: str
+}
+
+priv fn println_out(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("specular: stdout write error")
+    }
+}
+
+priv fn parse_u64_default(text: str, fb: u64) -> u64 {
+    let v: Option<u64> = try std.num.parse_u64(text)
+    v ?? fb
+}
+
+priv fn dispatch_native_worker(job: WorkerJob) -> (bool, str) needs { NativeHost } {
+    let b_op = std.bytes.of_str(job.op)
+    let b1 = std.bytes.of_str(job.a1)
+    let b2 = std.bytes.of_str(job.a2)
+    let b3 = std.bytes.of_str(job.a3)
+    let reply: Vec<u8> = Vec.filled(65536, 0u8)
+    let rc = NativeHost.run_worker(
+        b_op.view_of(),
+        b1.view_of(),
+        b2.view_of(),
+        b3.view_of(),
+        mut reply.items.slice_mut(0, 65536),
+    )
+    if (rc < 0) {
+        let len = std.num.min((0 - rc).to_u64(), 65536u64)
+        return (false, std.text.from_utf8_lossy(reply.view_of()[0..len]))
+    }
+    let len = std.num.min(rc.to_u64(), 65536u64)
+    (true, std.text.from_utf8_lossy(reply.view_of()[0..len]))
+}
+
+priv fn run_state_subcommand(args: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = if (args.len >= 2) { args[1] } else { "" }
+    if (cmd == "ops" && args.len >= 3) {
+        println_out(std.json.encode(specular_core.operations_for_asset(args[2])))
+        return 0
+    }
+    if (cmd == "set-material" && args.len >= 3) {
+        let id = parse_u64_default(args[2], 0u64)
+        let cfg = load_settings(data_dir)
+        cfg.active_material = std.num.min(id, 3u64).to_u32()
+        let _ = save_settings(data_dir, cfg)
+        let label = specular_core.material_label(specular_core.material_from_id(cfg.active_material))
+        println_out("{\"ok\":true,\"material\":\"$label\"}")
+        return 0
+    }
+    if (cmd == "record-route" && args.len >= 6) {
+        let cache = load_routes(data_dir)
+        let tag = specular_core.classify_document_tag(args[3], "")
+        let ts = parse_u64_default(args[5], 1u64)
+        specular_core.record_folder_route(mut cache, args[2], tag, args[4], ts)
+        let _ = save_routes(data_dir, cache)
+        println_out(std.json.encode(specular_core.recommend_routes(cache, args[2], tag, 5)))
+        return 0
+    }
+    if (cmd == "stash-add" && args.len >= 6) {
+        let cat = load_stash(data_dir)
+        let ts = parse_u64_default(args[5], 1u64)
+        specular_core.stash_upsert(mut cat, specular_core.StashEntry {
+            id: args[2].clone()
+            path: args[2].clone()
+            label: args[3].clone()
+            origin: args[4].clone()
+            ocr_corpus: if (args.len >= 7) { args[6].clone() } else { "" }
+            added_sec: ts
+            kept: false
+        })
+        let _ = save_stash(data_dir, cat)
+        println_out("{\"ok\":true,\"entries\":${cat.entries.len()}}")
+        return 0
+    }
+    if (cmd == "stash-remove" && args.len >= 3) {
+        let cat = load_stash(data_dir)
+        let removed = specular_core.stash_remove(mut cat, args[2])
+        let _ = save_stash(data_dir, cat)
+        println_out("{\"ok\":true,\"removed\":$removed}")
+        return 0
+    }
+    if (cmd == "stash-search") {
+        let q = if (args.len >= 3) { args[2] } else { "" }
+        let cat = load_stash(data_dir)
+        let idxs = specular_core.stash_query(cat, q)
+        let out: Vec<specular_core.StashEntry> = []
+        for i in 0u64..idxs.len() {
+            out.push(cat.entries[idxs[i]].clone())
+        }
+        println_out(std.json.encode(out))
+        return 0
+    }
+    if (cmd == "push-undo" && args.len >= 5) {
+        let hist = load_undo(data_dir)
+        specular_core.record_undo(mut hist, specular_core.UndoRecord {
+            action: args[2].clone()
+            origin_path: args[3].clone()
+            result_path: args[4].clone()
+            timestamp_ms: 1
+        })
+        let _ = save_undo(data_dir, hist)
+        println_out("{\"ok\":true}")
+        return 0
+    }
+    if (cmd == "pop-undo") {
+        let hist = load_undo(data_dir)
+        if (specular_core.take_latest_undo(mut hist) is .Some(rec)) {
+            let _ = save_undo(data_dir, hist)
+            println_out(std.json.encode(rec))
+            return 0
+        }
+        println_out("{\"ok\":false,\"empty\":true}")
+        return 1
+    }
+    println_out("{\"ok\":false,\"error\":\"unknown_state_subcommand\"}")
+    1
+}
+
+priv fn run_worker_subcommand(args: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
+    if (args.len < 2) {
+        println_out("{\"ok\":false,\"error\":\"missing_worker_operation\"}")
+        return 2
+    }
+    let op = args[1]
+    let a1 = if (args.len >= 3) { args[2] } else { data_dir }
+    let a2 = if (args.len >= 4) { args[3] } else { "" }
+    let a3 = if (args.len >= 5) { args[4] } else { "" }
+
+    if (op == "inspect-weights") {
+        println_out(inspect_weights_header(a1))
+        return 0
+    }
+    if (op == "format-json") {
+        if (format_json_atomic(a1, a2)) {
+            println_out("{\"ok\":true,\"op\":\"format-json\",\"output\":\"$a2\"}")
+            return 0
+        }
+        println_out("{\"ok\":false,\"error\":\"invalid_json\"}")
+        return 1
+    }
+    let res = dispatch_native_worker(WorkerJob {
+        op: op.clone()
+        a1: a1.clone()
+        a2: a2.clone()
+        a3: a3.clone()
+    })
+    println_out(res.1)
+    if (res.0) { 0 } else { 1 }
+}
+
+pub fn verify_core_bridge_contracts() -> bool {
+    let mf: [f64; 3] = [0.0, 0.0, 0.0]
+    let mu: [u32; 7] = [0, 0, 0, 0, 0, 0, 0]
+    if (impl_material_tokens(0, 1, mut mf, mut mu) != 0 || mu[0] != 1 || mu[2] != 1) {
+        return false
+    }
+    let osc: [f64; 5] = [0.0, 0.0, 64.0, 576.0, 48.0]
+    if (impl_step_oscillators(mut osc, 0.016) != 1 || osc[0] <= 0.0) {
+        return false
+    }
+    let dom: [f64; 6] = [0.0, 0.0, 160.0, 96.0, 4.0, 20.0]
+    let bxs: [f64; 10] = [48.0, 48.0, 24.0, 20.0, 12.0, 104.0, 48.0, 24.0, 20.0, 12.0]
+    let lnk: [f64; 6] = [68.0, 48.0, 12.0, 84.0, 48.0, 12.0]
+    let cut: [f64; 0] = []
+    let xy: Vec<f64> = Vec.filled(2048, 0.0f64)
+    let rings: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    if (impl_trace_contours(dom, bxs, lnk, cut, mut xy.items.slice_mut(0, 2048), mut rings) == 0) {
+        return false
+    }
+    let tap: [u64; 5] = [0, 0, 0, 0, 0]
+    let _ = impl_tap_modifier(mut tap, 100, 1)
+    let _ = impl_tap_modifier(mut tap, 180, 0)
+    let _ = impl_tap_modifier(mut tap, 290, 1)
+    if (impl_tap_modifier(mut tap, 360, 0) != 1 || impl_tap_poll(mut tap, 460) != 2) {
+        return false
+    }
+    impl_tap_cancel(mut tap)
+
+    let geom: [f64; 6] = [4.0, 320.0, 0.0, 0.0, 1512.0, 982.0]
+    if (impl_route_module(0, 0, 0, geom) != 5 || impl_check_guard(100, 500, 0, 1) != 1) {
+        return false
+    }
+    let lim: u32 = 0
+    let ab: [f64; 10] = [0.0, 0.0, 500.0, 600.0, 548.0, 0.0, 500.0, 600.0, 1512.0, 982.0]
+    if (impl_snap_state(ab, 0, mut lim) != 2 || lim != 4) {
+        return false
+    }
+    let sd: [f64; 5] = [0.0, 0.0, 1440.0, 900.0, 0.04]
+    let wi: [f64; 2] = [0.618, 0.382]
+    let wo: [f64; 2] = [0.0, 0.0]
+    let fo: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if (impl_compute_tiles(sd, 2, 0, wi, 2, mut wo, mut fo) != 2) {
+        return false
+    }
+    if (impl_score_path(std.bytes.of_str("gguf").view_of(), std.bytes.of_str("Model-Weights-GGUF").view_of()) <= 0) {
+        return false
+    }
+    let ep: u64 = 0
+    if (impl_airdrop_epoch(std.bytes.of_str("0081;67741a20;sharingd;FFFF").view_of(), mut ep) != 1) {
+        return false
+    }
+    if (impl_is_capture_file(std.bytes.of_str("Screenshot 2026-12-31 at 16.00.00.png").view_of()) != 1) {
+        return false
+    }
+    let gw: u32 = 0
+    let gh: u32 = 0
+    impl_gif_box(1920, 1080, 640, mut gw, mut gh)
+    if (gw != 640 || impl_h264_budget(10485760, 30.0, 128000) < 64000 || impl_mosaic_px(128.0, 128.0) != 16.0) {
+        return false
+    }
+    let pii_out: [u64; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if (impl_find_pii(std.bytes.of_str("SSN 123-45-6789 mail eng@macbrains.org").view_of(), mut pii_out) != 2) {
+        return false
+    }
+    let _ = specular_core.oscillator_hud(0.0)
+    let _ = specular_core.oscillator_fluid(0.0)
+    let _ = specular_core.CARD_RADIUS_PT
+    true
+}
+
+priv fn verify_json_stores(dir: str) -> bool needs { std.sys.Fs } {
+    let cfg = default_settings()
+    cfg.active_material = 2
+    if (!save_settings(dir, cfg) || load_settings(dir).active_material != 2) {
+        return false
+    }
+    let reg = load_profiles(dir)
+    let panes: Vec<specular_core.PaneSpec> = [specular_core.PaneSpec {
+        bundle_id: "com.apple.Terminal"
+        app_title: "Terminal"
+        window_hint: "specular"
+        v_weight: 1.0
+    }]
+    let cols: Vec<specular_core.ColumnSpec> = [specular_core.ColumnSpec { h_weight: 1.0, panes: move panes }]
+    let prof = specular_core.WorkspaceProfile {
+        id: "main-lab"
+        title: "Main Lab"
+        stage_box: specular_core.BoxRect { x: 0.0, y: 0.0, w: 1512.0, h: 982.0 }
+        topology_id: 2
+        updated_sec: 1700000000
+        columns: move cols
+    }
+    let empty_wins: [specular_core.RunningWindowInfo; 0] = []
+    if (specular_core.unlaunched_bundles(prof, empty_wins).len() != 1) {
+        return false
+    }
+    let one_win: [specular_core.RunningWindowInfo; 1] = [specular_core.RunningWindowInfo {
+        window_id: 88
+        bundle_id: "com.apple.Terminal"
+        app_title: "Terminal"
+        window_title: "specular"
+    }]
+    let placed = specular_core.solve_profile_placements(prof, one_win)
+    if (placed.len() != 1 || placed[0].col_index != 0 || placed[0].pane_index != 0 || placed[0].frame.w < 1000.0) {
+        return false
+    }
+    specular_core.upsert_profile(mut reg, move prof)
+    if (!save_profiles(dir, reg) || load_profiles(dir).profiles.len() != 1) {
+        return false
+    }
+    let dirs: [str; 3] = ["Artifacts", "Model-Weights", "Traces"]
+    let top = specular_core.top_matching_indices("mw", dirs, 2)
+    let uniq = specular_core.unique_output_name("Artifacts", "", dirs)
+    top.len() >= 1 && top[0] == 1 && uniq == "Artifacts-2"
+}
+
+priv fn execute_self_test(data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
+    if (!verify_core_bridge_contracts()) {
+        println_out("{\"ok\":false,\"stage\":\"bridge_contracts\"}")
+        return 1
+    }
+    let scratch = std.path.join(data_dir, "selftest-scratch")
+    std.sys.Fs.make_dir_all(scratch) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("specular: unable to create selftest scratch")
+    }
+    if (!verify_json_stores(scratch)) {
+        println_out("{\"ok\":false,\"stage\":\"json_stores\"}")
+        return 1
+    }
+    let sb = std.bytes.of_str(scratch)
+    let out: Vec<u8> = Vec.filled(65536, 0u8)
+    let rc = NativeHost.run_self_test(sb.view_of(), mut out.items.slice_mut(0, 65536))
+    let len = std.num.min(if (rc < 0) { (0 - rc).to_u64() } else { rc.to_u64() }, 65536u64)
+    println_out(std.text.from_utf8_lossy(out.view_of()[0..len]))
+    if (rc >= 0) { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, NativeHost } {
+        let args = std.os.args()
+        let av = args.view_of()
+        let data_dir = resolve_data_dir()
+        let open_hud: u32 = 0
+        if (av.len >= 1) {
+            let flag = av[0]
+            if (flag == "--version" || flag == "-V") {
+                let g = NativeHost.glass_supported()
+                println_out("Specular ${specular_core.version()} (Blood 0.0.28, macOS Liquid Glass=$g)")
+                return 0
+            }
+            if (flag == "--help" || flag == "-h") {
+                println_out("Specular ${specular_core.version()} — Native Blood 0.0.28 + macOS 27 Liquid Glass workspace engine")
+                println_out("Usage: Specular [--daemon | --open-hud | --after-workflow | --worker <op> ... | --state <cmd> ... | --self-test | --version]")
+                return 0
+            }
+            if (flag == "--worker") {
+                return run_worker_subcommand(av, data_dir)
+            }
+            if (flag == "--state") {
+                return run_state_subcommand(av, data_dir)
+            }
+            if (flag == "--self-test") {
+                return execute_self_test(data_dir)
+            }
+            if (flag == "--open-hud") {
+                open_hud = 1
+            }
+            if (flag == "--after-workflow") {
+                open_hud = 2
+            }
+        }
+        let cfg = load_settings(data_dir)
+        let db = std.bytes.of_str(data_dir)
+        let rc = NativeHost.run_daemon(db.view_of(), cfg.active_material, open_hud)
+        if (rc == 0) { 0 } else { 1 }
+    }
+}

@@ -1,0 +1,159 @@
+namespace specular
+
+@derive(std.Json)
+pub struct SpecularSettings {
+    pub active_material: u32
+    pub stash_edge: u32
+    pub secondary_tz: str
+    pub bar_drawer_folded: bool
+    pub default_topology: u32
+}
+
+pub fn default_settings() -> SpecularSettings {
+    SpecularSettings {
+        active_material: 0
+        stash_edge: 1
+        secondary_tz: "UTC"
+        bar_drawer_folded: false
+        default_topology: 2
+    }
+}
+
+pub fn resolve_data_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if (std.sys.Env.var("SPECULAR_DATA_DIR") is .Some(custom)) {
+        if (!custom.is_empty()) {
+            std.sys.Fs.make_dir_all(custom) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("specular: unable to create override data dir")
+            }
+            return custom
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let dir = std.path.join(home, "Library/Application Support/Specular")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("specular: unable to create data dir")
+    }
+    dir
+}
+
+pub fn load_settings(dir: str) -> SpecularSettings needs { std.sys.Fs } {
+    let p = std.path.join(dir, "settings.json")
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<SpecularSettings> = try std.json.decode<SpecularSettings>(txt)
+        if (dec is .Some(cfg)) {
+            return cfg
+        }
+    }
+    default_settings()
+}
+
+pub fn save_settings(dir: str, cfg: SpecularSettings) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(dir, "settings.json")
+    let bytes = std.bytes.of_str(std.json.encode(cfg))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+pub fn load_routes(dir: str) -> specular_core.FolderRouteCache needs { std.sys.Fs } {
+    let p = std.path.join(dir, "routes.json")
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<specular_core.FolderRouteCache> = try std.json.decode<specular_core.FolderRouteCache>(txt)
+        if (dec is .Some(c)) {
+            return c
+        }
+    }
+    specular_core.route_cache_new()
+}
+
+pub fn save_routes(dir: str, cache: specular_core.FolderRouteCache) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(dir, "routes.json")
+    let bytes = std.bytes.of_str(std.json.encode(cache))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+pub fn load_stash(dir: str) -> specular_core.StashCatalog needs { std.sys.Fs } {
+    let p = std.path.join(dir, "stash.json")
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<specular_core.StashCatalog> = try std.json.decode<specular_core.StashCatalog>(txt)
+        if (dec is .Some(c)) {
+            return c
+        }
+    }
+    specular_core.stash_catalog_new()
+}
+
+pub fn save_stash(dir: str, cat: specular_core.StashCatalog) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(dir, "stash.json")
+    let bytes = std.bytes.of_str(std.json.encode(cat))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+pub fn load_profiles(dir: str) -> specular_core.ProfileRegistry needs { std.sys.Fs } {
+    let p = std.path.join(dir, "profiles.json")
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<specular_core.ProfileRegistry> = try std.json.decode<specular_core.ProfileRegistry>(txt)
+        if (dec is .Some(r)) {
+            return r
+        }
+    }
+    specular_core.profile_registry_new()
+}
+
+pub fn save_profiles(dir: str, reg: specular_core.ProfileRegistry) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(dir, "profiles.json")
+    let bytes = std.bytes.of_str(std.json.encode(reg))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+pub fn load_undo(dir: str) -> specular_core.UndoHistory needs { std.sys.Fs } {
+    let p = std.path.join(dir, "undo.json")
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<specular_core.UndoHistory> = try std.json.decode<specular_core.UndoHistory>(txt)
+        if (dec is .Some(h)) {
+            return h
+        }
+    }
+    specular_core.undo_history_new()
+}
+
+pub fn save_undo(dir: str, hist: specular_core.UndoHistory) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(dir, "undo.json")
+    let bytes = std.bytes.of_str(std.json.encode(hist))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+// Pure-Blood GGUF / Safetensors binary weight header reader (bounded 64 KiB read, zero Python).
+pub fn inspect_weights_header(path: str) -> str needs { std.sys.Fs } {
+    let res = try std.sys.Fs.read_regular_bounded(path, 65536)
+    if (res is .Ok(buf)) {
+        let b = buf.view_of()
+        if (b.len >= 24 && b[0] == 71 && b[1] == 71 && b[2] == 85 && b[3] == 70) {
+            let ver = b[4].to_u32() | (b[5].to_u32() << 8) | (b[6].to_u32() << 16) | (b[7].to_u32() << 24)
+            let tensors = b[8].to_u64() | (b[9].to_u64() << 8) | (b[10].to_u64() << 16) | (b[11].to_u64() << 24)
+            let kv = b[16].to_u64() | (b[17].to_u64() << 8) | (b[18].to_u64() << 16) | (b[19].to_u64() << 24)
+            return "{\"ok\":true,\"format\":\"GGUF\",\"version\":$ver,\"tensors\":$tensors,\"metadata_keys\":$kv}"
+        }
+        if (path.ends_with(".safetensors") && b.len >= 16) {
+            let hdr_bytes = b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24)
+            return "{\"ok\":true,\"format\":\"safetensors\",\"json_header_bytes\":$hdr_bytes}"
+        }
+        return "{\"ok\":true,\"format\":\"binary\",\"sampled_bytes\":${b.len}}"
+    }
+    "{\"ok\":false,\"error\":\"unreadable_file\"}"
+}
+
+pub fn format_json_atomic(src_path: str, dst_path: str) -> bool needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text(src_path)
+    if (raw is .Some(txt)) {
+        let pretty: Option<str> = try std.json.format_pretty(txt)
+        if (pretty is .Some(formatted)) {
+            let bytes = std.bytes.of_str(formatted)
+            return (try std.sys.Fs.write_atomic(dst_path, bytes.view_of())).is_ok()
+        }
+    }
+    false
+}

@@ -1,0 +1,330 @@
+namespace specular_core
+
+// Critically damped harmonic oscillator (zeta = 1.0 -> k = omega^2, c = 2*omega)
+// and C2 cubic smooth-minimum SDF contour extractor.
+pub const SDF_CELL_PT: f64 = 4.0
+pub const SDF_BLEND_K: f64 = 20.0
+pub const CARD_RADIUS_PT: f64 = 16.0
+
+@derive(Copy)
+pub struct Oscillator {
+    pub x: f64
+    pub v: f64
+    pub target: f64
+    pub k: f64
+    pub c: f64
+}
+
+@derive(Copy)
+pub struct SdfPillBox {
+    pub cx: f64
+    pub cy: f64
+    pub hx: f64
+    pub hy: f64
+    pub r: f64
+}
+
+@derive(Copy)
+pub struct SdfLink {
+    pub ax: f64
+    pub ay: f64
+    pub ra: f64
+    pub bx: f64
+    pub by: f64
+    pub rb: f64
+}
+
+@derive(Copy)
+pub struct SdfCutout {
+    pub cx: f64
+    pub cy: f64
+    pub r: f64
+}
+
+// Critically damped oscillator: k = omega^2, c = 2 * omega (zero overshoot).
+pub fn oscillator_critical(initial: f64, omega: f64) -> Oscillator {
+    let w = std.f64.max(omega, 1.0)
+    Oscillator { x: initial, v: 0.0, target: initial, k: w * w, c: 2.0 * w }
+}
+
+pub fn oscillator_hud(initial: f64) -> Oscillator {
+    oscillator_critical(initial, 24.0)
+}
+
+pub fn oscillator_fluid(initial: f64) -> Oscillator {
+    oscillator_critical(initial, 18.0)
+}
+
+pub fn oscillator_at_rest(o: Oscillator) -> bool {
+    std.f64.abs(o.target - o.x) < 0.01 && std.f64.abs(o.v) < 0.02
+}
+
+pub fn oscillator_step(mut o: Oscillator, dt: f64) -> bool {
+    if (dt <= 0.0) {
+        return !oscillator_at_rest(o)
+    }
+    let rem = std.f64.min(dt, 0.1)
+    let max_h = 0.004
+    while (rem > 0.000001) {
+        let h = std.f64.min(rem, max_h)
+        let accel = o.k * (o.target - o.x) - o.c * o.v
+        o.v += h * accel
+        o.x += h * o.v
+        rem -= h
+    }
+    if (oscillator_at_rest(o)) {
+        o.x = o.target
+        o.v = 0.0
+        return false
+    }
+    true
+}
+
+pub fn oscillator_step_slice(mut items: [Oscillator], dt: f64) -> u64 {
+    let moving: u64 = 0
+    for i in 0u64..items.len {
+        if (oscillator_step(mut items[i], dt)) {
+            moving += 1
+        }
+    }
+    moving
+}
+
+// Cubic C2 smooth-minimum: continuous second derivative for kink-free specular highlights.
+pub fn smin_cubic(a: f64, b: f64, k: f64) -> f64 {
+    if (k <= 0.0001) {
+        return std.f64.min(a, b)
+    }
+    let h = std.f64.max(k - std.f64.abs(a - b), 0.0) / k
+    std.f64.min(a, b) - (h * h * h * k) / 6.0
+}
+
+pub fn smax_cubic(a: f64, b: f64, k: f64) -> f64 {
+    0.0 - smin_cubic(0.0 - a, 0.0 - b, k)
+}
+
+pub fn sdf_pill_box(px: f64, py: f64, b: SdfPillBox) -> f64 {
+    let r = std.f64.clamp(b.r, 0.0, std.f64.min(b.hx, b.hy))
+    let qx = std.f64.abs(px - b.cx) - (b.hx - r)
+    let qy = std.f64.abs(py - b.cy) - (b.hy - r)
+    let ext = std.f64.hypot(std.f64.max(qx, 0.0), std.f64.max(qy, 0.0))
+    let inn = std.f64.min(std.f64.max(qx, qy), 0.0)
+    ext + inn - r
+}
+
+pub fn sdf_link(px: f64, py: f64, seg: SdfLink) -> f64 {
+    let vx = seg.bx - seg.ax
+    let vy = seg.by - seg.ay
+    let wx = px - seg.ax
+    let wy = py - seg.ay
+    let l2 = vx * vx + vy * vy
+    let t = if (l2 <= 0.000001) {
+        0.0
+    } else {
+        std.f64.clamp((wx * vx + wy * vy) / l2, 0.0, 1.0)
+    }
+    std.f64.hypot(wx - vx * t, wy - vy * t) - std.f64.lerp(seg.ra, seg.rb, t)
+}
+
+pub fn eval_sdf_field(
+    px: f64,
+    py: f64,
+    boxes: [SdfPillBox],
+    links: [SdfLink],
+    cutouts: [SdfCutout],
+    blend_k: f64,
+) -> f64 {
+    let d = 1000000.0
+    for i in 0u64..boxes.len {
+        let bd = sdf_pill_box(px, py, boxes[i])
+        d = if (i == 0 && links.len == 0) { bd } else { smin_cubic(d, bd, blend_k) }
+    }
+    for j in 0u64..links.len {
+        d = smin_cubic(d, sdf_link(px, py, links[j]), blend_k)
+    }
+    let cut_k = std.f64.max(blend_k * 0.4, 3.0)
+    for m in 0u64..cutouts.len {
+        let c = cutouts[m]
+        let cd = std.f64.hypot(px - c.cx, py - c.cy) - c.r
+        d = smax_cubic(d, 0.0 - cd, cut_k)
+    }
+    d
+}
+
+priv fn zero_lerp(a: f64, b: f64) -> f64 {
+    let diff = a - b
+    if (std.f64.abs(diff) < 0.000001) { 0.5 } else { std.f64.clamp(a / diff, 0.0, 1.0) }
+}
+
+priv fn append_cell_iso(
+    mut out: Vec<Segment2>,
+    x0: f64,
+    y0: f64,
+    step: f64,
+    v0: f64,
+    v1: f64,
+    v2: f64,
+    v3: f64,
+) {
+    let bits: u32 = (if (v0 < 0.0) { 1u32 } else { 0u32 })
+        | (if (v1 < 0.0) { 2u32 } else { 0u32 })
+        | (if (v2 < 0.0) { 4u32 } else { 0u32 })
+        | (if (v3 < 0.0) { 8u32 } else { 0u32 })
+    if (bits == 0 || bits == 15) {
+        return
+    }
+    let e0 = Point2 { x: x0 + step * zero_lerp(v0, v1), y: y0 }
+    let e1 = Point2 { x: x0 + step, y: y0 + step * zero_lerp(v1, v2) }
+    let e2 = Point2 { x: x0 + step * zero_lerp(v3, v2), y: y0 + step }
+    let e3 = Point2 { x: x0, y: y0 + step * zero_lerp(v0, v3) }
+
+    if (bits == 1 || bits == 14) {
+        out.push(Segment2 { x0: e3.x, y0: e3.y, x1: e0.x, y1: e0.y })
+    } else if (bits == 2 || bits == 13) {
+        out.push(Segment2 { x0: e0.x, y0: e0.y, x1: e1.x, y1: e1.y })
+    } else if (bits == 3 || bits == 12) {
+        out.push(Segment2 { x0: e3.x, y0: e3.y, x1: e1.x, y1: e1.y })
+    } else if (bits == 4 || bits == 11) {
+        out.push(Segment2 { x0: e1.x, y0: e1.y, x1: e2.x, y1: e2.y })
+    } else if (bits == 6 || bits == 9) {
+        out.push(Segment2 { x0: e0.x, y0: e0.y, x1: e2.x, y1: e2.y })
+    } else if (bits == 7 || bits == 8) {
+        out.push(Segment2 { x0: e3.x, y0: e3.y, x1: e2.x, y1: e2.y })
+    } else {
+        let mid = (v0 + v1 + v2 + v3) * 0.25
+        if ((bits == 5 && mid < 0.0) || (bits == 10 && mid >= 0.0)) {
+            out.push(Segment2 { x0: e0.x, y0: e0.y, x1: e1.x, y1: e1.y })
+            out.push(Segment2 { x0: e3.x, y0: e3.y, x1: e2.x, y1: e2.y })
+        } else {
+            out.push(Segment2 { x0: e3.x, y0: e3.y, x1: e0.x, y1: e0.y })
+            out.push(Segment2 { x0: e1.x, y0: e1.y, x1: e2.x, y1: e2.y })
+        }
+    }
+}
+
+pub fn extract_iso_segments(
+    domain: BoxRect,
+    cell_pt: f64,
+    boxes: [SdfPillBox],
+    links: [SdfLink],
+    cutouts: [SdfCutout],
+    blend_k: f64,
+) -> Vec<Segment2> {
+    let out: Vec<Segment2> = []
+    if (domain.w <= 0.0 || domain.h <= 0.0 || (boxes.len == 0 && links.len == 0)) {
+        return out
+    }
+    let step = std.f64.max(cell_pt, 1.0)
+    let cols = std.num.max(std.f64.ceil(domain.w / step).to_u64(), 1u64)
+    let rows = std.num.max(std.f64.ceil(domain.h / step).to_u64(), 1u64)
+    let stride = cols + 1
+    let field: Vec<f64> = Vec.filled((rows + 1) * stride, 0.0f64)
+    for r in 0u64..=rows {
+        let py = domain.y + r.to_f64() * step
+        for c in 0u64..=cols {
+            let px = domain.x + c.to_f64() * step
+            let d = eval_sdf_field(px, py, boxes, links, cutouts, blend_k)
+            field[r * stride + c] = if (std.f64.abs(d) < 0.00001) { 0.00001 } else { d }
+        }
+    }
+    for r in 0u64..rows {
+        let y0 = domain.y + r.to_f64() * step
+        for c in 0u64..cols {
+            let x0 = domain.x + c.to_f64() * step
+            append_cell_iso(
+                mut out,
+                x0,
+                y0,
+                step,
+                field[r * stride + c],
+                field[r * stride + c + 1],
+                field[(r + 1) * stride + c + 1],
+                field[(r + 1) * stride + c],
+            )
+        }
+    }
+    out
+}
+
+priv fn same_vertex(ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    std.f64.abs(ax - bx) < 0.0000001 && std.f64.abs(ay - by) < 0.0000001
+}
+
+priv fn chaikin_closed(pts: [Point2]) -> Vec<Point2> {
+    let n = pts.len
+    if (n < 3) {
+        return pts.to_vec()
+    }
+    let out: Vec<Point2> = Vec.with_capacity(n * 2)
+    for i in 0u64..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        out.push(Point2 { x: 0.75 * a.x + 0.25 * b.x, y: 0.75 * a.y + 0.25 * b.y })
+        out.push(Point2 { x: 0.25 * a.x + 0.75 * b.x, y: 0.25 * a.y + 0.75 * b.y })
+    }
+    out
+}
+
+priv fn next_adjacent_segment(segs: [Segment2], visited: [bool], tx: f64, ty: f64) -> Option<(u64, bool)> {
+    for i in 0u64..segs.len {
+        if (!visited[i]) {
+            if (same_vertex(segs[i].x0, segs[i].y0, tx, ty)) {
+                return .Some((i, true))
+            }
+            if (same_vertex(segs[i].x1, segs[i].y1, tx, ty)) {
+                return .Some((i, false))
+            }
+        }
+    }
+    .None
+}
+
+pub fn trace_iso_contours(
+    domain: BoxRect,
+    cell_pt: f64,
+    boxes: [SdfPillBox],
+    links: [SdfLink],
+    cutouts: [SdfCutout],
+    blend_k: f64,
+) -> Vec<Vec<Point2>> {
+    let segs = extract_iso_segments(domain, cell_pt, boxes, links, cutouts, blend_k)
+    let contours: Vec<Vec<Point2>> = []
+    let n = segs.len()
+    if (n == 0) {
+        return contours
+    }
+    let visited = Vec.filled(n, false)
+    let sv = segs.view_of()
+    for s in 0u64..n {
+        if (!visited[s]) {
+            visited[s] = true
+            let ring: Vec<Point2> = [
+                Point2 { x: sv[s].x0, y: sv[s].y0 }
+                Point2 { x: sv[s].x1, y: sv[s].y1 }
+            ]
+            loop (iter: u64 = 0) {
+                if (iter >= n) {
+                    break
+                }
+                let tip = ring[ring.len() - 1]
+                if (ring.len() > 3 && same_vertex(tip.x, tip.y, ring[0].x, ring[0].y)) {
+                    ring.truncate(ring.len() - 1)
+                    break
+                }
+                if (next_adjacent_segment(sv, visited.view_of(), tip.x, tip.y) is .Some(found)) {
+                    visited[found.0] = true
+                    let nx = if (found.1) { sv[found.0].x1 } else { sv[found.0].x0 }
+                    let ny = if (found.1) { sv[found.0].y1 } else { sv[found.0].y0 }
+                    ring.push(Point2 { x: nx, y: ny })
+                    continue(iter + 1)
+                }
+                break
+            }
+            if (ring.len() >= 3) {
+                let p1 = chaikin_closed(ring.view_of())
+                contours.push(chaikin_closed(p1.view_of()))
+            }
+        }
+    }
+    contours
+}

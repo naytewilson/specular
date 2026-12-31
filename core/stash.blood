@@ -1,0 +1,113 @@
+namespace specular_core
+
+@derive(std.Json, Eq, Show)
+pub struct StashEntry {
+    pub id: str
+    pub path: str
+    pub label: str
+    pub origin: str
+    pub ocr_corpus: str
+    pub added_sec: u64
+    pub kept: bool
+}
+
+@derive(std.Json)
+pub struct StashCatalog {
+    pub entries: Vec<StashEntry>
+}
+
+// Parses macOS `com.apple.quarantine` (`flags;hex_epoch;agent;uuid`) and matches AirDrop (`sharingd`).
+pub fn quarantine_airdrop_epoch(attr_value: str) -> Option<u64> {
+    let clean = attr_value.trim()
+    if (clean.is_empty()) {
+        return .None
+    }
+    let fields = clean.split(";")
+    if (fields.len() < 3 || fields[2] != "sharingd") {
+        return .None
+    }
+    let hex_epoch = fields[1].trim()
+    if (hex_epoch.is_empty()) {
+        return .None
+    }
+    let parsed: Option<u64> = try std.num.parse_u64_radix(hex_epoch, 16)
+    parsed
+}
+
+pub fn is_screen_capture_filename(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    let valid_ext = low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".heic")
+        || low.ends_with(".mov")
+        || low.ends_with(".mp4")
+    if (!valid_ext) {
+        return false
+    }
+    low.starts_with("screenshot ")
+        || low.starts_with("screen shot ")
+        || low.starts_with("screen recording ")
+}
+
+pub fn stash_catalog_new() -> StashCatalog {
+    let entries: Vec<StashEntry> = []
+    StashCatalog { entries: entries }
+}
+
+pub fn stash_upsert(mut catalog: StashCatalog, move entry: StashEntry) {
+    for i in 0u64..catalog.entries.len() {
+        if (catalog.entries[i].path == entry.path || catalog.entries[i].id == entry.id) {
+            catalog.entries[i] = move entry
+            return
+        }
+    }
+    if (catalog.entries.len() >= 128) {
+        for i in 0u64..catalog.entries.len() {
+            if (!catalog.entries[i].kept) {
+                catalog.entries[i] = move entry
+                return
+            }
+        }
+    }
+    catalog.entries.push(move entry)
+}
+
+pub fn stash_remove(mut catalog: StashCatalog, path: str) -> bool {
+    let next: Vec<StashEntry> = []
+    let found = false
+    for i in 0u64..catalog.entries.len() {
+        if (catalog.entries[i].path == path) {
+            found = true
+        } else {
+            next.push(catalog.entries[i].clone())
+        }
+    }
+    catalog.entries = move next
+    found
+}
+
+pub fn stash_query(catalog: StashCatalog, query: str) -> Vec<u64> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let hits: Vec<(u64, u64)> = []
+    for i in 0u64..catalog.entries.len() {
+        let ok = if (q.is_empty()) {
+            true
+        } else {
+            std.text.ascii_lower_str(catalog.entries[i].label).contains(q)
+                || std.text.ascii_lower_str(catalog.entries[i].ocr_corpus).contains(q)
+        }
+        if (ok) {
+            let boost = if (catalog.entries[i].kept) { 1000000000000u64 } else { 0u64 }
+            hits.push((boost + catalog.entries[i].added_sec, i))
+        }
+    }
+    hits.sort_by({ a, b =>
+        if (a.0 > b.0) { .Less } else if (a.0 < b.0) { .Greater } else { .Equal }
+    })
+    let out: Vec<u64> = []
+    for i in 0u64..hits.len() {
+        out.push(hits[i].1)
+    }
+    out
+}
