@@ -2,6 +2,16 @@
 
 All notable changes to **Specular** are documented in this file.
 
+## [1.1.0] - 2026-12-31
+
+### Changed & Added
+- **Consumer-Grade Liquid Glass Visual Overhaul:**
+  - **Live $C^2$ Fluid Droplet Clusters (`SpecularFluidClusterView`):** Renders `smin_cubic` + Marching Squares + 2-pass Chaikin + quadratic-midpoint Bezier contours as live `CAShapeLayer` masks over `NSGlassEffectView`.
+  - **`120 Hz` `CADisplayLink` Menu-Bar Detach HUD:** Critically damped spring-animated detach transition with a fused floating action pill shelf, auto-pausing to `0.0%` idle CPU when `specular_cb_step_oscillators == 0`.
+  - **Pure Un-Veiled Refraction & `135°` Fresnel Dual-Rim Lighting:** Removed muddy full-surface contrast veils on `Refractive` and `Frosted` presets in favor of un-veiled `NSGlassEffectView` refraction, `135°` Fresnel dual-rim specular highlights, and localized glyph drop-shadows for readability over bright wallpapers.
+  - **Tactile Capsule Controls & Custom Previews:** Updated interactive HUD actions to tactile capsule controls and added custom CoreGraphics miniature preview thumbnails.
+  - **Editorial Showcase & Worker Mode:** Added an editorial warm-sunset + prism-cyan visual showcase and `--worker showcase-hud` mode for reproducible HUD rendering.
+
 ## [1.0.0] - 2026-12-31
 
 ### Added

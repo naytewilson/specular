@@ -317,17 +317,18 @@ static NSFont *SpecularHeadingFont(CGFloat size, NSFontWeight weight, BOOL mono)
         self.wantsLayer = YES;
         self.layer.masksToBounds = NO;
         SpecularMaterialTokens tok = SpecularQueryMaterial(presetId, dark);
+        CGFloat rad = tok.corner_radius_pt;
 
-        // Ambient elevation shadow
+        // Deep soft ambient elevation shadow
         self.layer.shadowColor = [NSColor blackColor].CGColor;
-        self.layer.shadowOpacity = tok.uses_native_glass ? 0.34f : 0.20f;
-        self.layer.shadowRadius = 20.0;
-        self.layer.shadowOffset = CGSizeMake(0.0, -8.0);
+        self.layer.shadowOpacity = tok.uses_native_glass ? 0.32f : 0.22f;
+        self.layer.shadowRadius = 28.0;
+        self.layer.shadowOffset = CGSizeMake(0.0, -12.0);
 
         NSView *clip = [[NSView alloc] initWithFrame:self.bounds];
         clip.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         clip.wantsLayer = YES;
-        clip.layer.cornerRadius = tok.corner_radius_pt;
+        clip.layer.cornerRadius = rad;
         clip.layer.masksToBounds = YES;
         [self addSubview:clip];
 
@@ -336,7 +337,7 @@ static NSFont *SpecularHeadingFont(CGFloat size, NSFontWeight weight, BOOL mono)
             NSView *gv = [[glassCls alloc] initWithFrame:clip.bounds];
             gv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
             if ([gv respondsToSelector:NSSelectorFromString(@"setCornerRadius:")]) {
-                ((void (*)(id, SEL, CGFloat))objc_msgSend)(gv, NSSelectorFromString(@"setCornerRadius:"), tok.corner_radius_pt);
+                ((void (*)(id, SEL, CGFloat))objc_msgSend)(gv, NSSelectorFromString(@"setCornerRadius:"), rad);
             }
             if ([gv respondsToSelector:NSSelectorFromString(@"setStyle:")]) {
                 ((void (*)(id, SEL, NSInteger))objc_msgSend)(gv, NSSelectorFromString(@"setStyle:"), (NSInteger)tok.glass_style);
@@ -349,18 +350,56 @@ static NSFont *SpecularHeadingFont(CGFloat size, NSFontWeight weight, BOOL mono)
             }
             [clip addSubview:gv];
 
-            NSView *contrastTint = [[NSView alloc] initWithFrame:clip.bounds];
-            contrastTint.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-            contrastTint.wantsLayer = YES;
-            CGFloat alpha = (presetId == 2) ? 0.54 : 0.24;
-            contrastTint.layer.backgroundColor = [NSColor colorWithSRGBRed:0.04 green:0.07 blue:0.13 alpha:alpha].CGColor;
-            [clip addSubview:contrastTint];
+            // Pure un-veiled crystal glass for Refractive (0) & Frosted (1); subtle sapphire depth only for Nocturne (2)
+            if (presetId == 2) {
+                NSView *nocturneDepth = [[NSView alloc] initWithFrame:clip.bounds];
+                nocturneDepth.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                nocturneDepth.wantsLayer = YES;
+                nocturneDepth.layer.backgroundColor = [NSColor colorWithSRGBRed:0.04 green:0.07 blue:0.14 alpha:0.22].CGColor;
+                [clip addSubview:nocturneDepth];
+            }
+
+            // Top-edge optical caustic sheen (top 22% of card: white@0.26 -> white@0.0)
+            CAGradientLayer *caustic = [CAGradientLayer layer];
+            caustic.frame = CGRectMake(0.0, clip.bounds.size.height * 0.78, clip.bounds.size.width, clip.bounds.size.height * 0.22);
+            caustic.colors = @[
+                (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.26].CGColor,
+                (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.0].CGColor
+            ];
+            caustic.startPoint = CGPointMake(0.5, 1.0);
+            caustic.endPoint = CGPointMake(0.5, 0.0);
+            [clip.layer addSublayer:caustic];
         } else {
             clip.layer.backgroundColor = SpecularSRGBA(tok.fill_rgba).CGColor;
         }
 
-        clip.layer.borderWidth = tok.border_width_pt;
-        clip.layer.borderColor = SpecularSRGBA(tok.border_rgba).CGColor;
+        // Directional 135-degree Fresnel dual-rim border masked by a 1.4 pt stroked CAShapeLayer
+        if (tok.uses_native_glass) {
+            CAGradientLayer *rimGrad = [CAGradientLayer layer];
+            rimGrad.frame = self.bounds;
+            rimGrad.colors = @[
+                (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.78].CGColor,
+                (__bridge id)[NSColor colorWithSRGBRed:0.68 green:0.92 blue:1.0 alpha:0.22].CGColor,
+                (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.42].CGColor
+            ];
+            rimGrad.locations = @[@0.0, @0.5, @1.0];
+            rimGrad.startPoint = CGPointMake(0.0, 1.0);
+            rimGrad.endPoint = CGPointMake(1.0, 0.0);
+
+            CAShapeLayer *rimMask = [CAShapeLayer layer];
+            rimMask.frame = self.bounds;
+            CGPathRef rimPath = CGPathCreateWithRoundedRect(CGRectInset(self.bounds, 0.7, 0.7), rad, rad, NULL);
+            rimMask.path = rimPath;
+            CGPathRelease(rimPath);
+            rimMask.fillColor = [NSColor clearColor].CGColor;
+            rimMask.strokeColor = [NSColor whiteColor].CGColor;
+            rimMask.lineWidth = 1.4;
+            rimGrad.mask = rimMask;
+            [self.layer addSublayer:rimGrad];
+        } else {
+            clip.layer.borderWidth = tok.border_width_pt;
+            clip.layer.borderColor = SpecularSRGBA(tok.border_rgba).CGColor;
+        }
 
         _bodyView = [[NSView alloc] initWithFrame:clip.bounds];
         _bodyView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -373,12 +412,82 @@ static NSFont *SpecularHeadingFont(CGFloat size, NSFontWeight weight, BOOL mono)
 static NSTextField *SpecularText(NSRect frame, NSString *str, NSFont *font, NSColor *color, NSTextAlignment align) {
     NSTextField *tf = [NSTextField labelWithString:(str ?: @"")];
     tf.frame = frame;
-    tf.font = font;
-    tf.textColor = color;
-    tf.alignment = align;
     tf.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSColor *c = color ?: [NSColor whiteColor];
+    NSColor *srgb = [c colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+    CGFloat brightness = srgb ? (0.299 * srgb.redComponent + 0.587 * srgb.greenComponent + 0.114 * srgb.blueComponent) : 1.0;
+
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.alignment = align;
+    ps.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithDictionary:@{
+        NSFontAttributeName: font ?: [NSFont systemFontOfSize:13.0],
+        NSForegroundColorAttributeName: c,
+        NSParagraphStyleAttributeName: ps
+    }];
+    if (brightness > 0.7) {
+        NSShadow *sh = [[NSShadow alloc] init];
+        sh.shadowBlurRadius = 2.5;
+        sh.shadowOffset = NSMakeSize(0.0, -1.0);
+        sh.shadowColor = [NSColor colorWithWhite:0.0 alpha:0.34];
+        attrs[NSShadowAttributeName] = sh;
+    }
+    tf.attributedStringValue = [[NSAttributedString alloc] initWithString:(str ?: @"") attributes:attrs];
     return tf;
 }
+
+@interface SpecularCapsuleButton : NSButton
+@property (nonatomic, assign) BOOL capsuleHighlighted;
+@property (nonatomic, strong) CALayer *hoverLayer;
+@end
+
+@implementation SpecularCapsuleButton
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *ta in self.trackingAreas) {
+        [self removeTrackingArea:ta];
+    }
+    NSTrackingArea *area = [[NSTrackingArea alloc]
+        initWithRect:self.bounds
+             options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:area];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    [CATransaction begin];
+    [CATransaction setAnimationDuration:0.14];
+    self.hoverLayer.opacity = 1.0f;
+    [CATransaction commit];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    [CATransaction begin];
+    [CATransaction setAnimationDuration:0.18];
+    self.hoverLayer.opacity = 0.0f;
+    [CATransaction commit];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    CGRect b = self.bounds;
+    CATransform3D down = CATransform3DIdentity;
+    down = CATransform3DTranslate(down, b.size.width * 0.5, b.size.height * 0.5, 0.0);
+    down = CATransform3DScale(down, 0.96, 0.96, 1.0);
+    down = CATransform3DTranslate(down, -b.size.width * 0.5, -b.size.height * 0.5, 0.0);
+    [CATransaction begin];
+    [CATransaction setAnimationDuration:0.08];
+    self.layer.transform = down;
+    [CATransaction commit];
+    [super mouseDown:event];
+    [CATransaction begin];
+    [CATransaction setAnimationDuration:0.16];
+    self.layer.transform = CATransform3DIdentity;
+    [CATransaction commit];
+}
+@end
 
 static NSButton *SpecularButtonPill(
     NSRect frame,
@@ -391,35 +500,334 @@ static NSButton *SpecularButtonPill(
     SEL action,
     NSInteger tag
 ) {
-    NSButton *b = [[NSButton alloc] initWithFrame:frame];
+    SpecularCapsuleButton *b = [[SpecularCapsuleButton alloc] initWithFrame:frame];
     b.bordered = NO;
     b.wantsLayer = YES;
-    b.layer.cornerRadius = 8.0;
+    b.layer.masksToBounds = YES;
+    b.capsuleHighlighted = highlighted;
+
+    CGFloat corner = (frame.size.height <= 42.0 && frame.size.width < 320.0)
+        ? (frame.size.height * 0.5)
+        : 14.0;
+    b.layer.cornerRadius = corner;
+
     if (highlighted) {
-        b.layer.backgroundColor = [NSColor colorWithSRGBRed:0.08 green:0.56 blue:0.96 alpha:1.0].CGColor;
+        CAGradientLayer *bg = [CAGradientLayer layer];
+        bg.frame = b.bounds;
+        bg.colors = @[
+            (__bridge id)[NSColor colorWithSRGBRed:0.10 green:0.64 blue:0.98 alpha:0.96].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.05 green:0.42 blue:0.88 alpha:0.96].CGColor
+        ];
+        bg.startPoint = CGPointMake(0.5, 1.0);
+        bg.endPoint = CGPointMake(0.5, 0.0);
+        [b.layer addSublayer:bg];
         b.layer.borderWidth = 1.0;
-        b.layer.borderColor = [NSColor colorWithSRGBRed:0.65 green:0.88 blue:1.0 alpha:0.55].CGColor;
+        b.layer.borderColor = [NSColor colorWithSRGBRed:0.75 green:0.94 blue:1.0 alpha:0.75].CGColor;
     } else if (overrideFill) {
         b.layer.backgroundColor = overrideFill.CGColor;
         b.layer.borderWidth = 1.0;
-        b.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.18].CGColor;
+        b.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.28].CGColor;
     } else {
-        b.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.10].CGColor;
+        b.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.12].CGColor;
         b.layer.borderWidth = 1.0;
-        b.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        b.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.28].CGColor;
     }
+
+    // Top-lit glass gradient sheen
+    CAGradientLayer *sheen = [CAGradientLayer layer];
+    sheen.frame = b.bounds;
+    sheen.colors = @[
+        (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.22].CGColor,
+        (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.04].CGColor
+    ];
+    sheen.startPoint = CGPointMake(0.5, 1.0);
+    sheen.endPoint = CGPointMake(0.5, 0.0);
+    [b.layer addSublayer:sheen];
+
+    // Hover brightness lift overlay
+    CALayer *hover = [CALayer layer];
+    hover.frame = b.bounds;
+    hover.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.14].CGColor;
+    hover.opacity = 0.0f;
+    [b.layer addSublayer:hover];
+    b.hoverLayer = hover;
+
     NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
     ps.alignment = NSTextAlignmentCenter;
+    NSColor *fg = fgColor ?: [NSColor whiteColor];
+    NSShadow *sh = [[NSShadow alloc] init];
+    sh.shadowBlurRadius = 2.0;
+    sh.shadowOffset = NSMakeSize(0.0, -1.0);
+    sh.shadowColor = [NSColor colorWithWhite:0.0 alpha:0.30];
     b.attributedTitle = [[NSAttributedString alloc] initWithString:(title ?: @"") attributes:@{
         NSFontAttributeName: [NSFont systemFontOfSize:fontSize weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: fgColor ?: [NSColor whiteColor],
-        NSParagraphStyleAttributeName: ps
+        NSForegroundColorAttributeName: fg,
+        NSParagraphStyleAttributeName: ps,
+        NSShadowAttributeName: sh
     }];
     b.target = target;
     b.action = action;
     b.tag = tag;
     return b;
 }
+
+// ============================================================================
+// Live C2 smin_cubic Fluid-Glass Sculpture View (Blood Marching-Squares + CADisplayLink)
+// ============================================================================
+
+typedef void (^SpecularFluidGeometryBuilder)(const double *oscValues, size_t oscCount,
+                                             double *boxesOut, size_t *boxCount,
+                                             double *linksOut, size_t *linkCount);
+
+@interface SpecularFluidClusterView : NSView
+@property (nonatomic, strong) NSView *bodyView;
+@property (nonatomic, assign) double cellPt;
+@property (nonatomic, assign) double blendK;
+- (instancetype)initWithFrame:(NSRect)frame material:(uint32_t)presetId dark:(BOOL)dark;
+- (void)setMaterial:(uint32_t)presetId dark:(BOOL)dark;
+- (void)setStaticBoxes:(const double *)boxes count:(size_t)boxCount
+                 links:(const double *)links linkCount:(size_t)linkCount;
+- (void)startSpringOscillators:(const double *)initialOsc count:(size_t)oscCount
+                       builder:(SpecularFluidGeometryBuilder)builder;
+- (void)stopDisplayLink;
+@end
+
+@implementation SpecularFluidClusterView {
+    NSView *_clipHost;
+    NSView *_glassView;
+    NSView *_nocturneDepth;
+    CAGradientLayer *_causticLayer;
+    CAShapeLayer *_contourMaskLayer;
+    CAGradientLayer *_rimGradLayer;
+    CAShapeLayer *_rimStrokeMask;
+    uint32_t _presetId;
+    BOOL _dark;
+    double _osc[5 * 16];
+    size_t _oscCount;
+    SpecularFluidGeometryBuilder _builder;
+    CADisplayLink *_displayLink;
+    CFTimeInterval _lastTs;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame material:(uint32_t)presetId dark:(BOOL)dark {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.masksToBounds = NO;
+        _cellPt = 4.0;
+        _blendK = 22.0;
+        _presetId = presetId;
+        _dark = dark;
+
+        self.layer.shadowColor = [NSColor blackColor].CGColor;
+        self.layer.shadowOpacity = 0.32f;
+        self.layer.shadowRadius = 28.0;
+        self.layer.shadowOffset = CGSizeMake(0.0, -12.0);
+
+        _clipHost = [[NSView alloc] initWithFrame:self.bounds];
+        _clipHost.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        _clipHost.wantsLayer = YES;
+        _clipHost.layer.masksToBounds = YES;
+        _contourMaskLayer = [CAShapeLayer layer];
+        _contourMaskLayer.frame = self.bounds;
+        _contourMaskLayer.fillColor = [NSColor whiteColor].CGColor;
+        _clipHost.layer.mask = _contourMaskLayer;
+        [self addSubview:_clipHost];
+
+        Class glassCls = NSClassFromString(@"NSGlassEffectView");
+        if (glassCls != Nil) {
+            _glassView = [[glassCls alloc] initWithFrame:_clipHost.bounds];
+            _glassView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            [_clipHost addSubview:_glassView];
+        }
+
+        _nocturneDepth = [[NSView alloc] initWithFrame:_clipHost.bounds];
+        _nocturneDepth.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        _nocturneDepth.wantsLayer = YES;
+        _nocturneDepth.layer.backgroundColor = [NSColor colorWithSRGBRed:0.04 green:0.07 blue:0.14 alpha:0.22].CGColor;
+        [_clipHost addSubview:_nocturneDepth];
+
+        _causticLayer = [CAGradientLayer layer];
+        _causticLayer.frame = CGRectMake(0.0, self.bounds.size.height * 0.76, self.bounds.size.width, self.bounds.size.height * 0.24);
+        _causticLayer.colors = @[
+            (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.24].CGColor,
+            (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.0].CGColor
+        ];
+        _causticLayer.startPoint = CGPointMake(0.5, 1.0);
+        _causticLayer.endPoint = CGPointMake(0.5, 0.0);
+        [_clipHost.layer addSublayer:_causticLayer];
+
+        // Sibling Fresnel rim layer above _clipHost so the 1.6 pt stroke is never clipped in half
+        _rimGradLayer = [CAGradientLayer layer];
+        _rimGradLayer.frame = self.bounds;
+        _rimGradLayer.colors = @[
+            (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.82].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.68 green:0.92 blue:1.0 alpha:0.26].CGColor,
+            (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.46].CGColor
+        ];
+        _rimGradLayer.locations = @[@0.0, @0.5, @1.0];
+        _rimGradLayer.startPoint = CGPointMake(0.0, 1.0);
+        _rimGradLayer.endPoint = CGPointMake(1.0, 0.0);
+
+        _rimStrokeMask = [CAShapeLayer layer];
+        _rimStrokeMask.frame = self.bounds;
+        _rimStrokeMask.fillColor = [NSColor clearColor].CGColor;
+        _rimStrokeMask.strokeColor = [NSColor whiteColor].CGColor;
+        _rimStrokeMask.lineWidth = 1.6;
+        _rimGradLayer.mask = _rimStrokeMask;
+        [self.layer addSublayer:_rimGradLayer];
+
+        _bodyView = [[NSView alloc] initWithFrame:self.bounds];
+        _bodyView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [self addSubview:_bodyView];
+
+        [self setMaterial:presetId dark:dark];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self stopDisplayLink];
+}
+
+- (void)stopDisplayLink {
+    if (_displayLink) {
+        [_displayLink invalidate];
+        _displayLink = nil;
+    }
+}
+
+- (void)setMaterial:(uint32_t)presetId dark:(BOOL)dark {
+    _presetId = presetId;
+    _dark = dark;
+    SpecularMaterialTokens tok = SpecularQueryMaterial(presetId, dark);
+    if (tok.uses_native_glass && _glassView) {
+        _glassView.hidden = NO;
+        _clipHost.layer.backgroundColor = [NSColor clearColor].CGColor;
+        if ([_glassView respondsToSelector:NSSelectorFromString(@"setStyle:")]) {
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(_glassView, NSSelectorFromString(@"setStyle:"), (NSInteger)tok.glass_style);
+        }
+        if ([_glassView respondsToSelector:NSSelectorFromString(@"setEffectIsInteractive:")]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(_glassView, NSSelectorFromString(@"setEffectIsInteractive:"), tok.interactive != 0);
+        }
+        if ([_glassView respondsToSelector:NSSelectorFromString(@"setTintColor:")]) {
+            NSColor *tint = (tok.fill_rgba & 0xFF) > 0 ? SpecularSRGBA(tok.fill_rgba) : [NSColor clearColor];
+            ((void (*)(id, SEL, NSColor *))objc_msgSend)(_glassView, NSSelectorFromString(@"setTintColor:"), tint);
+        }
+        _nocturneDepth.hidden = (presetId != 2);
+        _causticLayer.hidden = NO;
+        _rimGradLayer.hidden = NO;
+    } else {
+        _glassView.hidden = YES;
+        _nocturneDepth.hidden = YES;
+        _causticLayer.hidden = YES;
+        _rimGradLayer.hidden = YES;
+        _clipHost.layer.backgroundColor = SpecularSRGBA(tok.fill_rgba).CGColor;
+    }
+}
+
+- (void)applyContourBoxes:(const double *)boxes count:(size_t)boxCount
+                    links:(const double *)links linkCount:(size_t)linkCount {
+    double domCfg[6] = {-24.0, -24.0, self.bounds.size.width + 48.0, self.bounds.size.height + 48.0, _cellPt, _blendK};
+    size_t xyCap = 32768;
+    double *outXY = (double *)calloc(xyCap, sizeof(double));
+    if (!outXY) {
+        return;
+    }
+    uint32_t ringCounts[32];
+    uint32_t nRings = specular_cb_trace_contours(
+        domCfg, 6,
+        boxes, boxCount * 5,
+        links, linkCount * 6,
+        NULL, 0,
+        outXY, xyCap,
+        ringCounts, 32
+    );
+    CGMutablePathRef path = CGPathCreateMutable();
+    size_t offset = 0;
+    for (uint32_t r = 0; r < nRings; r++) {
+        uint32_t n = ringCounts[r];
+        if (n >= 3 && (offset + n) * 2 <= xyCap) {
+            CGFloat lastX = outXY[(offset + n - 1) * 2];
+            CGFloat lastY = outXY[(offset + n - 1) * 2 + 1];
+            CGFloat firstX = outXY[offset * 2];
+            CGFloat firstY = outXY[offset * 2 + 1];
+            CGPathMoveToPoint(path, NULL, (lastX + firstX) * 0.5, (lastY + firstY) * 0.5);
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t next = (i + 1) % n;
+                CGFloat px = outXY[(offset + i) * 2];
+                CGFloat py = outXY[(offset + i) * 2 + 1];
+                CGFloat nx = outXY[(offset + next) * 2];
+                CGFloat ny = outXY[(offset + next) * 2 + 1];
+                CGPathAddQuadCurveToPoint(path, NULL, px, py, (px + nx) * 0.5, (py + ny) * 0.5);
+            }
+            CGPathCloseSubpath(path);
+        }
+        offset += n;
+    }
+    free(outXY);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _contourMaskLayer.path = path;
+    _rimStrokeMask.path = path;
+    self.layer.shadowPath = path;
+    [CATransaction commit];
+    CGPathRelease(path);
+}
+
+- (void)setStaticBoxes:(const double *)boxes count:(size_t)boxCount
+                 links:(const double *)links linkCount:(size_t)linkCount {
+    [self stopDisplayLink];
+    [self applyContourBoxes:boxes count:boxCount links:links linkCount:linkCount];
+}
+
+- (void)startSpringOscillators:(const double *)initialOsc count:(size_t)oscCount
+                       builder:(SpecularFluidGeometryBuilder)builder {
+    [self stopDisplayLink];
+    if (oscCount > 16) {
+        oscCount = 16;
+    }
+    _oscCount = oscCount;
+    if (initialOsc && oscCount > 0) {
+        memcpy(_osc, initialOsc, oscCount * 5 * sizeof(double));
+    }
+    _builder = [builder copy];
+    _lastTs = CACurrentMediaTime();
+
+    double boxes[5 * 12];
+    double links[6 * 12];
+    size_t bc = 0, lc = 0;
+    if (_builder) {
+        _builder(_osc, _oscCount, boxes, &bc, links, &lc);
+        [self applyContourBoxes:boxes count:bc links:links linkCount:lc];
+    }
+
+    if ([self respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
+        _displayLink = [self displayLinkWithTarget:self selector:@selector(stepFluidSpring:)];
+        [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
+}
+
+- (void)stepFluidSpring:(CADisplayLink *)link {
+    CFTimeInterval now = link.timestamp > 0 ? link.timestamp : CACurrentMediaTime();
+    double dt = now - _lastTs;
+    _lastTs = now;
+    if (dt <= 0.0 || dt > 0.05) {
+        dt = 1.0 / 60.0;
+    }
+    uint32_t active = specular_cb_step_oscillators(_osc, _oscCount * 5, dt);
+    double boxes[5 * 12];
+    double links[6 * 12];
+    size_t bc = 0, lc = 0;
+    if (_builder) {
+        _builder(_osc, _oscCount, boxes, &bc, links, &lc);
+        [self applyContourBoxes:boxes count:bc links:links linkCount:lc];
+    }
+    if (active == 0) {
+        link.paused = YES;
+    }
+}
+@end
 
 @interface SpecularHUDPanel : NSPanel
 @end
@@ -458,54 +866,101 @@ static SpecularHUDPanel *SpecularMakeHUDPanel(NSRect rect) {
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = self.bounds;
+    CGFloat W = b.size.width;
+    CGFloat H = b.size.height;
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
 
-    // Midnight sapphire -> glacier cyan -> deep emerald aurora studio backdrop
-    CGFloat locs[4] = {0.0, 0.40, 0.74, 1.0};
+    // Deep twilight indigo (#0B1026) base sweeping to midnight marine
+    CGFloat locs[4] = {0.0, 0.38, 0.72, 1.0};
     NSArray *cols = @[
-        (__bridge id)[NSColor colorWithSRGBRed:0.03 green:0.05 blue:0.11 alpha:1.0].CGColor,
-        (__bridge id)[NSColor colorWithSRGBRed:0.05 green:0.16 blue:0.32 alpha:1.0].CGColor,
-        (__bridge id)[NSColor colorWithSRGBRed:0.06 green:0.38 blue:0.48 alpha:1.0].CGColor,
-        (__bridge id)[NSColor colorWithSRGBRed:0.10 green:0.20 blue:0.42 alpha:1.0].CGColor
+        (__bridge id)[NSColor colorWithSRGBRed:0.043 green:0.063 blue:0.149 alpha:1.0].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.078 green:0.086 blue:0.220 alpha:1.0].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.055 green:0.165 blue:0.286 alpha:1.0].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.043 green:0.075 blue:0.173 alpha:1.0].CGColor
     ];
     CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, locs);
-    CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(b.size.width, b.size.height), 0);
+    CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(W, H), 0);
     CGGradientRelease(grad);
 
-    // Luminous diagonal optical caustic ribbon so live NSGlassEffectView refraction is unmistakably visible!
-    CGFloat rLocs[3] = {0.0, 0.5, 1.0};
-    NSArray *rCols = @[
-        (__bridge id)[NSColor colorWithSRGBRed:0.12 green:0.78 blue:0.96 alpha:0.42].CGColor,
-        (__bridge id)[NSColor colorWithSRGBRed:0.16 green:0.92 blue:0.68 alpha:0.24].CGColor,
-        (__bridge id)[NSColor colorWithSRGBRed:0.05 green:0.10 blue:0.22 alpha:0.0].CGColor
+    // Warm golden-amber & coral sunset diagonal caustic ribbon (#F97316 / #FB7185 / #FACC15)
+    CGFloat rLocs[3] = {0.0, 0.48, 1.0};
+    NSArray *warmCols = @[
+        (__bridge id)[NSColor colorWithSRGBRed:0.980 green:0.800 blue:0.082 alpha:0.46].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.976 green:0.451 blue:0.086 alpha:0.36].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.984 green:0.443 blue:0.522 alpha:0.0].CGColor
     ];
-    CGGradientRef rad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)rCols, rLocs);
+    CGGradientRef warmRad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)warmCols, rLocs);
     CGContextDrawRadialGradient(
-        ctx, rad,
-        CGPointMake(b.size.width * 0.34, b.size.height * 0.62), 0,
-        CGPointMake(b.size.width * 0.34, b.size.height * 0.62), b.size.width * 0.48,
+        ctx, warmRad,
+        CGPointMake(W * 0.28, H * 0.34), 0,
+        CGPointMake(W * 0.28, H * 0.34), W * 0.44,
         kCGGradientDrawsBeforeStartLocation
     );
-    CGGradientRelease(rad);
+    CGGradientRelease(warmRad);
 
-    NSArray *r2Cols = @[
-        (__bridge id)[NSColor colorWithSRGBRed:0.38 green:0.48 blue:1.0 alpha:0.38].CGColor,
-        (__bridge id)[NSColor colorWithSRGBRed:0.12 green:0.64 blue:0.98 alpha:0.18].CGColor,
-        (__bridge id)[NSColor colorWithSRGBRed:0.04 green:0.06 blue:0.14 alpha:0.0].CGColor
+    NSArray *coralCols = @[
+        (__bridge id)[NSColor colorWithSRGBRed:0.984 green:0.443 blue:0.522 alpha:0.44].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.976 green:0.451 blue:0.086 alpha:0.22].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.043 green:0.063 blue:0.149 alpha:0.0].CGColor
     ];
-    CGGradientRef rad2 = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)r2Cols, rLocs);
+    CGGradientRef coralRad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)coralCols, rLocs);
     CGContextDrawRadialGradient(
-        ctx, rad2,
-        CGPointMake(b.size.width * 0.78, b.size.height * 0.36), 0,
-        CGPointMake(b.size.width * 0.78, b.size.height * 0.36), b.size.width * 0.42,
+        ctx, coralRad,
+        CGPointMake(W * 0.56, H * 0.22), 0,
+        CGPointMake(W * 0.56, H * 0.22), W * 0.38,
         kCGGradientDrawsBeforeStartLocation
     );
-    CGGradientRelease(rad2);
+    CGGradientRelease(coralRad);
 
-    // Top menu bar strip
-    [[NSColor colorWithSRGBRed:0.03 green:0.05 blue:0.10 alpha:0.48] setFill];
-    NSRectFillUsingOperation(NSMakeRect(0, b.size.height - 32.0, b.size.width, 32.0), NSCompositingOperationSourceOver);
+    // Intersecting luminous glacier cyan & emerald prism beams (#38BDF8 / #34D399)
+    NSArray *cyanCols = @[
+        (__bridge id)[NSColor colorWithSRGBRed:0.220 green:0.741 blue:0.973 alpha:0.48].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.204 green:0.827 blue:0.600 alpha:0.28].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.043 green:0.063 blue:0.149 alpha:0.0].CGColor
+    ];
+    CGGradientRef cyanRad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cyanCols, rLocs);
+    CGContextDrawRadialGradient(
+        ctx, cyanRad,
+        CGPointMake(W * 0.72, H * 0.68), 0,
+        CGPointMake(W * 0.72, H * 0.68), W * 0.46,
+        kCGGradientDrawsBeforeStartLocation
+    );
+    CGGradientRelease(cyanRad);
+
+    NSArray *emeraldCols = @[
+        (__bridge id)[NSColor colorWithSRGBRed:0.204 green:0.827 blue:0.600 alpha:0.36].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.220 green:0.741 blue:0.973 alpha:0.18].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.043 green:0.063 blue:0.149 alpha:0.0].CGColor
+    ];
+    CGGradientRef emRad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)emeraldCols, rLocs);
+    CGContextDrawRadialGradient(
+        ctx, emRad,
+        CGPointMake(W * 0.34, H * 0.78), 0,
+        CGPointMake(W * 0.34, H * 0.78), W * 0.36,
+        kCGGradientDrawsBeforeStartLocation
+    );
+    CGGradientRelease(emRad);
+
+    // Subtle crisp optical light arcs so NSGlassEffectView refraction visibly bends light across curved necks
+    CGContextSaveGState(ctx);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineWidth(ctx, 2.2);
+    CGContextSetRGBStrokeColor(ctx, 1.0, 0.88, 0.62, 0.24);
+    CGContextMoveToPoint(ctx, -W * 0.05, H * 0.16);
+    CGContextAddCurveToPoint(ctx, W * 0.28, H * 0.54, W * 0.62, H * 0.22, W * 1.05, H * 0.74);
+    CGContextStrokePath(ctx);
+
+    CGContextSetLineWidth(ctx, 1.8);
+    CGContextSetRGBStrokeColor(ctx, 0.42, 0.88, 1.0, 0.28);
+    CGContextMoveToPoint(ctx, -W * 0.05, H * 0.78);
+    CGContextAddCurveToPoint(ctx, W * 0.32, H * 0.48, W * 0.66, H * 0.82, W * 1.05, H * 0.32);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+
+    // Translucent top menu bar strip
+    [[NSColor colorWithSRGBRed:0.04 green:0.06 blue:0.14 alpha:0.38] setFill];
+    NSRectFillUsingOperation(NSMakeRect(0, H - 32.0, W, 32.0), NSCompositingOperationSourceOver);
     CGColorSpaceRelease(cs);
 }
 @end
@@ -617,337 +1072,626 @@ static BOOL SpecularRenderPrismIcon(NSString *outPath) {
     return ok;
 }
 
+@interface SpecularMiniThumbView : NSView
+@property (nonatomic, assign) NSInteger kind; // 0=photo, 1=pdf, 2=video, 3=weights, 4=sunset, 5=sketch, 6=ray
+@end
+
+@implementation SpecularMiniThumbView
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    CGRect b = self.bounds;
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGPathRef clip = CGPathCreateWithRoundedRect(b, 10.0, 10.0, NULL);
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, clip);
+    CGContextClip(ctx);
+
+    CGFloat locs[2] = {0.0, 1.0};
+    NSArray *cols = nil;
+    if (_kind == 0 || _kind == 4) {
+        cols = @[
+            (__bridge id)[NSColor colorWithSRGBRed:0.98 green:0.52 blue:0.24 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.18 green:0.32 blue:0.68 alpha:1.0].CGColor
+        ];
+    } else if (_kind == 1 || _kind == 5) {
+        cols = @[
+            (__bridge id)[NSColor colorWithSRGBRed:0.94 green:0.96 blue:0.99 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.82 green:0.88 blue:0.95 alpha:1.0].CGColor
+        ];
+    } else if (_kind == 2) {
+        cols = @[
+            (__bridge id)[NSColor colorWithSRGBRed:0.14 green:0.68 blue:0.94 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.14 green:0.22 blue:0.46 alpha:1.0].CGColor
+        ];
+    } else {
+        cols = @[
+            (__bridge id)[NSColor colorWithSRGBRed:0.12 green:0.78 blue:0.66 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithSRGBRed:0.12 green:0.18 blue:0.38 alpha:1.0].CGColor
+        ];
+    }
+    CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, locs);
+    CGContextDrawLinearGradient(ctx, g, CGPointMake(0, 0), CGPointMake(b.size.width, b.size.height), 0);
+    CGGradientRelease(g);
+
+    if (_kind == 0 || _kind == 4) {
+        // Alpine peak + warm sun disc
+        CGContextSetRGBFillColor(ctx, 1.0, 0.90, 0.56, 0.92);
+        CGContextFillEllipseInRect(ctx, CGRectMake(b.size.width * 0.62, b.size.height * 0.58, 12, 12));
+        CGContextSetRGBFillColor(ctx, 0.08, 0.12, 0.24, 0.85);
+        CGContextMoveToPoint(ctx, 0, 0);
+        CGContextAddLineToPoint(ctx, b.size.width * 0.42, b.size.height * 0.56);
+        CGContextAddLineToPoint(ctx, b.size.width * 0.72, b.size.height * 0.22);
+        CGContextAddLineToPoint(ctx, b.size.width, b.size.height * 0.44);
+        CGContextAddLineToPoint(ctx, b.size.width, 0);
+        CGContextClosePath(ctx);
+        CGContextFillPath(ctx);
+    } else if (_kind == 1 || _kind == 5) {
+        // Crisp document lines + redaction bar
+        CGContextSetRGBFillColor(ctx, 0.22, 0.28, 0.38, 0.65);
+        CGContextFillRect(ctx, CGRectMake(7, b.size.height - 14, b.size.width - 14, 3));
+        CGContextFillRect(ctx, CGRectMake(7, b.size.height - 22, b.size.width - 20, 3));
+        CGContextSetRGBFillColor(ctx, 0.06, 0.08, 0.12, 0.92);
+        CGContextFillRect(ctx, CGRectMake(7, b.size.height - 32, b.size.width - 18, 5));
+        CGContextSetRGBFillColor(ctx, 0.12, 0.52, 0.92, 0.85);
+        CGContextFillRect(ctx, CGRectMake(7, 8, b.size.width * 0.46, 3));
+    } else if (_kind == 2) {
+        // Play triangle glyph
+        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 0.92);
+        CGFloat cx = b.size.width * 0.5, cy = b.size.height * 0.5;
+        CGContextMoveToPoint(ctx, cx - 5, cy + 7);
+        CGContextAddLineToPoint(ctx, cx + 8, cy);
+        CGContextAddLineToPoint(ctx, cx - 5, cy - 7);
+        CGContextClosePath(ctx);
+        CGContextFillPath(ctx);
+    } else {
+        // Tensor matrix / optical ray prism
+        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.88);
+        CGContextSetLineWidth(ctx, 1.6);
+        CGFloat cx = b.size.width * 0.5, cy = b.size.height * 0.5;
+        CGContextMoveToPoint(ctx, cx, cy + 11);
+        CGContextAddLineToPoint(ctx, cx - 10, cy - 8);
+        CGContextAddLineToPoint(ctx, cx + 10, cy - 8);
+        CGContextClosePath(ctx);
+        CGContextStrokePath(ctx);
+    }
+
+    CGContextRestoreGState(ctx);
+    CGContextSetLineWidth(ctx, 1.0);
+    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.36);
+    CGContextAddPath(ctx, clip);
+    CGContextStrokePath(ctx);
+    CGPathRelease(clip);
+    CGColorSpaceRelease(cs);
+}
+@end
+
+@interface SpecularPrismCanvasView : NSView
+@end
+
+@implementation SpecularPrismCanvasView
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    CGRect b = self.bounds;
+    CGFloat W = b.size.width, H = b.size.height;
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+
+    // Subtle studio gradient inside the Creative Studio Canvas
+    CGFloat locs[2] = {0.0, 1.0};
+    NSArray *cols = @[
+        (__bridge id)[NSColor colorWithSRGBRed:0.08 green:0.12 blue:0.24 alpha:0.65].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.14 green:0.22 blue:0.38 alpha:0.45].CGColor
+    ];
+    CGGradientRef g = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, locs);
+    CGContextDrawLinearGradient(ctx, g, CGPointMake(0, 0), CGPointMake(W, H), 0);
+    CGGradientRelease(g);
+
+    // Incident light beam + dispersed warm coral/gold/cyan spectrum rays
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineWidth(ctx, 4.5);
+    CGContextSetRGBStrokeColor(ctx, 1.0, 0.98, 0.96, 0.92);
+    CGContextMoveToPoint(ctx, W * 0.08, H * 0.44);
+    CGContextAddLineToPoint(ctx, W * 0.41, H * 0.52);
+    CGContextStrokePath(ctx);
+
+    CGFloat rays[3][4] = {
+        {0.98, 0.80, 0.24, 0.92},
+        {0.98, 0.46, 0.52, 0.90},
+        {0.24, 0.82, 0.98, 0.94}
+    };
+    CGFloat endY[3] = {H * 0.68, H * 0.50, H * 0.32};
+    for (int i = 0; i < 3; i++) {
+        CGContextSetLineWidth(ctx, 5.0);
+        CGContextSetRGBStrokeColor(ctx, rays[i][0], rays[i][1], rays[i][2], rays[i][3]);
+        CGContextMoveToPoint(ctx, W * 0.58, H * (0.54 - i * 0.04));
+        CGContextAddLineToPoint(ctx, W * 0.92, endY[i]);
+        CGContextStrokePath(ctx);
+    }
+
+    // Translucent equilateral glass prism
+    CGMutablePathRef tri = CGPathCreateMutable();
+    CGPathMoveToPoint(tri, NULL, W * 0.50, H * 0.78);
+    CGPathAddLineToPoint(tri, NULL, W * 0.32, H * 0.26);
+    CGPathAddLineToPoint(tri, NULL, W * 0.68, H * 0.26);
+    CGPathCloseSubpath(tri);
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, tri);
+    CGContextClip(ctx);
+    NSArray *pCols = @[
+        (__bridge id)[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.42].CGColor,
+        (__bridge id)[NSColor colorWithSRGBRed:0.32 green:0.84 blue:1.0 alpha:0.22].CGColor
+    ];
+    CGGradientRef pg = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)pCols, locs);
+    CGContextDrawLinearGradient(ctx, pg, CGPointMake(W * 0.34, H * 0.78), CGPointMake(W * 0.66, H * 0.26), 0);
+    CGGradientRelease(pg);
+    CGContextRestoreGState(ctx);
+
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextSetLineWidth(ctx, 2.2);
+    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.88);
+    CGContextAddPath(ctx, tri);
+    CGContextStrokePath(ctx);
+    CGPathRelease(tri);
+    CGColorSpaceRelease(cs);
+}
+@end
+
+static void SpecularBuildHUDGeometry(double dropOffset, double *boxesOut, size_t *boxCount,
+                                     double *linksOut, size_t *linkCount) {
+    // 500 x 308 pt coordinate space (y=0 bottom, y=308 top menu bar)
+    // 1. Top Menu-Bar Liquid Droplet Anchor (hx=44, hy=12, r=12)
+    // 2. Main Sculptural Glass Lens (hx=228, hy=94, r=28)
+    // 3. Fused Floating Action Pill Shelf (hx=204, hy=28, r=24)
+    double mainCy = 186.0 + dropOffset;
+    double shelfCy = 46.0 + dropOffset * 1.15;
+    double boxes[15] = {
+        250.0, 294.0,  44.0, 12.0, 12.0,
+        250.0, mainCy, 228.0, 94.0, 28.0,
+        250.0, shelfCy, 204.0, 28.0, 24.0
+    };
+    // Tapered liquid neck from menu bar droplet (ra=16 -> rb=22) + twin bridges to lower action shelf
+    double links[18] = {
+        250.0, 292.0, 16.0, 250.0, mainCy + 74.0, 22.0,
+        164.0, mainCy - 78.0, 14.0, 164.0, shelfCy + 18.0, 14.0,
+        336.0, mainCy - 78.0, 14.0, 336.0, shelfCy + 18.0, 14.0
+    };
+    memcpy(boxesOut, boxes, sizeof(boxes));
+    *boxCount = 3;
+    memcpy(linksOut, links, sizeof(links));
+    *linkCount = 3;
+}
+
+static SpecularFluidClusterView *SpecularBuildHUDClusterView(
+    NSRect frame,
+    uint32_t materialId,
+    id target,
+    SEL materialAction,
+    SEL forgeAction,
+    SEL tileAction,
+    SEL quitAction,
+    BOOL animateFromMenuBar
+) {
+    BOOL dark = (materialId != 3);
+    SpecularFluidClusterView *cluster = [[SpecularFluidClusterView alloc]
+        initWithFrame:frame
+             material:materialId
+                 dark:dark];
+    cluster.cellPt = 2.5;
+    cluster.blendK = 20.0;
+
+    if (animateFromMenuBar) {
+        double initOsc[5] = {54.0, 0.0, 0.0, 576.0, 48.0};
+        [cluster startSpringOscillators:initOsc count:1 builder:^(const double *oscValues, size_t oscCount,
+                                                                  double *boxesOut, size_t *boxCount,
+                                                                  double *linksOut, size_t *linkCount) {
+            double drop = (oscCount > 0) ? oscValues[0] : 0.0;
+            SpecularBuildHUDGeometry(drop, boxesOut, boxCount, linksOut, linkCount);
+        }];
+    } else {
+        double boxes[15];
+        double links[18];
+        size_t bc = 0, lc = 0;
+        SpecularBuildHUDGeometry(0.0, boxes, &bc, links, &lc);
+        [cluster setStaticBoxes:boxes count:bc links:links linkCount:lc];
+    }
+
+    SpecularMaterialTokens tok = SpecularQueryMaterial(materialId, dark);
+    NSColor *fg = SpecularSRGBA(tok.text_rgba);
+    SpecularPowerSnapshot pwr = SpecularProbePower();
+    NSString *audio = SpecularActiveAudioRoute();
+    NSString *shortAudio = [audio containsString:@"Speaker"] ? @"Speakers" : audio;
+    NSString *statusPillText = pwr.available
+        ? [NSString stringWithFormat:@"%d%% · Quiet %.1f W · %@", pwr.pct, fabs(pwr.signed_watts), shortAudio]
+        : [NSString stringWithFormat:@"AC Power · Quiet · %@", shortAudio];
+
+    // Main Sculptural Glass Lens contents (centered around y=186, h=188)
+    [cluster.bodyView addSubview:SpecularText(
+        NSMakeRect(42, 232, 160, 26),
+        @"Specular",
+        SpecularHeadingFont(20.0, NSFontWeightBold, tok.mono_headers != 0),
+        fg,
+        NSTextAlignmentLeft
+    )];
+    [cluster.bodyView addSubview:SpecularButtonPill(
+        NSMakeRect(204, 231, 254, 26),
+        statusPillText,
+        NO,
+        [NSColor colorWithWhite:(dark ? 1.0 : 0.0) alpha:(dark ? 0.14 : 0.07)],
+        fg, 11.5, nil, NULL, 0
+    )];
+
+    [cluster.bodyView addSubview:SpecularText(
+        NSMakeRect(42, 198, 416, 18),
+        @"Materials  ·  Liquid Lenses & Fluid Clusters",
+        [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+        [fg colorWithAlphaComponent:0.82],
+        NSTextAlignmentLeft
+    )];
+
+    NSArray<NSString *> *mats = @[@"Refractive", @"Frosted", @"Nocturne", @"Daylight"];
+    for (uint32_t m = 0; m < 4; m++) {
+        [cluster.bodyView addSubview:SpecularButtonPill(
+            NSMakeRect(42 + m * 106.0, 146, 98, 34),
+            mats[m],
+            (m == materialId), nil, (m == materialId ? [NSColor whiteColor] : fg),
+            12.0, target, materialAction, (NSInteger)m
+        )];
+    }
+
+    [cluster.bodyView addSubview:SpecularText(
+        NSMakeRect(42, 112, 416, 16),
+        @"Drop any photo, PDF, video, or model weight to process locally",
+        [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
+        [fg colorWithAlphaComponent:0.74],
+        NSTextAlignmentCenter
+    )];
+
+    // Fused Floating Action Pill Shelf contents (centered at y=46, h=56)
+    [cluster.bodyView addSubview:SpecularButtonPill(
+        NSMakeRect(66, 30, 148, 32), @"Inspect & Redact…", NO, nil, fg, 12.0, target, forgeAction, 0)];
+    [cluster.bodyView addSubview:SpecularButtonPill(
+        NSMakeRect(222, 30, 134, 32), @"Golden 62% Stage", NO, nil, fg, 12.0, target, tileAction, 0)];
+    [cluster.bodyView addSubview:SpecularButtonPill(
+        NSMakeRect(364, 30, 70, 32), @"Quit", NO,
+        [NSColor colorWithSRGBRed:0.86 green:0.22 blue:0.28 alpha:0.30],
+        (dark ? [NSColor whiteColor] : fg), 12.0, target, quitAction, 0)];
+
+    return cluster;
+}
+
 static void SpecularPopulateShowcase(NSView *canvas) {
     CGFloat W = canvas.bounds.size.width;
     CGFloat H = canvas.bounds.size.height;
     SpecularPowerSnapshot pwr = SpecularProbePower();
-    NSString *topProc = SpecularHighestEnergyProcess();
     NSString *audioDev = SpecularActiveAudioRoute();
+    NSString *shortAudio = [audioDev containsString:@"Speaker"] ? @"Speakers" : audioDev;
 
-    // Menu bar strip
+    // Translucent top menu bar strip text
     [canvas addSubview:SpecularText(
         NSMakeRect(20, H - 25, 480, 18),
-        @"   Specular   Command   Forge   Grid Tiler   Profiles",
+        @"   Specular   Liquid Lenses   Fluid Clusters   Materials",
         [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
         [NSColor colorWithWhite:1.0 alpha:0.94],
         NSTextAlignmentLeft
     )];
-    NSString *telemetryRight = pwr.available
-        ? [NSString stringWithFormat:@"%+.2f W  ·  %d%% (%d cyc)  ·  %@  ·  0 Sockets",
-           pwr.signed_watts, pwr.pct, pwr.cycles, audioDev]
-        : [NSString stringWithFormat:@"AC Power  ·  %@  ·  0 Sockets", audioDev];
+    NSString *menuRight = pwr.available
+        ? [NSString stringWithFormat:@"%d%% · Quiet %.1f W · %@", pwr.pct, fabs(pwr.signed_watts), shortAudio]
+        : [NSString stringWithFormat:@"AC Power · Quiet · %@", shortAudio];
     [canvas addSubview:SpecularText(
-        NSMakeRect(W - 560, H - 25, 540, 18),
-        telemetryRight,
-        [NSFont monospacedDigitSystemFontOfSize:12.5 weight:NSFontWeightMedium],
+        NSMakeRect(W - 460, H - 25, 440, 18),
+        menuRight,
+        [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium],
         [NSColor colorWithWhite:1.0 alpha:0.94],
         NSTextAlignmentRight
     )];
 
-    // Wrap all live glass cards in macOS 27's native NSGlassEffectContainerView (16 pt HIG merge spacing)!
-    NSView *hostContainer = canvas;
-    Class containerCls = NSClassFromString(@"NSGlassEffectContainerView");
-    if (containerCls != Nil) {
-        NSView *gc = [[containerCls alloc] initWithFrame:canvas.bounds];
-        if ([gc respondsToSelector:NSSelectorFromString(@"setSpacing:")]) {
-            ((void (*)(id, SEL, CGFloat))objc_msgSend)(gc, NSSelectorFromString(@"setSpacing:"), 16.0);
-        }
-        [canvas addSubview:gc];
-        if ([gc respondsToSelector:NSSelectorFromString(@"contentView")]) {
-            NSView *cv = ((NSView *(*)(id, SEL))objc_msgSend)(gc, NSSelectorFromString(@"contentView"));
-            if (cv) {
-                hostContainer = cv;
-            } else {
-                hostContainer = gc;
-            }
-        }
-    }
+    // 1. TOP CENTER MENU-BAR LIQUID DETACH SCULPTURE (SpecularFluidClusterView)
+    NSRect topFrame = NSMakeRect((W - 860.0) * 0.5, H - 188.0, 860.0, 160.0);
+    SpecularFluidClusterView *topLens = [[SpecularFluidClusterView alloc]
+        initWithFrame:topFrame material:0 dark:YES];
+    topLens.cellPt = 2.5;
+    topLens.blendK = 22.0;
+    double topBoxes[10] = {
+        430.0, 148.0, 62.0, 10.0, 10.0,
+        430.0,  64.0, 414.0, 52.0, 28.0
+    };
+    double topLinks[6] = {
+        430.0, 146.0, 18.0, 430.0, 106.0, 26.0
+    };
+    [topLens setStaticBoxes:topBoxes count:2 links:topLinks linkCount:1];
+    [canvas addSubview:topLens];
 
-    // 1. TOP COMMAND HUD & SILICON TELEMETRY BAR (Centered architectural command palette)
-    SpecularGlassCard *hud = [[SpecularGlassCard alloc]
-        initWithFrame:NSMakeRect(48, H - 172, W - 96, 116)
-             material:0
-                 dark:YES];
-    [hostContainer addSubview:hud];
-
-    [hud.bodyView addSubview:SpecularText(
-        NSMakeRect(24, 74, 620, 24),
-        @"△  Specular 1.0  ·  Blood v0.0.28 + Direct macOS 27 NSGlassEffectView",
-        SpecularHeadingFont(16.5, NSFontWeightBold, NO),
-        [NSColor whiteColor],
-        NSTextAlignmentLeft
-    )];
-    NSString *probeTag = [NSString stringWithFormat:@"IORegistry %.0f µs  ·  Top Energy: %@  ·  ⌃⌃ / Menu Bar",
-                          (double)pwr.elapsed_ns / 1000.0, topProc];
-    [hud.bodyView addSubview:SpecularText(
-        NSMakeRect(W - 560, 76, 440, 20),
-        probeTag,
-        [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium],
-        [NSColor colorWithSRGBRed:0.56 green:0.88 blue:1.0 alpha:0.95],
-        NSTextAlignmentRight
-    )];
-    [hud.bodyView addSubview:SpecularButtonPill(
-        NSMakeRect(24, 22, 820, 36),
-        @"⌕   Inspect GGUF/Safetensors weights, burn PDF PII at 300 DPI, export 15 fps GIF, or tile 61.8% GoldenFocus…",
-        NO,
-        [NSColor colorWithSRGBRed:0.03 green:0.06 blue:0.12 alpha:0.42],
-        [NSColor colorWithWhite:1.0 alpha:0.86],
-        12.5, nil, NULL, 0
+    [topLens.bodyView addSubview:SpecularButtonPill(
+        NSMakeRect(34, 46, 396, 36),
+        @"⌕  Drop any photo, PDF, video, or model weight…",
+        NO, [NSColor colorWithWhite:1.0 alpha:0.12],
+        [NSColor colorWithWhite:1.0 alpha:0.92], 12.5, nil, NULL, 0
     )];
     NSArray<NSString *> *presets = @[@"Refractive", @"Frosted", @"Nocturne", @"Daylight"];
     for (NSUInteger i = 0; i < presets.count; i++) {
-        [hud.bodyView addSubview:SpecularButtonPill(
-            NSMakeRect(868 + i * 134.0, 22, 124, 36),
-            presets[i],
-            (i == 0), nil, [NSColor whiteColor], 12.0, nil, NULL, 0
+        [topLens.bodyView addSubview:SpecularButtonPill(
+            NSMakeRect(442 + i * 96.0, 48, 88, 32),
+            presets[i], (i == 0), nil, [NSColor whiteColor], 11.5, nil, NULL, 0
         )];
     }
 
-    // 2. LEFT COLUMN: AI WEIGHTS & ZERO-RESIDENT-RAM PRIVACY FORGE
-    SpecularGlassCard *forgeCard = [[SpecularGlassCard alloc]
-        initWithFrame:NSMakeRect(48, 208, 464, 556)
-             material:0
-                 dark:YES];
-    [hostContainer addSubview:forgeCard];
+    // 2. LEFT FUSED VISUAL DROP & QUICK-ACTION SCULPTURE (Main gallery lens + side quick-drop bubble)
+    NSRect leftFrame = NSMakeRect(28.0, 212.0, 476.0, 528.0);
+    SpecularFluidClusterView *leftCluster = [[SpecularFluidClusterView alloc]
+        initWithFrame:leftFrame material:0 dark:YES];
+    leftCluster.cellPt = 2.5;
+    leftCluster.blendK = 22.0;
+    double leftBoxes[10] = {
+        208.0, 264.0, 196.0, 250.0, 28.0,
+        432.0, 396.0,  32.0,  62.0, 28.0
+    };
+    double leftLinks[6] = {
+        388.0, 396.0, 18.0, 412.0, 396.0, 16.0
+    };
+    [leftCluster setStaticBoxes:leftBoxes count:2 links:leftLinks linkCount:1];
+    [canvas addSubview:leftCluster];
 
-    [forgeCard.bodyView addSubview:SpecularText(
-        NSMakeRect(24, 512, 416, 22),
-        @"Ephemeral Privacy, Media & Weights Forge",
-        SpecularHeadingFont(15.0, NSFontWeightBold, NO),
+    [leftCluster.bodyView addSubview:SpecularText(
+        NSMakeRect(34, 474, 340, 24),
+        @"Fluid Drop Studio",
+        SpecularHeadingFont(17.0, NSFontWeightBold, NO),
         [NSColor whiteColor],
         NSTextAlignmentLeft
     )];
-    [forgeCard.bodyView addSubview:SpecularText(
-        NSMakeRect(24, 488, 424, 18),
-        @"dlopen-isolated --worker children · 0 B dirty pages retained",
-        [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular],
-        [NSColor colorWithWhite:1.0 alpha:0.74],
+    [leftCluster.bodyView addSubview:SpecularText(
+        NSMakeRect(34, 452, 340, 18),
+        @"Instant on-device cutouts, redaction & model inspection",
+        [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular],
+        [NSColor colorWithWhite:1.0 alpha:0.82],
         NSTextAlignmentLeft
     )];
+    [leftCluster.bodyView addSubview:SpecularText(
+        NSMakeRect(408, 384, 48, 24),
+        @"+",
+        SpecularHeadingFont(22.0, NSFontWeightBold, NO),
+        [NSColor whiteColor],
+        NSTextAlignmentCenter
+    )];
 
-    NSArray<NSArray<NSString *> *> *forgeRows = @[
-        @[@"qwen3_4b_instruct_q4_k_m.gguf", @"Pure-Blood GGUF v3 · 291 tensors · 26 KV pairs · 0.4 ms", @"Weights"],
-        @[@"vendor_settlement_2026.pdf", @"300 DPI Quartz Raster Burn · Luhn/SSN/Email · Zero-PII Verified", @"Redact"],
-        @[@"viewport_capture_60hz.mov", @"15 fps · 640 px Even-Aligned GIF · 0.92 H.264 Bitrate Solver", @"Media"],
-        @[@"field_interview_raw.heic", @"Vision Foreground Isolate · 1/8th Face Mosaic · EXIF Stripped", @"Vision"],
-        @[@"pipeline_manifest.json", @"Atomic Pretty-Print & Schema Token Check · SHA-256 Digest", @"Verify"]
+    NSArray<NSArray<NSString *> *> *dropItems = @[
+        @[@"Alpine Subject.heic", @"Instant Cutout & Face Privacy", @"Isolate"],
+        @[@"Studio Agreement.pdf", @"300 DPI Clean Redaction", @"Redact"],
+        @[@"Canvas Reel.mov", @"15 fps Crisp GIF · Smart Size", @"Convert"],
+        @[@"Qwen3-4B-Instruct.gguf", @"291 Tensors · Instant Header Peek", @"Inspect"]
     ];
-    for (NSUInteger r = 0; r < forgeRows.count; r++) {
-        CGFloat ry = 386.0 - r * 88.0;
-        NSView *rowBox = [[NSView alloc] initWithFrame:NSMakeRect(20, ry, 424, 76)];
-        rowBox.wantsLayer = YES;
-        rowBox.layer.cornerRadius = 12.0;
-        rowBox.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:(r == 0 ? 0.16 : 0.09)].CGColor;
-        rowBox.layer.borderWidth = 1.0;
-        rowBox.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:(r == 0 ? 0.34 : 0.16)].CGColor;
+    for (NSUInteger r = 0; r < dropItems.count; r++) {
+        CGFloat ry = 350.0 - r * 102.0;
+        NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(30, ry, 356, 86)];
+        row.wantsLayer = YES;
+        row.layer.cornerRadius = 16.0;
+        row.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:(r == 0 ? 0.16 : 0.10)].CGColor;
+        row.layer.borderWidth = 1.0;
+        row.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.26].CGColor;
 
-        [rowBox addSubview:SpecularText(
-            NSMakeRect(16, 44, 304, 20),
-            forgeRows[r][0],
-            [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightSemibold],
+        SpecularMiniThumbView *thumb = [[SpecularMiniThumbView alloc] initWithFrame:NSMakeRect(12, 15, 56, 56)];
+        thumb.kind = (NSInteger)r;
+        [row addSubview:thumb];
+
+        [row addSubview:SpecularText(
+            NSMakeRect(80, 48, 184, 20),
+            dropItems[r][0],
+            SpecularHeadingFont(13.0, NSFontWeightSemibold, NO),
             [NSColor whiteColor],
             NSTextAlignmentLeft
         )];
-        [rowBox addSubview:SpecularButtonPill(
-            NSMakeRect(328, 42, 82, 22),
-            forgeRows[r][2],
-            (r <= 1), nil, [NSColor whiteColor], 10.5, nil, NULL, 0
-        )];
-        [rowBox addSubview:SpecularText(
-            NSMakeRect(16, 16, 392, 18),
-            forgeRows[r][1],
+        [row addSubview:SpecularText(
+            NSMakeRect(80, 24, 186, 18),
+            dropItems[r][1],
             [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
-            [NSColor colorWithWhite:1.0 alpha:0.78],
+            [NSColor colorWithWhite:1.0 alpha:0.82],
             NSTextAlignmentLeft
         )];
-        [forgeCard.bodyView addSubview:rowBox];
+        [row addSubview:SpecularButtonPill(
+            NSMakeRect(272, 28, 72, 30),
+            dropItems[r][2], (r == 0), nil, [NSColor whiteColor], 11.5, nil, NULL, 0
+        )];
+        [leftCluster.bodyView addSubview:row];
     }
 
-    // 3. CENTER-RIGHT: 8-POINT HIG SPATIAL GRID TILER (61.8% GoldenFocus + Profiles)
-    SpecularGlassCard *tilerCard = [[SpecularGlassCard alloc]
-        initWithFrame:NSMakeRect(528, 208, 624, 556)
+    // 3. CENTER TACTILE GOLDENFOCUS (61.8% / 38.2%) SPATIAL STAGE (SpecularGlassCard)
+    SpecularGlassCard *stageCard = [[SpecularGlassCard alloc]
+        initWithFrame:NSMakeRect(516.0, 224.0, 668.0, 504.0)
              material:0
                  dark:YES];
-    [hostContainer addSubview:tilerCard];
+    [canvas addSubview:stageCard];
 
-    [tilerCard.bodyView addSubview:SpecularText(
-        NSMakeRect(24, 512, 420, 22),
-        @"8-Point Spatial Grid Tiler  ·  GoldenFocus (61.8% / 38.2%)",
-        SpecularHeadingFont(15.0, NSFontWeightBold, NO),
+    [stageCard.bodyView addSubview:SpecularText(
+        NSMakeRect(24, 462, 360, 24),
+        @"GoldenFocus Spatial Stage",
+        SpecularHeadingFont(17.0, NSFontWeightBold, NO),
         [NSColor whiteColor],
         NSTextAlignmentLeft
     )];
-    NSArray<NSString *> *topologies = @[@"SplitColumns", @"QuadMatrix", @"GoldenFocus", @"CenterStage"];
-    for (NSUInteger t = 0; t < topologies.count; t++) {
-        [tilerCard.bodyView addSubview:SpecularButtonPill(
-            NSMakeRect(24 + t * 146.0, 466, 136, 30),
-            topologies[t],
-            (t == 2), nil, [NSColor whiteColor], 11.5, nil, NULL, 0
-        )];
-    }
+    [stageCard.bodyView addSubview:SpecularButtonPill(
+        NSMakeRect(496, 460, 148, 28),
+        @"61.8% / 38.2% Snap",
+        YES, nil, [NSColor whiteColor], 11.5, nil, NULL, 0
+    )];
 
-    // Live computed GoldenFocus frames from Blood's `specular_cb_compute_tiles`!
-    double stageDelta[5] = {24.0, 32.0, 576.0, 412.0, 0.0};
+    double stageDelta[5] = {24.0, 24.0, 620.0, 418.0, 0.0};
     double wIn[3] = {0.618, 0.191, 0.191};
     double wOut[3] = {0};
     double fOut[12] = {0};
     specular_cb_compute_tiles(stageDelta, 5, 2, -1, wIn, 3, 3, wOut, 3, fOut, 12);
 
-    NSArray<NSArray<NSString *> *> *paneTitles = @[
-        @[@"● ● ●   Terminal — blood test --release",
-          @"ok: check\nok: 6/6 native release tests passed (0 heap allocs in oscillator loop)\nok: 0 lint findings · 0 bandage findings · 0.0% duplicated\n\nSteady-state footprint: 10.9 MiB idle -> 11.4 MiB post-OCR/Cutout/PDF (vs 37.6 MiB)\nCritically damped zeta = 1.0 (k = 576, c = 48) · C2 cubic smin contours"],
-        @[@"● ● ●   Route Cache & Guard",
-          @"• 256-entry power-of-two LRU\n• 64 pt snap / 112 pt release\n• 250 ms lock-free hook guard"],
-        @[@"● ● ●   Profile: Systems Lab",
-          @"• Terminal (61.8% primary)\n• Docs + Profiler (38.2% rail)\n• JSON atomic state store"]
-    ];
+    NSArray<NSString *> *winTitles = @[@"Creative Studio Canvas", @"Research Notes", @"Media Inspector"];
     for (int p = 0; p < 3; p++) {
         NSRect pr = NSMakeRect(fOut[p * 4], fOut[p * 4 + 1], fOut[p * 4 + 2], fOut[p * 4 + 3]);
         NSView *pane = [[NSView alloc] initWithFrame:pr];
         pane.wantsLayer = YES;
-        pane.layer.cornerRadius = 12.0;
-        pane.layer.backgroundColor = [NSColor colorWithSRGBRed:0.05 green:0.08 blue:0.14 alpha:0.92].CGColor;
+        pane.layer.cornerRadius = 16.0;
+        pane.layer.masksToBounds = YES;
+        pane.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.12].CGColor;
         pane.layer.borderWidth = 1.0;
-        pane.layer.borderColor = [NSColor colorWithSRGBRed:0.48 green:0.82 blue:1.0 alpha:0.32].CGColor;
+        pane.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.32].CGColor;
 
+        // Traffic light dots + window title
+        CGFloat dotColors[3][3] = {{1.0, 0.38, 0.34}, {1.0, 0.78, 0.24}, {0.20, 0.84, 0.44}};
+        for (int d = 0; d < 3; d++) {
+            NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(14 + d * 14.0, pr.size.height - 24, 9, 9)];
+            dot.wantsLayer = YES;
+            dot.layer.cornerRadius = 4.5;
+            dot.layer.backgroundColor = [NSColor colorWithSRGBRed:dotColors[d][0] green:dotColors[d][1] blue:dotColors[d][2] alpha:0.92].CGColor;
+            [pane addSubview:dot];
+        }
         [pane addSubview:SpecularText(
-            NSMakeRect(14, pr.size.height - 30, pr.size.width - 28, 18),
-            paneTitles[p][0],
-            [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
-            [NSColor colorWithSRGBRed:0.66 green:0.90 blue:1.0 alpha:1.0],
+            NSMakeRect(60, pr.size.height - 28, pr.size.width - 72, 18),
+            winTitles[p],
+            SpecularHeadingFont(12.5, NSFontWeightSemibold, NO),
+            [NSColor whiteColor],
             NSTextAlignmentLeft
         )];
-        NSTextField *body = [NSTextField wrappingLabelWithString:paneTitles[p][1]];
-        body.frame = NSMakeRect(14, 14, pr.size.width - 28, pr.size.height - 54);
-        body.font = [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular];
-        body.textColor = [NSColor colorWithWhite:0.94 alpha:0.92];
-        [pane addSubview:body];
-        [tilerCard.bodyView addSubview:pane];
+
+        if (p == 0) {
+            SpecularPrismCanvasView *art = [[SpecularPrismCanvasView alloc]
+                initWithFrame:NSMakeRect(12, 12, pr.size.width - 24, pr.size.height - 48)];
+            art.wantsLayer = YES;
+            art.layer.cornerRadius = 12.0;
+            art.layer.masksToBounds = YES;
+            [pane addSubview:art];
+        } else if (p == 1) {
+            [pane addSubview:SpecularText(
+                NSMakeRect(16, pr.size.height - 72, pr.size.width - 32, 20),
+                @"Light Dispersion Study",
+                SpecularHeadingFont(13.0, NSFontWeightSemibold, NO),
+                [NSColor whiteColor],
+                NSTextAlignmentLeft
+            )];
+            [pane addSubview:SpecularText(
+                NSMakeRect(16, 22, pr.size.width - 32, pr.size.height - 100),
+                @"Amber & cyan caustics across C2 glass.",
+                [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
+                [NSColor colorWithWhite:1.0 alpha:0.84],
+                NSTextAlignmentLeft
+            )];
+        } else {
+            [pane addSubview:SpecularText(
+                NSMakeRect(16, pr.size.height - 72, pr.size.width - 32, 20),
+                @"Active Lens Properties",
+                SpecularHeadingFont(13.0, NSFontWeightSemibold, NO),
+                [NSColor whiteColor],
+                NSTextAlignmentLeft
+            )];
+            [pane addSubview:SpecularText(
+                NSMakeRect(16, 22, pr.size.width - 32, pr.size.height - 100),
+                @"Clear Glass · 135° Fresnel Rim",
+                [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
+                [NSColor colorWithWhite:1.0 alpha:0.84],
+                NSTextAlignmentLeft
+            )];
+        }
+        [stageCard.bodyView addSubview:pane];
     }
 
-    // 4. FAR-RIGHT: OCR STASH DRAWER & AIRDROP QUARANTINE FILTER
-    SpecularGlassCard *stashCard = [[SpecularGlassCard alloc]
-        initWithFrame:NSMakeRect(1168, 208, 304, 556)
-             material:0
-                 dark:YES];
-    [hostContainer addSubview:stashCard];
+    // 4. RIGHT BEZEL ORGANIC SCREEN-EDGE STASH DROPLET (SpecularFluidClusterView swelling from right edge)
+    NSRect rightFrame = NSMakeRect(W - 318.0, 224.0, 318.0, 504.0);
+    SpecularFluidClusterView *stashDrop = [[SpecularFluidClusterView alloc]
+        initWithFrame:rightFrame material:0 dark:YES];
+    stashDrop.cellPt = 2.5;
+    stashDrop.blendK = 24.0;
+    double rightBoxes[10] = {
+        178.0, 252.0, 134.0, 236.0, 30.0,
+        304.0, 252.0,  20.0, 120.0, 16.0
+    };
+    double rightLinks[6] = {
+        280.0, 252.0, 34.0, 310.0, 252.0, 44.0
+    };
+    [stashDrop setStaticBoxes:rightBoxes count:2 links:rightLinks linkCount:1];
+    [canvas addSubview:stashDrop];
 
-    [stashCard.bodyView addSubview:SpecularText(
-        NSMakeRect(20, 512, 264, 22),
-        @"OCR Stash & AirDrop Shelf",
-        SpecularHeadingFont(15.0, NSFontWeightBold, NO),
+    [stashDrop.bodyView addSubview:SpecularText(
+        NSMakeRect(66, 448, 220, 24),
+        @"Edge Stash",
+        SpecularHeadingFont(17.0, NSFontWeightBold, NO),
         [NSColor whiteColor],
         NSTextAlignmentLeft
     )];
-    [stashCard.bodyView addSubview:SpecularButtonPill(
-        NSMakeRect(20, 468, 264, 30),
-        @"⌕  Filter Vision OCR corpus…",
-        NO,
-        [NSColor colorWithWhite:0.0 alpha:0.28],
-        [NSColor colorWithWhite:1.0 alpha:0.78],
-        11.5, nil, NULL, 0
+    [stashDrop.bodyView addSubview:SpecularText(
+        NSMakeRect(66, 426, 220, 18),
+        @"Recent captures & AirDrop shelf",
+        [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular],
+        [NSColor colorWithWhite:1.0 alpha:0.82],
+        NSTextAlignmentLeft
     )];
 
     NSArray<NSArray<NSString *> *> *stashItems = @[
-        @[@"ane_compute_plan.png", @"OCR: 128 ops placed on ANE"],
-        @[@"vmmap_specular_neo.png", @"OCR: 10.9M idle · 11.4M post-job"],
-        @[@"board_schematic_r2.pdf", @"AirDrop · sharingd verified"],
-        @[@"spirv_ray_pass_04.png", @"Capture · 0.15 ms frame time"]
+        @[@"Sunset Study.png", @"Vision OCR Indexed"],
+        @[@"Board Sketch.pdf", @"AirDrop Ready"],
+        @[@"Ray Pass.png", @"Studio Capture"]
     ];
     for (NSUInteger s = 0; s < stashItems.count; s++) {
-        CGFloat sy = 362.0 - s * 106.0;
-        NSView *sc = [[NSView alloc] initWithFrame:NSMakeRect(20, sy, 264, 90)];
+        CGFloat sy = 314.0 - s * 116.0;
+        NSView *sc = [[NSView alloc] initWithFrame:NSMakeRect(62, sy, 228, 96)];
         sc.wantsLayer = YES;
-        sc.layer.cornerRadius = 12.0;
-        sc.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.10].CGColor;
+        sc.layer.cornerRadius = 16.0;
+        sc.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.12].CGColor;
         sc.layer.borderWidth = 1.0;
-        sc.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.18].CGColor;
+        sc.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.26].CGColor;
+
+        SpecularMiniThumbView *st = [[SpecularMiniThumbView alloc] initWithFrame:NSMakeRect(12, 20, 56, 56)];
+        st.kind = (NSInteger)(4 + s);
+        [sc addSubview:st];
+
         [sc addSubview:SpecularText(
-            NSMakeRect(14, 50, 236, 20),
+            NSMakeRect(78, 52, 138, 20),
             stashItems[s][0],
-            [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
+            SpecularHeadingFont(13.0, NSFontWeightSemibold, NO),
             [NSColor whiteColor],
             NSTextAlignmentLeft
         )];
         [sc addSubview:SpecularText(
-            NSMakeRect(14, 22, 236, 18),
+            NSMakeRect(78, 28, 138, 18),
             stashItems[s][1],
             [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
-            [NSColor colorWithSRGBRed:0.62 green:0.92 blue:0.84 alpha:0.95],
+            [NSColor colorWithSRGBRed:0.74 green:0.96 blue:0.90 alpha:0.95],
             NSTextAlignmentLeft
         )];
-        [stashCard.bodyView addSubview:sc];
+        [stashDrop.bodyView addSubview:sc];
     }
 
-    // 5. BOTTOM BAR: 4 WCAG AAA SURFACE MATERIALS GALLERY
-    SpecularGlassCard *matBar = [[SpecularGlassCard alloc]
-        initWithFrame:NSMakeRect(48, 36, W - 96, 148)
-             material:0
-                 dark:YES];
-    [hostContainer addSubview:matBar];
-
-    [matBar.bodyView addSubview:SpecularText(
-        NSMakeRect(24, 110, 780, 20),
-        @"Four WCAG-Calibrated Surface Materials  (Apple 8-Point Spatial Grid · 16 pt Radius & Merge Spacing)",
-        SpecularHeadingFont(13.5, NSFontWeightBold, NO),
-        [NSColor whiteColor],
-        NSTextAlignmentLeft
-    )];
-    [matBar.bodyView addSubview:SpecularButtonPill(
-        NSMakeRect(W - 384, 106, 264, 28),
-        @"MIT Open Source · 100% Local · 0 Telemetry",
-        YES, nil, [NSColor whiteColor], 11.5, nil, NULL, 0
-    )];
-
+    // 5. BOTTOM FLOATING JEWEL DOCK: 4 side-by-side rounded material lenses floating over the caustic ribbon
     NSArray<NSArray<NSString *> *> *matCards = @[
-        @[@"0 · Refractive", @"Interactive Clear NSGlassEffectView"],
-        @[@"1 · Frosted", @"Regular Translucent Material Blur"],
-        @[@"2 · Nocturne", @"#0B101C Sapphire Glass (14.6:1 AAA)"],
-        @[@"3 · Daylight", @"#F4F6F9 Studio Alabaster (16.1:1 AAA)"]
+        @[@"Refractive", @"Clear Liquid Glass · Live Caustics"],
+        @[@"Frosted", @"Soft Translucent Studio Diffusion"],
+        @[@"Nocturne", @"Deep Sapphire Glass · High Contrast"],
+        @[@"Daylight", @"Crisp Alabaster · Editorial Clarity"]
     ];
+    CGFloat dockW = 336.0;
+    CGFloat dockGap = 24.0;
+    CGFloat dockStart = (W - (dockW * 4.0 + dockGap * 3.0)) * 0.5;
     for (uint32_t m = 0; m < 4; m++) {
         BOOL darkTile = (m != 3);
         SpecularGlassCard *tile = [[SpecularGlassCard alloc]
-            initWithFrame:NSMakeRect(24 + m * 348.0, 18, 332, 76)
+            initWithFrame:NSMakeRect(dockStart + m * (dockW + dockGap), 42.0, dockW, 118.0)
                  material:m
                      dark:darkTile];
         SpecularMaterialTokens mtok = SpecularQueryMaterial(m, darkTile);
         NSColor *ink = SpecularSRGBA(mtok.text_rgba);
         [tile.bodyView addSubview:SpecularText(
-            NSMakeRect(16, 42, 300, 20),
+            NSMakeRect(22, 68, dockW - 44.0, 24),
             matCards[m][0],
-            SpecularHeadingFont(13.0, NSFontWeightBold, mtok.mono_headers != 0),
+            SpecularHeadingFont(16.0, NSFontWeightBold, mtok.mono_headers != 0),
             ink,
             NSTextAlignmentLeft
         )];
         [tile.bodyView addSubview:SpecularText(
-            NSMakeRect(16, 18, 300, 16),
+            NSMakeRect(22, 34, dockW - 44.0, 20),
             matCards[m][1],
-            [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
-            [ink colorWithAlphaComponent:0.78],
+            [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium],
+            [ink colorWithAlphaComponent:0.84],
             NSTextAlignmentLeft
         )];
-        [matBar.bodyView addSubview:tile];
+        [canvas addSubview:tile];
     }
 }
 
-static BOOL SpecularCaptureShowcasePNG(NSString *outPath) {
-    [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-
-    NSRect frame = NSMakeRect(80, 80, 1520, 960);
-    NSWindow *win = [[NSWindow alloc]
-        initWithContentRect:frame
-                  styleMask:NSWindowStyleMaskBorderless
-                    backing:NSBackingStoreBuffered
-                      defer:NO];
-    win.opaque = YES;
-    win.releasedWhenClosed = NO;
-    SpecularAuroraBackdropView *canvas = [[SpecularAuroraBackdropView alloc]
-        initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
-    win.contentView = canvas;
-    SpecularPopulateShowcase(canvas);
-
+static BOOL SpecularCaptureWindowPNG(NSWindow *win, NSView *canvas, NSString *outPath) {
     [win orderFrontRegardless];
     [canvas layoutSubtreeIfNeeded];
     [win displayIfNeeded];
@@ -1006,6 +1750,58 @@ static BOOL SpecularCaptureShowcasePNG(NSString *outPath) {
     CFRelease(dst);
     CGImageRelease(img);
     return ok;
+}
+
+static BOOL SpecularCaptureShowcasePNG(NSString *outPath) {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    NSRect frame = NSMakeRect(80, 80, 1520, 960);
+    NSWindow *win = [[NSWindow alloc]
+        initWithContentRect:frame
+                  styleMask:NSWindowStyleMaskBorderless
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    win.opaque = YES;
+    win.releasedWhenClosed = NO;
+    SpecularAuroraBackdropView *canvas = [[SpecularAuroraBackdropView alloc]
+        initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+    win.contentView = canvas;
+    SpecularPopulateShowcase(canvas);
+    return SpecularCaptureWindowPNG(win, canvas, outPath);
+}
+
+static BOOL SpecularCaptureShowcaseHUDPNG(NSString *outPath) {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    NSRect frame = NSMakeRect(120, 120, 960, 620);
+    NSWindow *win = [[NSWindow alloc]
+        initWithContentRect:frame
+                  styleMask:NSWindowStyleMaskBorderless
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    win.opaque = YES;
+    win.releasedWhenClosed = NO;
+    SpecularAuroraBackdropView *canvas = [[SpecularAuroraBackdropView alloc]
+        initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+    win.contentView = canvas;
+
+    // Top menu bar strip text
+    [canvas addSubview:SpecularText(
+        NSMakeRect(20, 620.0 - 25.0, 420, 18),
+        @"   Specular   Liquid Lenses   Materials",
+        [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
+        [NSColor colorWithWhite:1.0 alpha:0.94],
+        NSTextAlignmentLeft
+    )];
+
+    // Centered 500 x 308 fused 3-body Menu-Bar Detach + Command Lens + Floating Action Shelf HUD
+    SpecularFluidClusterView *hud = SpecularBuildHUDClusterView(
+        NSMakeRect((960.0 - 500.0) * 0.5, 620.0 - 32.0 - 308.0, 500.0, 308.0),
+        0, nil, NULL, NULL, NULL, NULL, NO
+    );
+    [canvas addSubview:hud];
+
+    return SpecularCaptureWindowPNG(win, canvas, outPath);
 }
 
 // ============================================================================
@@ -1763,79 +2559,32 @@ static NSImage *SpecularMakeTemplatePrismGlyph(void) {
 - (void)toggleCommandHUD:(id)sender {
     (void)sender;
     if (_hudPanel.isVisible) {
+        if ([_hudPanel.contentView isKindOfClass:[SpecularFluidClusterView class]]) {
+            [(SpecularFluidClusterView *)_hudPanel.contentView stopDisplayLink];
+        }
         [_hudPanel orderOut:nil];
         return;
     }
     NSScreen *scr = [NSScreen mainScreen];
     NSRect vf = scr.visibleFrame;
-    NSRect r = NSMakeRect(NSMaxX(vf) - 488.0, NSMaxY(vf) - 252.0, 472.0, 236.0);
-    SpecularHUDPanel *panel = SpecularMakeHUDPanel(r);
-    SpecularGlassCard *card = [[SpecularGlassCard alloc]
-        initWithFrame:NSMakeRect(0, 0, 472, 236)
-             material:_materialId
-                 dark:(_materialId != 3)];
-    SpecularMaterialTokens tok = SpecularQueryMaterial(_materialId, (_materialId != 3));
-    NSColor *fg = SpecularSRGBA(tok.text_rgba);
-
-    SpecularPowerSnapshot pwr = SpecularProbePower();
-    NSString *topApp = SpecularHighestEnergyProcess();
-    NSString *audio = SpecularActiveAudioRoute();
-
-    [card.bodyView addSubview:SpecularText(
-        NSMakeRect(20, 194, 432, 22),
-        @"△  Specular  ·  Silicon & Workspace HUD",
-        SpecularHeadingFont(15.0, NSFontWeightBold, tok.mono_headers != 0),
-        fg,
-        NSTextAlignmentLeft
-    )];
-    NSString *pwrLine = pwr.available
-        ? [NSString stringWithFormat:@"Power: %d%% (%+.2f W · %d cyc · %.0f µs)  ·  Peak: %@",
-           pwr.pct, pwr.signed_watts, pwr.cycles, (double)pwr.elapsed_ns / 1000.0, topApp]
-        : [NSString stringWithFormat:@"Power: AC  ·  Peak: %@  ·  Audio: %@", topApp, audio];
-    [card.bodyView addSubview:SpecularText(
-        NSMakeRect(20, 166, 432, 18),
-        pwrLine,
-        [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium],
-        [fg colorWithAlphaComponent:0.84],
-        NSTextAlignmentLeft
-    )];
-    [card.bodyView addSubview:SpecularText(
-        NSMakeRect(20, 144, 432, 16),
-        [NSString stringWithFormat:@"Audio Route: %@  ·  Double-Tap ⌃⌃ Anywhere", audio],
-        [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
-        [fg colorWithAlphaComponent:0.74],
-        NSTextAlignmentLeft
-    )];
-
-    NSArray<NSString *> *mats = @[@"Refractive", @"Frosted", @"Nocturne", @"Daylight"];
-    for (uint32_t m = 0; m < 4; m++) {
-        [card.bodyView addSubview:SpecularButtonPill(
-            NSMakeRect(20 + m * 110.0, 98, 102, 30),
-            mats[m],
-            (m == _materialId), nil, fg, 11.5, self, @selector(switchMaterial:), (NSInteger)m
-        )];
+    NSRect r = NSMakeRect(NSMaxX(vf) - 516.0, NSMaxY(vf) - 308.0, 500.0, 308.0);
+    if (!_hudPanel) {
+        _hudPanel = SpecularMakeHUDPanel(r);
+    } else {
+        [_hudPanel setFrame:r display:NO];
     }
-
-    [card.bodyView addSubview:SpecularButtonPill(
-        NSMakeRect(20, 52, 138, 30), @"Forge File…", NO, nil, fg, 12.0, self, @selector(openForgePicker:), 0)];
-    [card.bodyView addSubview:SpecularButtonPill(
-        NSMakeRect(166, 52, 138, 30), @"Tile Golden 62%", NO, nil, fg, 12.0, self, @selector(tileGoldenPair:), 0)];
-    [card.bodyView addSubview:SpecularButtonPill(
-        NSMakeRect(312, 52, 140, 30), @"Quit Specular", NO,
-        [NSColor colorWithSRGBRed:0.82 green:0.18 blue:0.24 alpha:0.32], [NSColor whiteColor], 12.0,
-        self, @selector(quitApp:), 0)];
-
-    [card.bodyView addSubview:SpecularText(
-        NSMakeRect(20, 16, 432, 16),
-        @"Blood v0.0.28 · Direct NSGlassEffectView · 0 Network Sockets",
-        [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular],
-        [fg colorWithAlphaComponent:0.62],
-        NSTextAlignmentCenter
-    )];
-
-    panel.contentView = card;
-    _hudPanel = panel;
-    [panel orderFrontRegardless];
+    SpecularFluidClusterView *cluster = SpecularBuildHUDClusterView(
+        NSMakeRect(0, 0, 500.0, 308.0),
+        _materialId,
+        self,
+        @selector(switchMaterial:),
+        @selector(openForgePicker:),
+        @selector(tileGoldenPair:),
+        @selector(quitApp:),
+        YES
+    );
+    _hudPanel.contentView = cluster;
+    [_hudPanel orderFrontRegardless];
 }
 
 - (void)switchMaterial:(NSButton *)sender {
@@ -1847,8 +2596,29 @@ static NSImage *SpecularMakeTemplatePrismGlyph(void) {
         t.arguments = @[@"--state", @"set-material", [NSString stringWithFormat:@"%u", _materialId]];
         [t launchAndReturnError:nil];
     }
-    [_hudPanel orderOut:nil];
-    [self toggleCommandHUD:nil];
+    if (_hudPanel.isVisible && [_hudPanel.contentView isKindOfClass:[SpecularFluidClusterView class]]) {
+        SpecularFluidClusterView *cluster = (SpecularFluidClusterView *)_hudPanel.contentView;
+        [cluster setMaterial:_materialId dark:(_materialId != 3)];
+        // Refresh pill highlights and foreground ink in-place without tearing down the panel
+        SpecularFluidClusterView *fresh = SpecularBuildHUDClusterView(
+            NSMakeRect(0, 0, 500.0, 308.0),
+            _materialId,
+            self,
+            @selector(switchMaterial:),
+            @selector(openForgePicker:),
+            @selector(tileGoldenPair:),
+            @selector(quitApp:),
+            NO
+        );
+        for (NSView *sub in [cluster.bodyView.subviews copy]) {
+            [sub removeFromSuperview];
+        }
+        for (NSView *sub in [fresh.bodyView.subviews copy]) {
+            [sub removeFromSuperview];
+            [cluster.bodyView addSubview:sub];
+        }
+        [cluster setNeedsDisplay:YES];
+    }
 }
 
 - (void)openForgePicker:(id)sender {
@@ -2103,6 +2873,12 @@ int64_t specular_host_run_worker(
         }
         if ([op isEqualToString:@"showcase"]) {
             BOOL ok = SpecularCaptureShowcasePNG(a1);
+            NSString *j = [NSString stringWithFormat:@"{\"ok\":%@,\"output\":\"%@\"}",
+                           ok ? @"true" : @"false", SpecularEscapeJson(a1)];
+            return SpecularEmitJson(j, ok, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"showcase-hud"]) {
+            BOOL ok = SpecularCaptureShowcaseHUDPNG(a1);
             NSString *j = [NSString stringWithFormat:@"{\"ok\":%@,\"output\":\"%@\"}",
                            ok ? @"true" : @"false", SpecularEscapeJson(a1)];
             return SpecularEmitJson(j, ok, out_ptr, out_cap);

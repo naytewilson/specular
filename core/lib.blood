@@ -51,7 +51,7 @@ pub struct Segment2 {
 }
 
 pub fn version() -> str {
-    "1.0.0"
+    "1.1.0"
 }
 
 pub fn material_from_id(id: u32) -> MaterialPreset {
@@ -92,8 +92,8 @@ pub fn material_tokens(preset: MaterialPreset, dark_mode: u32) -> MaterialTokens
             merge_spacing_pt: 16.0
             corner_radius_pt: 16.0
             border_width_pt: 1.0
-            fill_rgba: if (dark) { 0xDCEEFF14u32 } else { 0xFFFFFF22u32 }
-            border_rgba: if (dark) { 0xDCEEFF58u32 } else { 0xFFFFFF78u32 }
+            fill_rgba: if (dark) { 0xFFFFFF0Au32 } else { 0xFFFFFF18u32 }
+            border_rgba: if (dark) { 0xFFFFFF88u32 } else { 0xFFFFFFA8u32 }
             text_rgba: if (dark) { 0xF8FAFCFFu32 } else { 0x0F172AFFu32 }
             mono_headers: 0
         }

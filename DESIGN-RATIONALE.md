@@ -8,18 +8,18 @@ Every physical constant, color token, spatial threshold, and media parameter in 
   A 1D spring-damper $a = \omega_0^2(x_{\text{target}} - x) - 2\zeta\omega_0 v$ achieves fastest convergence without overshoot at critical damping $\zeta = 1.0$, giving stiffness $k = \omega_0^2$ and damping $c = 2\omega_0$:
   - **HUD Panels ($\omega_0 = 24\text{ rad/s}$):** $k = 576.0$, $c = 48.0$ ($98\%$ settled in $4/\omega_0 \approx 167\text{ ms}$).
   - **Fluid Layout Transitions ($\omega_0 = 18\text{ rad/s}$):** $k = 324.0$, $c = 36.0$ ($98\%$ settled in $\approx 222\text{ ms}$).
-  - **Integration & Rest Epsilon:** Semi-implicit Euler sub-stepped at $\Delta t \le 4\text{ ms}$ ($250\text{ Hz}$); rest reached at $|x_{\text{target}} - x| < 0.01\text{ pt}$ and $|v| < 0.02\text{ pt/s}$ (sub-pixel on 2x/3x Retina displays).
-- **Cubic $C^2$ Smooth-Minimum SDF (`smin_cubic`):**
-  Uses Inigo Quilez's cubic polynomial smooth-minimum $h = \max(k - |a - b|, 0)/k$, $\min(a,b) - \frac{1}{6} k h^3$ so merged glass islands have continuous second derivatives ($C^2$ curvature continuity prevents specular highlight kinks), contoured via Marching Squares and 2-pass Chaikin corner-cutting.
+  - **Integration, Display Pacing & Idle Auto-Pause (`v1.1.0`):** Semi-implicit Euler sub-stepped at $\Delta t \le 4\text{ ms}$ ($250\text{ Hz}$); rest reached at $|x_{\text{target}} - x| < 0.01\text{ pt}$ and $|v| < 0.02\text{ pt/s}$ (sub-pixel on 2x/3x Retina displays). A `60/120 Hz` `CADisplayLink` drives oscillator stepping only while motion is active and automatically pauses itself when `specular_cb_step_oscillators == 0`, yielding `0.0%` idle CPU at rest.
+- **Cubic $C^2$ Smooth-Minimum SDF (`smin_cubic`) & Live Glass Masking (`v1.1.0`):**
+  Uses Inigo Quilez's cubic polynomial smooth-minimum $h = \max(k - |a - b|, 0)/k$, $\min(a,b) - \frac{1}{6} k h^3$ so merged glass islands have continuous second derivatives ($C^2$ curvature continuity prevents specular highlight kinks). In `v1.1.0`, the extracted contour pipeline—Marching Squares isoline extraction, 2-pass Chaikin corner-cutting, and quadratic-midpoint Bezier curve smoothing—drives live `CAShapeLayer` masks directly over `NSGlassEffectView` instances so fluid droplet bridges refract desktop content in real time.
 
 ## 2. Four WCAG-Calibrated Surface Materials (`core/lib.blood`)
 
-All spatial radii and container merge distances sit on Apple's **8-point spatial grid** (`corner_radius = 16.0 pt`, `merge_spacing = 16.0 pt`):
+All spatial radii and container merge distances sit on Apple's **8-point spatial grid** (`corner_radius = 16.0 pt`, `merge_spacing = 16.0 pt`). In `v1.1.0`, `Refractive` and `Frosted` preserve pure, un-veiled `NSGlassEffectView` optical refraction with zero muddy full-surface contrast veils; foreground legibility over bright refracted wallpapers is maintained via localized glyph drop-shadows paired with `135°` Fresnel dual-rim specular lighting along the glass perimeter:
 
 | ID | Preset | Backing | Palette & WCAG Contrast Basis |
 |---|---|---|---|
-| `0` | **Refractive** | `NSGlassEffectView` (`Clear`, `effectIsInteractive = YES`) | Live macOS 27 WindowServer clear refraction with `#DCEEFF66` cool-ice rim. |
-| `1` | **Frosted** | `NSGlassEffectView` (`Regular`) | Standard Apple regular translucent material blur for busy desktop backgrounds. |
+| `0` | **Refractive** | `NSGlassEffectView` (`Clear`, `effectIsInteractive = YES`) | Pure un-veiled live macOS 27 WindowServer clear refraction with `135°` Fresnel dual-rim highlights (`#DCEEFF66` cool-ice rim) and localized glyph drop-shadows. |
+| `1` | **Frosted** | `NSGlassEffectView` (`Regular`) | Pure un-veiled Apple regular translucent material blur with `135°` Fresnel dual-rim lighting and localized glyph drop-shadows for busy desktop backgrounds. |
 | `2` | **Nocturne** | Tinted `NSGlassEffectView` (`Clear`, interactive) | Midnight sapphire tint `#0B101CE0` with `#F1F5F9FF` Slate-100 foreground (`14.6:1` WCAG AAA) and `#7CC4FF48` cyan specular border. |
 | `3` | **Daylight** | Opaque `CALayer` | Light `#F4F6F9FF` surface + `#0F172AFF` ink (`16.1:1` WCAG AAA); Dark `#141923FF` surface + `#F1F5F9FF` ink (`14.8:1` WCAG AAA), `1.0 pt` `#CBD5E1FF` / `#2A3446FF` hairline. |
 
