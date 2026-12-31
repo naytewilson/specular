@@ -233,8 +233,21 @@ pub fn verify_core_bridge_contracts() -> bool {
     if (impl_find_pii(std.bytes.of_str("SSN 123-45-6789 mail eng@macbrains.org").view_of(), mut pii_out) != 2) {
         return false
     }
+    let neck_out: [f64; 3] = [0.0, 0.0, 0.0]
+    if (impl_capillary_neck(24.0, 96.0, 14.0, 12.0, 20.0, mut neck_out) != 1 || neck_out[0] <= 0.0) {
+        return false
+    }
+    if (impl_capillary_neck(96.0, 96.0, 14.0, 12.0, 20.0, mut neck_out) != 0 || neck_out[0] != 0.0) {
+        return false
+    }
+    let ss_out: [f64; 2] = [0.0, 0.0]
+    impl_squash_stretch(40.0, 25.0, 0.0, 120.0, 0.002, mut ss_out)
+    if (std.f64.abs((ss_out[0] * ss_out[1]) - 1000.0) >= 0.01) {
+        return false
+    }
     let _ = specular_core.oscillator_hud(0.0)
     let _ = specular_core.oscillator_fluid(0.0)
+    let _ = specular_core.oscillator_underdamped(0.0, 20.0, 0.45)
     let _ = specular_core.CARD_RADIUS_PT
     true
 }

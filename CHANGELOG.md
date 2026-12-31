@@ -2,6 +2,22 @@
 
 All notable changes to **Specular** are documented in this file.
 
+## [1.2.0] - 2026-12-31
+
+### Added & Changed
+- **Rayleigh–Plateau Capillary Fluid Physics in Blood (`core/motion.blood`):**
+  - Added catenoid hourglass meniscus bridging (`sdf_link`), Rayleigh–Plateau capillary neck thinning and clean pinch-off (`capillary_neck_profile`), incompressible 2D area-preserving squash-and-stretch (`squash_stretch_dims`, $h_x' h_y' = h_x h_y$), and underdamped surface-tension ripple oscillation ($\zeta \in [0.48, 0.76]$).
+- **Lockstep HUD Pour, Pinch-Off & Suck-Back Retract Animations:**
+  - Synchronized HUD emergence and dismissal with the Blood fluid solver so menu-bar detach pours smoothly through a thinning capillary neck, snaps cleanly at pinch-off, and retracts with elastic suck-back.
+- **Cursor-Tracked Fresnel Caustics & Ferrofluid Wall Bulge:**
+  - Added pointer-tracked Fresnel specular rim rotation and localized ferrofluid wall bulging along active glass perimeters.
+- **Live Screen-Edge Ferrofluid Catcher & Drag-Drop Pour:**
+  - Added a live screen-edge ferrofluid catcher that swells toward approaching files and pours dropped items into the stash.
+- **Magnetic Window-Join Liquid Seam Overlay:**
+  - Added a live liquid-glass seam overlay bridging magnetically snapped windows along the Apple 8-point spatial grid.
+- **Motion Reel Capture Worker (`--worker record-motion-reel`):**
+  - Added an ephemeral `60 fps` `1440 × 900` H.264 MP4 WindowServer motion reel recorder for deterministic frame-by-frame visual verification.
+
 ## [1.1.0] - 2026-12-31
 
 ### Changed & Added

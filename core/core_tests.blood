@@ -180,3 +180,43 @@ test "routes_stash_profiles_and_pii_forge" {
     let pii = find_pii_redactions("Email ops@macbrains.org, Phone (207) 555-0148, SSN 123-45-6789, Card 4532-0151-1283-0366, Commit 9876543210987654.")
     assert(pii.len() == 4)
 }
+
+test "capillary_physics_incompressible_squash_and_underdamped_ripple" {
+    // 1. Incompressible 2D squash-and-stretch area conservation: |(hx' * hy') - (hx * hy)| < 0.01
+    let hx0 = 36.0
+    let hy0 = 24.0
+    let area0 = hx0 * hy0
+    let d_vert = squash_stretch_dims(hx0, hy0, 0.0, 150.0, 0.002)
+    assert(d_vert.1 > hy0 && d_vert.0 < hx0)
+    assert(std.f64.abs((d_vert.0 * d_vert.1) - area0) < 0.01)
+    let d_horiz = squash_stretch_dims(hx0, hy0, 200.0, 10.0, 0.002)
+    assert(d_horiz.0 > hx0 && d_horiz.1 < hy0)
+    assert(std.f64.abs((d_horiz.0 * d_horiz.1) - area0) < 0.01)
+
+    // 2. Rayleigh-Plateau capillary neck monotonic thinning + exact pinch-off at gap >= break_gap
+    let p0 = capillary_neck_profile(0.0, 80.0, 16.0, 12.0, 20.0)
+    let p1 = capillary_neck_profile(30.0, 80.0, 16.0, 12.0, 20.0)
+    let p2 = capillary_neck_profile(60.0, 80.0, 16.0, 12.0, 20.0)
+    let p_break = capillary_neck_profile(80.0, 80.0, 16.0, 12.0, 20.0)
+    let p_over = capillary_neck_profile(120.0, 80.0, 16.0, 12.0, 20.0)
+    assert(p0.0 && p1.0 && p2.0)
+    assert(p0.1 > p1.1 && p1.1 > p2.1 && p2.1 > 0.0)
+    assert(p0.2 > p1.2 && p1.2 > p2.2 && p2.2 > 0.0)
+    assert(p0.3 >= p1.3 && p1.3 >= p2.3 && p2.3 > 0.0)
+    assert(!p_break.0 && p_break.1 == 0.0 && p_break.2 == 0.0 && p_break.3 == 0.0)
+    assert(!p_over.0 && p_over.1 == 0.0 && p_over.2 == 0.0 && p_over.3 == 0.0)
+
+    // 3. Underdamped surface-tension ripple overshoot past target + convergence to rest
+    let rip = oscillator_underdamped(0.0, 22.0, 0.35)
+    rip.target = 100.0
+    let peak = 0.0
+    for _i in 0u64..150 {
+        let _ = oscillator_step(mut rip, 0.016)
+        if (rip.x > peak) {
+            peak = rip.x
+        }
+    }
+    assert(peak > 105.0)
+    assert(oscillator_at_rest(rip))
+    assert(std.f64.abs(rip.x - 100.0) < 0.01)
+}

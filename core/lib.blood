@@ -51,7 +51,7 @@ pub struct Segment2 {
 }
 
 pub fn version() -> str {
-    "1.1.0"
+    "1.2.0"
 }
 
 pub fn material_from_id(id: u32) -> MaterialPreset {

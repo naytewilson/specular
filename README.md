@@ -6,7 +6,11 @@
 
 <p align="center">
   <strong>Native macOS 27 Liquid Glass workspace, privacy forge, spatial tiler &amp; AI weights utility written in <a href="https://github.com/anomalyco/blood">Blood 0.0.28</a>.</strong><br/>
-  <code>441 KiB</code> native <code>arm64</code> binary · <code>13</code> base system dylibs · <code>11.0 MiB</code> cold idle · <code>11.4 MiB</code> steady-state after OCR + Cutout + PDF redaction · <code>120 Hz</code> <em>C</em><sup>2</sup> fluid glass · <code>0</code> network sockets
+  <code>475 KiB</code> native <code>arm64</code> binary · <code>13</code> base system dylibs · <code>9.8 MiB</code> cold idle · <code>9.5 MiB</code> steady-state after OCR + Cutout + PDF redaction · <code>120 Hz</code> Rayleigh–Plateau fluid glass · <code>0</code> network sockets
+</p>
+
+<p align="center">
+  <img src="docs/assets/specular-liquid-motion-demo.gif" alt="Specular 1.2 Live 60 fps macOS 27 Liquid Glass Fluid Motion Reel" width="92%" />
 </p>
 
 <p align="center">
@@ -24,7 +28,7 @@ Menu-bar utilities live in RAM all day. When a conventional monolithic SwiftUI u
 
 **Specular** solves this with two architectural choices:
 
-1. **Zero-GC Blood `0.0.28` Core + `120 Hz` $C^2$ Fluid `NSGlassEffectView`:** All physics, $C^2$ cubic `smin_cubic` SDF contouring, 8-point spatial window tiling, hotkey cadence state machines, LRU route scoring, PII Luhn/SSN scanning, `GGUF`/`Safetensors` binary header parsing, and atomic JSON state persistence live in pure Blood (`core/` + `app/`), compiled with `--release --opt z --lto full` into a **`441 KiB` (`451,648` B)** `arm64` executable that drives macOS 27's `NSGlassEffectContainerView` and interactive `NSGlassEffectView` directly—masking live crystal refraction to `120 Hz` `CADisplayLink` fluid droplet silhouettes with `135°` Fresnel dual-rim lighting and zero SwiftUI `AttributeGraph` overhead.
+1. **Zero-GC Blood `0.0.28` Core + `120 Hz` Rayleigh–Plateau Fluid `NSGlassEffectView`:** All physics—catenoid hourglass meniscus bridges, Rayleigh–Plateau capillary neck thinning and clean pinch-off, incompressible 2D area-preserving squash-and-stretch, underdamped surface-tension recoil, 8-point spatial tiling, hotkey cadence state machines, PII Luhn/SSN scanning, and `GGUF`/`Safetensors` binary header parsing—live in pure Blood (`core/` + `app/`), compiled with `--release --opt z --lto full` into a **`475 KiB` (`486,160` B)** `arm64` executable that drives macOS 27's `NSGlassEffectContainerView` and interactive `NSGlassEffectView` directly at `120 Hz` with `135°` cursor-tracked Fresnel lighting and zero SwiftUI `AttributeGraph` overhead.
 2. **`dlopen`-Isolated Ephemeral `--worker` Execution:** The resident menu-bar daemon links only **`13` base system libraries** (zero `Vision`, `CoreImage`, `PDFKit`, or `AVFoundation` symbols linked into the daemon). Whenever you run OCR, isolate a subject, blur faces, burn PDF PII at `300 DPI`, or transcode a `15 fps` GIF, Specular dispatches a short-lived `--worker` child that `dlopen`s only the required framework and exits—returning **100% of framework dirty pages (`0 B` retained)** to the XNU kernel immediately.
 
 <p align="center">
@@ -43,15 +47,15 @@ No black-box claims: [`benchmarks/swiftui_baseline.swift`](benchmarks/swiftui_ba
 
 Measured on Apple Silicon (`Mac17,5`, Apple A18 Pro, macOS `27.3.1` `arm64`, 2-trial mean):
 
-| Operating State / Metric | Monolithic SwiftUI Baseline | Specular 1.1 (`Blood 0.0.28`) | Result |
+| Operating State / Metric | Monolithic SwiftUI Baseline | Specular 1.2 (`Blood 0.0.28`) | Result |
 |---|---:|---:|---|
-| **1. Cold Menu-Bar Idle** (`vmmap` `Physical footprint`) | `13.2 MiB` | **`11.0 MiB`** | **`-17%` (`-2.2 MiB`)** |
-| **2. Active Fluid HUD Open** (`vmmap` `Physical footprint`) | `17.2 MiB` | **`16.2 MiB`** | Live `120 Hz` $C^2$ fluid `NSGlassEffectView` vs `NSHostingView` |
-| **3. Steady-State After 1 Workflow** *(OCR + Subject Cutout + 300-DPI PDF Redaction)* | `40.3 MiB` | **`11.4 MiB`** | **`3.5×` less resident RAM (`-72%`, `-28.9 MiB`)** |
+| **1. Cold Menu-Bar Idle** (`vmmap` `Physical footprint`) | `11.8 MiB` | **`9.8 MiB`** | **`-17%` (`-2.0 MiB`)** |
+| **2. Active Fluid HUD Open** (`vmmap` `Physical footprint`) | `15.0 MiB` | **`14.3 MiB`** | Live `120 Hz` capillary fluid `NSGlassEffectView` vs `NSHostingView` |
+| **3. Steady-State After 1 Workflow** *(OCR + Subject Cutout + 300-DPI PDF Redaction)* | `37.3 MiB` | **`9.5 MiB`** | **`3.9×` less resident RAM (`-75%`, `-27.8 MiB`)** |
 | **Linked Dynamic Libraries** (`otool -L`) | `30` dylibs | **`13` dylibs** | **`57%` fewer linked dylibs** |
-| **Executable Size** (`arm64` Mach-O) | `143 KiB`* | **`441 KiB`** | Full Blood stdlib + math/SDF/tiling/PII core statically compiled |
+| **Executable Size** (`arm64` Mach-O) | `143 KiB`* | **`475 KiB`** | Full Blood stdlib + capillary fluid/SDF/tiling/PII core statically compiled |
 
-*\*Methodology note: The 130-line SwiftUI benchmark stub (`143 KiB` on disk) dynamically links macOS's shared SwiftUI/Vision/PDFKit dylibs without implementing a physics, SDF, tiling, or PII engine, whereas Specular (`441 KiB` on disk) statically compiles the Blood runtime, JSON serializer, Marching Squares contour solver, spatial tiler, and PII scanner into one self-contained binary.*
+*\*Methodology note: The 130-line SwiftUI benchmark stub (`143 KiB` on disk) dynamically links macOS's shared SwiftUI/Vision/PDFKit dylibs without implementing a fluid physics, SDF, tiling, or PII engine, whereas Specular (`475 KiB` on disk) statically compiles the Blood runtime, JSON serializer, Marching Squares contour solver, capillary physics engine, spatial tiler, and PII scanner into one self-contained binary.*
 
 ---
 
@@ -88,7 +92,7 @@ Measured on Apple Silicon (`Mac17,5`, Apple A18 Pro, macOS `27.3.1` `arm64`, 2-t
 ## Quick Start
 
 ### Option A — Prebuilt Apple Silicon Release (`arm64`)
-Download **`Specular-1.1.0-arm64.dmg`** (and verify against `Specular-1.1.0-arm64.dmg.sha256`) from [GitHub Releases](../../releases), drag **`Specular.app`** to `/Applications`, and launch. Double-tap **`⌃⌃` (Control)** or click the menu-bar prism glyph to open the fluid HUD.
+Download **`Specular-1.2.0-arm64.dmg`** (and verify against `Specular-1.2.0-arm64.dmg.sha256`) from [GitHub Releases](../../releases), drag **`Specular.app`** to `/Applications`, and launch. Double-tap **`⌃⌃` (Control)** or click the menu-bar prism glyph to pour the fluid HUD.
 
 > Because `Specular.app` is distributed free and ad-hoc signed without an Apple Developer ID paywall, on first launch after downloading from a browser run `xattr -dr com.apple.quarantine /Applications/Specular.app` (or right-click → Open in System Settings → Privacy & Security).
 
@@ -106,7 +110,7 @@ make selftest
 # 3. Run the 3-stage paired vmmap Physical footprint benchmark against SwiftUI
 make bench
 
-# 4. Package build/Specular-1.1.0-arm64.dmg + SHA-256 checksum
+# 4. Package build/Specular-1.2.0-arm64.dmg + SHA-256 checksum
 make dmg
 ```
 
@@ -124,6 +128,7 @@ SPECULAR=./build/Specular.app/Contents/MacOS/Specular
 "$SPECULAR" --worker privacy-faces /path/to/street.jpg /tmp/anonymized.png
 "$SPECULAR" --worker pdf-op burn-pii /path/to/contract.pdf /tmp/contract-redacted.pdf
 "$SPECULAR" --worker video-op gif-15fps /path/to/recording.mov /tmp/demo.gif
+"$SPECULAR" --worker record-motion-reel /tmp/specular-motion-60fps.mp4
 ```
 
 ---

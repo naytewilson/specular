@@ -47,6 +47,39 @@ pub fn oscillator_critical(initial: f64, omega: f64) -> Oscillator {
     Oscillator { x: initial, v: 0.0, target: initial, k: w * w, c: 2.0 * w }
 }
 
+// Underdamped surface-tension oscillator: k = omega^2, c = 2 * zeta * omega.
+pub fn oscillator_underdamped(initial: f64, omega: f64, zeta: f64) -> Oscillator {
+    let w = std.f64.max(omega, 1.0)
+    let z = std.f64.clamp(zeta, 0.15, 1.0)
+    Oscillator { x: initial, v: 0.0, target: initial, k: w * w, c: 2.0 * z * w }
+}
+
+// Rayleigh-Plateau capillary neck thinning and pinch-off profile.
+pub fn capillary_neck_profile(
+    gap: f64,
+    break_gap: f64,
+    base_ra: f64,
+    base_rb: f64,
+    base_blend_k: f64,
+) -> (bool, f64, f64, f64) {
+    let lim = std.f64.max(break_gap, 1.0)
+    let g = std.f64.max(gap, 0.0)
+    if (g >= lim) {
+        return (false, 0.0, 0.0, 0.0)
+    }
+    let u = g / lim
+    let b = 1.0 - u * u
+    let thin = std.f64.pow(b, 1.35)
+    (true, base_ra * thin, base_rb * thin, base_blend_k * std.f64.max(thin, 0.25))
+}
+
+// Incompressible 2D squash-and-stretch deformation conserving area (sx * sy == 1).
+pub fn squash_stretch_dims(hx: f64, hy: f64, vx: f64, vy: f64, compliance: f64) -> (f64, f64) {
+    let sy = std.f64.clamp(1.0 + compliance * (std.f64.abs(vy) - std.f64.abs(vx)), 0.78, 1.28)
+    let sx = 1.0 / sy
+    (hx * sx, hy * sy)
+}
+
 pub fn oscillator_hud(initial: f64) -> Oscillator {
     oscillator_critical(initial, 24.0)
 }
@@ -123,7 +156,12 @@ pub fn sdf_link(px: f64, py: f64, seg: SdfLink) -> f64 {
     } else {
         std.f64.clamp((wx * vx + wy * vy) / l2, 0.0, 1.0)
     }
-    std.f64.hypot(wx - vx * t, wy - vy * t) - std.f64.lerp(seg.ra, seg.rb, t)
+    let len = std.f64.sqrt(l2)
+    let base_r = std.f64.lerp(seg.ra, seg.rb, t)
+    let span_ratio = std.f64.clamp(len / std.f64.max(seg.ra + seg.rb, 1.0), 0.0, 4.0)
+    let waist = std.f64.clamp(0.22 + 0.14 * span_ratio, 0.22, 0.78)
+    let r_cat = std.f64.max(base_r * (1.0 - waist * 4.0 * t * (1.0 - t)), 0.5)
+    std.f64.hypot(wx - vx * t, wy - vy * t) - r_cat
 }
 
 pub fn eval_sdf_field(
