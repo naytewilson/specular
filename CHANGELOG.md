@@ -2,6 +2,22 @@
 
 All notable changes to **Specular** are documented in this file.
 
+## [2.0.0] - 2026-12-31
+
+### Added & Changed
+- **Modular 5-Unit Native Host:** Split the Objective-C native host into five focused compilation units to isolate windowing, fluid rendering, input/watchers, forge/model inspection, and preferences/packaging concerns.
+- **Floating Hover-Pausing Undo Droplet & Collision-Safe Sibling Naming:** Added a floating Undo droplet that pauses its auto-dismiss timer while hovered, paired with collision-safe sibling naming on restore and batch outputs.
+- **Zero-Polling AirDrop & OCR Watcher:** Replaced periodic directory scanning with event-driven `sharingd` AirDrop quarantine and Vision OCR stash indexing.
+- **19-Op Capillary Forge Fan:** Expanded the contextual file action surface into a 19-operation capillary fan covering image, PDF, video, clipboard, and model-weight workflows.
+- **Magnetic Drag-Join & 16 pt Seam Grip:** Added magnetic drag-join window snapping with an interactive `16 pt` liquid seam grip for direct paired resizing on the Apple 8-point grid.
+- **Mid-Drag Deep-Folder Pour Router:** Enabled mid-drag hovering to route files directly into deep destination folders without releasing the drag session.
+- **Dock Window Fan & WinDrop:** Added a Dock-aligned window fan and WinDrop surface for quick window switching and direct drag-to-window drop actions.
+- **Deep GGUF, Safetensors & CoreML X-Ray:** Extended bounded model-weight inspection to deep metadata and structure X-ray for `GGUF`, `Safetensors`, and `CoreML` packages.
+- **Smart Clipboard Scrubber:** Added clipboard inspection and sanitization to strip tracking parameters and unwanted formatting before paste.
+- **Tearable Bar Overflow Capsule:** Added a tearable menu-bar overflow capsule that detaches cleanly as an independent glass cluster.
+- **Pinch-Off Haptics & Accessibility Modes:** Paired capillary pinch-off transitions with tactile haptic feedback and reduced-motion/high-contrast accessibility modes.
+- **Ephemeral Preferences Lens & Homebrew Cask:** Added an ephemeral Preferences lens that releases its pages on close, plus a Homebrew Cask definition (`packaging/homebrew/specular.rb`) targeting Apple Silicon on macOS 15+.
+
 ## [1.2.0] - 2026-12-31
 
 ### Added & Changed

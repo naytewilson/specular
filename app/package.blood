@@ -1,6 +1,6 @@
 Package {
     name: "specular"
-    version: "1.2.0"
+    version: "2.0.0"
     entry: "specular.main"
     deps: [
         Dep { name: "specular_core" }
@@ -11,7 +11,13 @@ Package {
             "specular_cb_*"
         ]
         macos: Link {
-            c_sources: ["native/specular_host.m"]
+            c_sources: [
+                "native/glass_surface.m"
+                "native/hud_and_bar.m"
+                "native/edge_and_dock.m"
+                "native/window_stage.m"
+                "native/workers_and_reel.m"
+            ]
             c_flags: ["-fobjc-arc"]
             frameworks: [
                 "AppKit"

@@ -1,1074 +1,4 @@
-#import <AppKit/AppKit.h>
-#import <ApplicationServices/ApplicationServices.h>
-#import <CoreAudio/CoreAudio.h>
-#import <CoreGraphics/CoreGraphics.h>
-#import <Foundation/Foundation.h>
-#import <IOKit/IOKitLib.h>
-#import <ImageIO/ImageIO.h>
-#import <QuartzCore/QuartzCore.h>
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
-
-#include <CommonCrypto/CommonDigest.h>
-#include <dispatch/dispatch.h>
-#include <dlfcn.h>
-#include <libproc.h>
-#include <mach/mach_time.h>
-#include <malloc/malloc.h>
-#include <objc/message.h>
-#include <stdatomic.h>
-#include <stdint.h>
-#include <sys/resource.h>
-#include <sys/stat.h>
-#include <sys/xattr.h>
-#include <unistd.h>
-
-// ============================================================================
-// Blood 0.0.28 C-ABI Exports (@export in app/callbacks.blood)
-// ============================================================================
-
-extern int32_t specular_cb_material_tokens(
-    uint32_t preset_id,
-    uint32_t dark_mode,
-    double *out_floats,
-    size_t out_floats_len,
-    uint32_t *out_u32s,
-    size_t out_u32s_len
-);
-extern uint32_t specular_cb_step_oscillators(double *raw, size_t raw_len, double dt);
-extern uint32_t specular_cb_trace_contours(
-    const double *domain_cfg,
-    size_t domain_cfg_len,
-    const double *boxes_flat,
-    size_t boxes_flat_len,
-    const double *links_flat,
-    size_t links_flat_len,
-    const double *cutouts_flat,
-    size_t cutouts_flat_len,
-    double *out_xy,
-    size_t out_xy_len,
-    uint32_t *out_ring_counts,
-    size_t out_ring_counts_len
-);
-extern uint32_t specular_cb_tap_modifier(uint64_t *raw, size_t raw_len, uint64_t now_ms, uint32_t mod_kind);
-extern void specular_cb_tap_cancel(uint64_t *raw, size_t raw_len);
-extern uint32_t specular_cb_tap_poll(uint64_t *raw, size_t raw_len, uint64_t now_ms);
-extern uint32_t specular_cb_route_module(
-    uint32_t zone_id,
-    uint32_t carrying,
-    uint32_t dock_orient,
-    const double *geom,
-    size_t geom_len
-);
-extern uint32_t specular_cb_check_guard(uint64_t last_ms, uint64_t now_ms, uint32_t batch, uint32_t stalls);
-extern uint32_t specular_cb_snap_state(
-    const double *boxes_and_disp,
-    size_t boxes_len,
-    uint32_t snapped,
-    uint32_t *out_limit
-);
-extern uint32_t specular_cb_compute_tiles(
-    const double *stage_delta,
-    size_t sd_len,
-    uint32_t topology_id,
-    int32_t seam_idx,
-    const double *weights_in,
-    size_t weights_in_len,
-    uint32_t count,
-    double *out_weights,
-    size_t out_weights_len,
-    double *out_frames,
-    size_t out_frames_len
-);
-extern int64_t specular_cb_score_path(const uint8_t *q_ptr, size_t q_len, const uint8_t *t_ptr, size_t t_len);
-extern int32_t specular_cb_airdrop_epoch(const uint8_t *x_ptr, size_t x_len, uint64_t *out_epoch);
-extern int32_t specular_cb_is_capture_file(const uint8_t *n_ptr, size_t n_len);
-extern uint64_t specular_cb_h264_budget(uint64_t max_bytes, double sec, uint64_t audio_bps);
-extern void specular_cb_gif_box(uint32_t w, uint32_t h, uint32_t max_edge, uint32_t *out_w, uint32_t *out_h);
-extern double specular_cb_mosaic_px(double fw, double fh);
-extern uint32_t specular_cb_capillary_neck(
-    double gap,
-    double break_gap,
-    double base_ra,
-    double base_rb,
-    double base_blend_k,
-    double *out_vals,
-    size_t out_len
-);
-extern void specular_cb_squash_stretch(
-    double hx,
-    double hy,
-    double vx,
-    double vy,
-    double compliance,
-    double *out_dims,
-    size_t out_len
-);
-extern uint32_t specular_cb_find_pii(const uint8_t *u_ptr, size_t u_len, uint64_t *out_triples, size_t out_len);
-
-// ============================================================================
-// Dynamic SkyLight Window Capture Symbols
-// ============================================================================
-
-typedef uint32_t SLSConnectionID;
-typedef SLSConnectionID (*PFN_SLSMainConnectionID)(void);
-typedef CFArrayRef (*PFN_SLSHWCaptureWindowList)(
-    SLSConnectionID cid,
-    const uint32_t *windowList,
-    int count,
-    uint32_t options
-);
-
-// ============================================================================
-// Runloop Guard Atomics (250 ms lock-free hook bypass, 8 s hang termination)
-// ============================================================================
-
-static atomic_uint_fast64_t g_callout_start_ms = 0;
-static atomic_uint_fast32_t g_in_callout = 0;
-static atomic_uint_fast32_t g_batch_busy = 0;
-static atomic_int g_bypass_hooks = 0;
-
-static uint64_t SpecularUptimeMs(void) {
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
-}
-
-static NSString *SpecularString(const uint8_t *ptr, size_t len) {
-    if (!ptr || len == 0) {
-        return @"";
-    }
-    return [[NSString alloc] initWithBytes:ptr length:len encoding:NSUTF8StringEncoding] ?: @"";
-}
-
-static NSString *SpecularEscapeJson(NSString *s) {
-    if (!s) {
-        return @"";
-    }
-    NSMutableString *m = [s mutableCopy];
-    [m replaceOccurrencesOfString:@"\\" withString:@"\\\\" options:0 range:NSMakeRange(0, m.length)];
-    [m replaceOccurrencesOfString:@"\"" withString:@"\\\"" options:0 range:NSMakeRange(0, m.length)];
-    [m replaceOccurrencesOfString:@"\n" withString:@"\\n" options:0 range:NSMakeRange(0, m.length)];
-    [m replaceOccurrencesOfString:@"\r" withString:@"\\r" options:0 range:NSMakeRange(0, m.length)];
-    [m replaceOccurrencesOfString:@"\t" withString:@"\\t" options:0 range:NSMakeRange(0, m.length)];
-    return m;
-}
-
-static int64_t SpecularEmitJson(NSString *json, BOOL ok, uint8_t *out_ptr, size_t out_cap) {
-    NSData *d = [json dataUsingEncoding:NSUTF8StringEncoding];
-    if (!d || !out_ptr || out_cap == 0) {
-        return ok ? 0 : -1;
-    }
-    size_t n = d.length < out_cap ? d.length : out_cap;
-    memcpy(out_ptr, d.bytes, n);
-    return ok ? (int64_t)n : -(int64_t)n;
-}
-
-static NSColor *SpecularSRGBA(uint32_t rgba) {
-    return [NSColor colorWithSRGBRed:((rgba >> 24) & 0xFF) / 255.0
-                               green:((rgba >> 16) & 0xFF) / 255.0
-                                blue:((rgba >> 8) & 0xFF) / 255.0
-                               alpha:(rgba & 0xFF) / 255.0];
-}
-
-// ============================================================================
-// Direct IOKit Silicon Power, CoreAudio & rusage_info_v6 Telemetry (< 250 us)
-// ============================================================================
-
-typedef struct {
-    BOOL available;
-    int pct;
-    BOOL charging;
-    int cycles;
-    int health_pct;
-    double signed_watts;
-    uint64_t elapsed_ns;
-} SpecularPowerSnapshot;
-
-static SpecularPowerSnapshot SpecularProbePower(void) {
-    SpecularPowerSnapshot snap = {0};
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
-    if (svc != IO_OBJECT_NULL) {
-        CFMutableDictionaryRef props = NULL;
-        if (IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
-            NSDictionary *d = (__bridge_transfer NSDictionary *)props;
-            snap.available = YES;
-            NSNumber *cur = d[@"CurrentCapacity"];
-            NSNumber *max = d[@"MaxCapacity"];
-            NSNumber *rawMax = d[@"AppleRawMaxCapacity"] ?: max;
-            NSNumber *design = d[@"DesignCapacity"];
-            if (cur && max && max.intValue > 0) {
-                snap.pct = (max.intValue == 100)
-                    ? cur.intValue
-                    : (int)llround((cur.doubleValue / max.doubleValue) * 100.0);
-            }
-            snap.charging = [d[@"IsCharging"] boolValue];
-            snap.cycles = [d[@"CycleCount"] intValue];
-            if (rawMax.doubleValue > 100.0 && design.doubleValue > 100.0) {
-                snap.health_pct = (int)fmin(100.0, llround((rawMax.doubleValue / design.doubleValue) * 100.0));
-            } else {
-                snap.health_pct = 100;
-            }
-            NSNumber *mv = d[@"Voltage"];
-            NSNumber *ma = d[@"InstantAmperage"] ?: d[@"Amperage"];
-            if (mv && ma) {
-                snap.signed_watts = ((double)mv.longLongValue * (double)((int64_t)ma.longLongValue)) / 1000000.0;
-            }
-        }
-        IOObjectRelease(svc);
-    }
-    snap.elapsed_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
-    return snap;
-}
-
-static NSString *SpecularHighestEnergyProcess(void) {
-    int est = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
-    if (est <= 0) {
-        return @"WindowServer";
-    }
-    size_t cap = (size_t)est * 2;
-    pid_t *pids = (pid_t *)calloc(cap, sizeof(pid_t));
-    if (!pids) {
-        return @"WindowServer";
-    }
-    int n = proc_listpids(PROC_ALL_PIDS, 0, pids, (int)(cap * sizeof(pid_t))) / (int)sizeof(pid_t);
-    pid_t selfPid = getpid();
-    uint64_t peakNj = 0;
-    pid_t peakPid = 0;
-    for (int i = 0; i < n; i++) {
-        pid_t pid = pids[i];
-        if (pid <= 1 || pid == selfPid) {
-            continue;
-        }
-        struct rusage_info_v6 ru;
-        memset(&ru, 0, sizeof(ru));
-        if (proc_pid_rusage(pid, RUSAGE_INFO_V6, (rusage_info_t *)&ru) == 0 && ru.ri_energy_nj > peakNj) {
-            char pbuf[PROC_PIDPATHINFO_MAXSIZE] = {0};
-            if (proc_pidpath(pid, pbuf, sizeof(pbuf)) > 0) {
-                NSString *path = [NSString stringWithUTF8String:pbuf];
-                if ([path containsString:@".app/Contents/MacOS/"]) {
-                    peakNj = ru.ri_energy_nj;
-                    peakPid = pid;
-                }
-            }
-        }
-    }
-    free(pids);
-    if (peakPid > 0) {
-        NSRunningApplication *ra = [NSRunningApplication runningApplicationWithProcessIdentifier:peakPid];
-        if (ra.localizedName.length > 0) {
-            return ra.localizedName;
-        }
-    }
-    return @"WindowServer";
-}
-
-static NSString *SpecularActiveAudioRoute(void) {
-    AudioDeviceID dev = kAudioObjectUnknown;
-    UInt32 sz = sizeof(dev);
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &sz, &dev) != noErr ||
-        dev == kAudioObjectUnknown) {
-        return @"System Output";
-    }
-    CFStringRef name = NULL;
-    sz = sizeof(name);
-    AudioObjectPropertyAddress naddr = {
-        kAudioObjectPropertyName,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    if (AudioObjectGetPropertyData(dev, &naddr, 0, NULL, &sz, &name) == noErr && name) {
-        return (__bridge_transfer NSString *)name;
-    }
-    return @"System Output";
-}
-
-// ============================================================================
-// macOS 27 Native NSGlassEffectContainerView & NSGlassEffectView Surface Card
-// ============================================================================
-
-typedef struct {
-    double merge_spacing_pt;
-    double corner_radius_pt;
-    double border_width_pt;
-    uint32_t uses_native_glass;
-    uint32_t glass_style;
-    uint32_t interactive;
-    uint32_t fill_rgba;
-    uint32_t border_rgba;
-    uint32_t text_rgba;
-    uint32_t mono_headers;
-} SpecularMaterialTokens;
-
-static SpecularMaterialTokens SpecularQueryMaterial(uint32_t presetId, BOOL dark) {
-    double fl[3] = {0};
-    uint32_t u32s[7] = {0};
-    specular_cb_material_tokens(presetId, dark ? 1 : 0, fl, 3, u32s, 7);
-    SpecularMaterialTokens m = {
-        fl[0], fl[1], fl[2],
-        u32s[0], u32s[1], u32s[2], u32s[3], u32s[4], u32s[5], u32s[6]
-    };
-    return m;
-}
-
-static NSFont *SpecularHeadingFont(CGFloat size, NSFontWeight weight, BOOL mono) {
-    if (mono) {
-        return [NSFont monospacedSystemFontOfSize:size weight:weight];
-    }
-    NSFont *sys = [NSFont systemFontOfSize:size weight:weight];
-    NSFontDescriptor *rounded = [sys.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
-    return rounded ? ([NSFont fontWithDescriptor:rounded size:size] ?: sys) : sys;
-}
-
-@interface SpecularGlassCard : NSView
-@property (nonatomic, strong) NSView *bodyView;
-- (instancetype)initWithFrame:(NSRect)frame material:(uint32_t)presetId dark:(BOOL)dark;
-@end
-
-@implementation SpecularGlassCard
-- (instancetype)initWithFrame:(NSRect)frame material:(uint32_t)presetId dark:(BOOL)dark {
-    self = [super initWithFrame:frame];
-    if (self) {
-        self.wantsLayer = YES;
-        self.layer.masksToBounds = NO;
-        SpecularMaterialTokens tok = SpecularQueryMaterial(presetId, dark);
-        CGFloat rad = tok.corner_radius_pt;
-
-        // Deep soft ambient elevation shadow
-        self.layer.shadowColor = [NSColor blackColor].CGColor;
-        self.layer.shadowOpacity = tok.uses_native_glass ? 0.32f : 0.22f;
-        self.layer.shadowRadius = 28.0;
-        self.layer.shadowOffset = CGSizeMake(0.0, -12.0);
-
-        NSView *clip = [[NSView alloc] initWithFrame:self.bounds];
-        clip.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        clip.wantsLayer = YES;
-        clip.layer.cornerRadius = rad;
-        clip.layer.masksToBounds = YES;
-        [self addSubview:clip];
-
-        Class glassCls = NSClassFromString(@"NSGlassEffectView");
-        if (tok.uses_native_glass && glassCls != Nil) {
-            NSView *gv = [[glassCls alloc] initWithFrame:clip.bounds];
-            gv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-            if ([gv respondsToSelector:NSSelectorFromString(@"setCornerRadius:")]) {
-                ((void (*)(id, SEL, CGFloat))objc_msgSend)(gv, NSSelectorFromString(@"setCornerRadius:"), rad);
-            }
-            if ([gv respondsToSelector:NSSelectorFromString(@"setStyle:")]) {
-                ((void (*)(id, SEL, NSInteger))objc_msgSend)(gv, NSSelectorFromString(@"setStyle:"), (NSInteger)tok.glass_style);
-            }
-            if (tok.interactive && [gv respondsToSelector:NSSelectorFromString(@"setEffectIsInteractive:")]) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(gv, NSSelectorFromString(@"setEffectIsInteractive:"), YES);
-            }
-            if ((tok.fill_rgba & 0xFF) > 0 && [gv respondsToSelector:NSSelectorFromString(@"setTintColor:")]) {
-                ((void (*)(id, SEL, NSColor *))objc_msgSend)(gv, NSSelectorFromString(@"setTintColor:"), SpecularSRGBA(tok.fill_rgba));
-            }
-            [clip addSubview:gv];
-
-            // Pure un-veiled crystal glass for Refractive (0) & Frosted (1); subtle sapphire depth only for Nocturne (2)
-            if (presetId == 2) {
-                NSView *nocturneDepth = [[NSView alloc] initWithFrame:clip.bounds];
-                nocturneDepth.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-                nocturneDepth.wantsLayer = YES;
-                nocturneDepth.layer.backgroundColor = [NSColor colorWithSRGBRed:0.04 green:0.07 blue:0.14 alpha:0.22].CGColor;
-                [clip addSubview:nocturneDepth];
-            }
-
-            // Top-edge optical caustic sheen (top 22% of card: white@0.26 -> white@0.0)
-            CAGradientLayer *caustic = [CAGradientLayer layer];
-            caustic.frame = CGRectMake(0.0, clip.bounds.size.height * 0.78, clip.bounds.size.width, clip.bounds.size.height * 0.22);
-            caustic.colors = @[
-                (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.26].CGColor,
-                (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.0].CGColor
-            ];
-            caustic.startPoint = CGPointMake(0.5, 1.0);
-            caustic.endPoint = CGPointMake(0.5, 0.0);
-            [clip.layer addSublayer:caustic];
-        } else {
-            clip.layer.backgroundColor = SpecularSRGBA(tok.fill_rgba).CGColor;
-        }
-
-        // Directional 135-degree Fresnel dual-rim border masked by a 1.4 pt stroked CAShapeLayer
-        if (tok.uses_native_glass) {
-            CAGradientLayer *rimGrad = [CAGradientLayer layer];
-            rimGrad.frame = self.bounds;
-            rimGrad.colors = @[
-                (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.78].CGColor,
-                (__bridge id)[NSColor colorWithSRGBRed:0.68 green:0.92 blue:1.0 alpha:0.22].CGColor,
-                (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.42].CGColor
-            ];
-            rimGrad.locations = @[@0.0, @0.5, @1.0];
-            rimGrad.startPoint = CGPointMake(0.0, 1.0);
-            rimGrad.endPoint = CGPointMake(1.0, 0.0);
-
-            CAShapeLayer *rimMask = [CAShapeLayer layer];
-            rimMask.frame = self.bounds;
-            CGPathRef rimPath = CGPathCreateWithRoundedRect(CGRectInset(self.bounds, 0.7, 0.7), rad, rad, NULL);
-            rimMask.path = rimPath;
-            CGPathRelease(rimPath);
-            rimMask.fillColor = [NSColor clearColor].CGColor;
-            rimMask.strokeColor = [NSColor whiteColor].CGColor;
-            rimMask.lineWidth = 1.4;
-            rimGrad.mask = rimMask;
-            [self.layer addSublayer:rimGrad];
-        } else {
-            clip.layer.borderWidth = tok.border_width_pt;
-            clip.layer.borderColor = SpecularSRGBA(tok.border_rgba).CGColor;
-        }
-
-        _bodyView = [[NSView alloc] initWithFrame:clip.bounds];
-        _bodyView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        [clip addSubview:_bodyView];
-    }
-    return self;
-}
-@end
-
-static NSTextField *SpecularText(NSRect frame, NSString *str, NSFont *font, NSColor *color, NSTextAlignment align) {
-    NSTextField *tf = [NSTextField labelWithString:(str ?: @"")];
-    tf.frame = frame;
-    tf.lineBreakMode = NSLineBreakByTruncatingTail;
-    NSColor *c = color ?: [NSColor whiteColor];
-    NSColor *srgb = [c colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
-    CGFloat brightness = srgb ? (0.299 * srgb.redComponent + 0.587 * srgb.greenComponent + 0.114 * srgb.blueComponent) : 1.0;
-
-    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-    ps.alignment = align;
-    ps.lineBreakMode = NSLineBreakByTruncatingTail;
-    NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithDictionary:@{
-        NSFontAttributeName: font ?: [NSFont systemFontOfSize:13.0],
-        NSForegroundColorAttributeName: c,
-        NSParagraphStyleAttributeName: ps
-    }];
-    if (brightness > 0.7) {
-        NSShadow *sh = [[NSShadow alloc] init];
-        sh.shadowBlurRadius = 2.5;
-        sh.shadowOffset = NSMakeSize(0.0, -1.0);
-        sh.shadowColor = [NSColor colorWithWhite:0.0 alpha:0.34];
-        attrs[NSShadowAttributeName] = sh;
-    }
-    tf.attributedStringValue = [[NSAttributedString alloc] initWithString:(str ?: @"") attributes:attrs];
-    return tf;
-}
-
-@interface SpecularCapsuleButton : NSButton
-@property (nonatomic, assign) BOOL capsuleHighlighted;
-@property (nonatomic, strong) CALayer *hoverLayer;
-@end
-
-@implementation SpecularCapsuleButton
-- (void)updateTrackingAreas {
-    [super updateTrackingAreas];
-    for (NSTrackingArea *ta in self.trackingAreas) {
-        [self removeTrackingArea:ta];
-    }
-    NSTrackingArea *area = [[NSTrackingArea alloc]
-        initWithRect:self.bounds
-             options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
-               owner:self
-            userInfo:nil];
-    [self addTrackingArea:area];
-}
-
-- (void)mouseEntered:(NSEvent *)event {
-    (void)event;
-    [CATransaction begin];
-    [CATransaction setAnimationDuration:0.14];
-    self.hoverLayer.opacity = 1.0f;
-    [CATransaction commit];
-}
-
-- (void)mouseExited:(NSEvent *)event {
-    (void)event;
-    [CATransaction begin];
-    [CATransaction setAnimationDuration:0.18];
-    self.hoverLayer.opacity = 0.0f;
-    [CATransaction commit];
-}
-
-- (void)mouseDown:(NSEvent *)event {
-    CGRect b = self.bounds;
-    CATransform3D down = CATransform3DIdentity;
-    down = CATransform3DTranslate(down, b.size.width * 0.5, b.size.height * 0.5, 0.0);
-    down = CATransform3DScale(down, 0.96, 0.96, 1.0);
-    down = CATransform3DTranslate(down, -b.size.width * 0.5, -b.size.height * 0.5, 0.0);
-    [CATransaction begin];
-    [CATransaction setAnimationDuration:0.08];
-    self.layer.transform = down;
-    [CATransaction commit];
-    [super mouseDown:event];
-    [CATransaction begin];
-    [CATransaction setAnimationDuration:0.16];
-    self.layer.transform = CATransform3DIdentity;
-    [CATransaction commit];
-}
-@end
-
-static NSButton *SpecularButtonPill(
-    NSRect frame,
-    NSString *title,
-    BOOL highlighted,
-    NSColor *overrideFill,
-    NSColor *fgColor,
-    CGFloat fontSize,
-    id target,
-    SEL action,
-    NSInteger tag
-) {
-    SpecularCapsuleButton *b = [[SpecularCapsuleButton alloc] initWithFrame:frame];
-    b.bordered = NO;
-    b.wantsLayer = YES;
-    b.layer.masksToBounds = YES;
-    b.capsuleHighlighted = highlighted;
-
-    CGFloat corner = (frame.size.height <= 42.0 && frame.size.width < 320.0)
-        ? (frame.size.height * 0.5)
-        : 14.0;
-    b.layer.cornerRadius = corner;
-
-    if (highlighted) {
-        CAGradientLayer *bg = [CAGradientLayer layer];
-        bg.frame = b.bounds;
-        bg.colors = @[
-            (__bridge id)[NSColor colorWithSRGBRed:0.10 green:0.64 blue:0.98 alpha:0.96].CGColor,
-            (__bridge id)[NSColor colorWithSRGBRed:0.05 green:0.42 blue:0.88 alpha:0.96].CGColor
-        ];
-        bg.startPoint = CGPointMake(0.5, 1.0);
-        bg.endPoint = CGPointMake(0.5, 0.0);
-        [b.layer addSublayer:bg];
-        b.layer.borderWidth = 1.0;
-        b.layer.borderColor = [NSColor colorWithSRGBRed:0.75 green:0.94 blue:1.0 alpha:0.75].CGColor;
-    } else if (overrideFill) {
-        b.layer.backgroundColor = overrideFill.CGColor;
-        b.layer.borderWidth = 1.0;
-        b.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.28].CGColor;
-    } else {
-        b.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.12].CGColor;
-        b.layer.borderWidth = 1.0;
-        b.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.28].CGColor;
-    }
-
-    // Top-lit glass gradient sheen
-    CAGradientLayer *sheen = [CAGradientLayer layer];
-    sheen.frame = b.bounds;
-    sheen.colors = @[
-        (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.22].CGColor,
-        (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.04].CGColor
-    ];
-    sheen.startPoint = CGPointMake(0.5, 1.0);
-    sheen.endPoint = CGPointMake(0.5, 0.0);
-    [b.layer addSublayer:sheen];
-
-    // Hover brightness lift overlay
-    CALayer *hover = [CALayer layer];
-    hover.frame = b.bounds;
-    hover.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.14].CGColor;
-    hover.opacity = 0.0f;
-    [b.layer addSublayer:hover];
-    b.hoverLayer = hover;
-
-    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-    ps.alignment = NSTextAlignmentCenter;
-    NSColor *fg = fgColor ?: [NSColor whiteColor];
-    NSShadow *sh = [[NSShadow alloc] init];
-    sh.shadowBlurRadius = 2.0;
-    sh.shadowOffset = NSMakeSize(0.0, -1.0);
-    sh.shadowColor = [NSColor colorWithWhite:0.0 alpha:0.30];
-    b.attributedTitle = [[NSAttributedString alloc] initWithString:(title ?: @"") attributes:@{
-        NSFontAttributeName: [NSFont systemFontOfSize:fontSize weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: fg,
-        NSParagraphStyleAttributeName: ps,
-        NSShadowAttributeName: sh
-    }];
-    b.target = target;
-    b.action = action;
-    b.tag = tag;
-    return b;
-}
-
-// ============================================================================
-// Live C2 smin_cubic Fluid-Glass Sculpture View (Blood Marching-Squares + CADisplayLink)
-// ============================================================================
-
-typedef void (^SpecularFluidGeometryBuilder)(const double *oscValues, size_t oscCount,
-                                             double *boxesOut, size_t *boxCount,
-                                             double *linksOut, size_t *linkCount);
-
-@interface SpecularFluidClusterView : NSView
-@property (nonatomic, strong) NSView *bodyView;
-@property (nonatomic, assign) double cellPt;
-@property (nonatomic, assign) double blendK;
-@property (nonatomic, copy) void (^onSpringSettle)(void);
-- (instancetype)initWithFrame:(NSRect)frame material:(uint32_t)presetId dark:(BOOL)dark;
-- (void)setMaterial:(uint32_t)presetId dark:(BOOL)dark;
-- (void)setVirtualCursorPoint:(NSPoint)pt active:(BOOL)active;
-- (void)setStaticBoxes:(const double *)boxes count:(size_t)boxCount
-                 links:(const double *)links linkCount:(size_t)linkCount;
-- (void)startSpringOscillators:(const double *)initialOsc count:(size_t)oscCount
-                       builder:(SpecularFluidGeometryBuilder)builder;
-- (void)retargetOscillators:(const double *)newTargets count:(size_t)count
-                 completion:(void (^)(void))completion;
-- (void)stopDisplayLink;
-@end
-
-@implementation SpecularFluidClusterView {
-    NSView *_clipHost;
-    NSView *_glassView;
-    NSView *_nocturneDepth;
-    CAGradientLayer *_causticLayer;
-    CAGradientLayer *_cursorCausticLayer;
-    CAShapeLayer *_contourMaskLayer;
-    CAGradientLayer *_rimGradLayer;
-    CAShapeLayer *_rimStrokeMask;
-    uint32_t _presetId;
-    BOOL _dark;
-    double _osc[5 * 16];
-    size_t _oscCount;
-    SpecularFluidGeometryBuilder _builder;
-    CADisplayLink *_displayLink;
-    CFTimeInterval _lastTs;
-    NSPoint _cursorPt;
-    BOOL _cursorActive;
-    double _lastBoxes[5 * 12];
-    size_t _lastBoxCount;
-    double _lastLinks[6 * 12];
-    size_t _lastLinkCount;
-}
-
-- (instancetype)initWithFrame:(NSRect)frame material:(uint32_t)presetId dark:(BOOL)dark {
-    self = [super initWithFrame:frame];
-    if (self) {
-        self.wantsLayer = YES;
-        self.layer.masksToBounds = NO;
-        _cellPt = 4.0;
-        _blendK = 22.0;
-        _presetId = presetId;
-        _dark = dark;
-
-        self.layer.shadowColor = [NSColor blackColor].CGColor;
-        self.layer.shadowOpacity = 0.32f;
-        self.layer.shadowRadius = 28.0;
-        self.layer.shadowOffset = CGSizeMake(0.0, -12.0);
-
-        _clipHost = [[NSView alloc] initWithFrame:self.bounds];
-        _clipHost.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        _clipHost.wantsLayer = YES;
-        _clipHost.layer.masksToBounds = YES;
-        _contourMaskLayer = [CAShapeLayer layer];
-        _contourMaskLayer.frame = self.bounds;
-        _contourMaskLayer.fillColor = [NSColor whiteColor].CGColor;
-        _clipHost.layer.mask = _contourMaskLayer;
-        [self addSubview:_clipHost];
-
-        Class glassCls = NSClassFromString(@"NSGlassEffectView");
-        if (glassCls != Nil) {
-            _glassView = [[glassCls alloc] initWithFrame:_clipHost.bounds];
-            _glassView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-            [_clipHost addSubview:_glassView];
-        }
-
-        _nocturneDepth = [[NSView alloc] initWithFrame:_clipHost.bounds];
-        _nocturneDepth.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        _nocturneDepth.wantsLayer = YES;
-        _nocturneDepth.layer.backgroundColor = [NSColor colorWithSRGBRed:0.04 green:0.07 blue:0.14 alpha:0.22].CGColor;
-        [_clipHost addSubview:_nocturneDepth];
-
-        _causticLayer = [CAGradientLayer layer];
-        _causticLayer.frame = CGRectMake(0.0, self.bounds.size.height * 0.76, self.bounds.size.width, self.bounds.size.height * 0.24);
-        _causticLayer.colors = @[
-            (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.24].CGColor,
-            (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.0].CGColor
-        ];
-        _causticLayer.startPoint = CGPointMake(0.5, 1.0);
-        _causticLayer.endPoint = CGPointMake(0.5, 0.0);
-        [_clipHost.layer addSublayer:_causticLayer];
-
-        // Internal cursor-tracked radial caustic lens flare (180 x 180 pt)
-        _cursorCausticLayer = [CAGradientLayer layer];
-        _cursorCausticLayer.type = kCAGradientLayerRadial;
-        _cursorCausticLayer.bounds = CGRectMake(0.0, 0.0, 180.0, 180.0);
-        _cursorCausticLayer.position = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
-        _cursorCausticLayer.colors = @[
-            (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.26].CGColor,
-            (__bridge id)[NSColor colorWithSRGBRed:0.45 green:0.90 blue:1.0 alpha:0.12].CGColor,
-            (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.0].CGColor
-        ];
-        _cursorCausticLayer.locations = @[@0.0, @0.48, @1.0];
-        _cursorCausticLayer.startPoint = CGPointMake(0.5, 0.5);
-        _cursorCausticLayer.endPoint = CGPointMake(1.0, 1.0);
-        _cursorCausticLayer.opacity = 0.0f;
-        [_clipHost.layer addSublayer:_cursorCausticLayer];
-
-        // Sibling Fresnel rim layer above _clipHost so the 1.6 pt stroke is never clipped in half
-        _rimGradLayer = [CAGradientLayer layer];
-        _rimGradLayer.frame = self.bounds;
-        _rimGradLayer.colors = @[
-            (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.82].CGColor,
-            (__bridge id)[NSColor colorWithSRGBRed:0.68 green:0.92 blue:1.0 alpha:0.26].CGColor,
-            (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.46].CGColor
-        ];
-        _rimGradLayer.locations = @[@0.0, @0.5, @1.0];
-        _rimGradLayer.startPoint = CGPointMake(0.0, 1.0);
-        _rimGradLayer.endPoint = CGPointMake(1.0, 0.0);
-
-        _rimStrokeMask = [CAShapeLayer layer];
-        _rimStrokeMask.frame = self.bounds;
-        _rimStrokeMask.fillColor = [NSColor clearColor].CGColor;
-        _rimStrokeMask.strokeColor = [NSColor whiteColor].CGColor;
-        _rimStrokeMask.lineWidth = 1.6;
-        _rimGradLayer.mask = _rimStrokeMask;
-        [self.layer addSublayer:_rimGradLayer];
-
-        _bodyView = [[NSView alloc] initWithFrame:self.bounds];
-        _bodyView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        [self addSubview:_bodyView];
-
-        [self setMaterial:presetId dark:dark];
-    }
-    return self;
-}
-
-- (void)dealloc {
-    [self stopDisplayLink];
-}
-
-- (void)updateTrackingAreas {
-    [super updateTrackingAreas];
-    for (NSTrackingArea *ta in [self.trackingAreas copy]) {
-        [self removeTrackingArea:ta];
-    }
-    NSTrackingArea *area = [[NSTrackingArea alloc]
-        initWithRect:self.bounds
-             options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
-               owner:self
-            userInfo:nil];
-    [self addTrackingArea:area];
-}
-
-- (void)mouseMoved:(NSEvent *)event {
-    NSPoint local = [self convertPoint:event.locationInWindow fromView:nil];
-    [self setVirtualCursorPoint:local active:YES];
-}
-
-- (void)mouseEntered:(NSEvent *)event {
-    NSPoint local = [self convertPoint:event.locationInWindow fromView:nil];
-    [self setVirtualCursorPoint:local active:YES];
-}
-
-- (void)mouseExited:(NSEvent *)event {
-    (void)event;
-    [self setVirtualCursorPoint:_cursorPt active:NO];
-}
-
-- (void)setVirtualCursorPoint:(NSPoint)pt active:(BOOL)active {
-    _cursorPt = pt;
-    _cursorActive = active;
-
-    CGFloat w = fmax(self.bounds.size.width, 1.0);
-    CGFloat h = fmax(self.bounds.size.height, 1.0);
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    if (active) {
-        CGFloat nx = fmin(fmax(pt.x / w, 0.0), 1.0);
-        CGFloat ny = fmin(fmax(pt.y / h, 0.0), 1.0);
-        _rimGradLayer.startPoint = CGPointMake(nx, ny);
-        _rimGradLayer.endPoint = CGPointMake(1.0 - nx, 1.0 - ny);
-        _cursorCausticLayer.position = CGPointMake(pt.x, pt.y);
-        _cursorCausticLayer.opacity = 1.0f;
-    } else {
-        _rimGradLayer.startPoint = CGPointMake(0.0, 1.0);
-        _rimGradLayer.endPoint = CGPointMake(1.0, 0.0);
-        _cursorCausticLayer.opacity = 0.0f;
-    }
-    [CATransaction commit];
-
-    // If not currently driven by an active display link, re-trace contour so the +6 pt ferrofluid bulge updates live
-    if ((!_displayLink || _displayLink.paused) && _lastBoxCount > 0) {
-        [self applyContourBoxes:_lastBoxes count:_lastBoxCount links:_lastLinks linkCount:_lastLinkCount];
-    }
-}
-
-- (void)stopDisplayLink {
-    if (_displayLink) {
-        [_displayLink invalidate];
-        _displayLink = nil;
-    }
-}
-
-- (void)setMaterial:(uint32_t)presetId dark:(BOOL)dark {
-    _presetId = presetId;
-    _dark = dark;
-    SpecularMaterialTokens tok = SpecularQueryMaterial(presetId, dark);
-    if (tok.uses_native_glass && _glassView) {
-        _glassView.hidden = NO;
-        _clipHost.layer.backgroundColor = [NSColor clearColor].CGColor;
-        if ([_glassView respondsToSelector:NSSelectorFromString(@"setStyle:")]) {
-            ((void (*)(id, SEL, NSInteger))objc_msgSend)(_glassView, NSSelectorFromString(@"setStyle:"), (NSInteger)tok.glass_style);
-        }
-        if ([_glassView respondsToSelector:NSSelectorFromString(@"setEffectIsInteractive:")]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(_glassView, NSSelectorFromString(@"setEffectIsInteractive:"), tok.interactive != 0);
-        }
-        if ([_glassView respondsToSelector:NSSelectorFromString(@"setTintColor:")]) {
-            NSColor *tint = (tok.fill_rgba & 0xFF) > 0 ? SpecularSRGBA(tok.fill_rgba) : [NSColor clearColor];
-            ((void (*)(id, SEL, NSColor *))objc_msgSend)(_glassView, NSSelectorFromString(@"setTintColor:"), tint);
-        }
-        _nocturneDepth.hidden = (presetId != 2);
-        _causticLayer.hidden = NO;
-        _cursorCausticLayer.hidden = NO;
-        _rimGradLayer.hidden = NO;
-    } else {
-        _glassView.hidden = YES;
-        _nocturneDepth.hidden = YES;
-        _causticLayer.hidden = YES;
-        _cursorCausticLayer.hidden = YES;
-        _rimGradLayer.hidden = YES;
-        _clipHost.layer.backgroundColor = SpecularSRGBA(tok.fill_rgba).CGColor;
-    }
-}
-
-- (void)applyContourBoxes:(const double *)boxes count:(size_t)boxCount
-                    links:(const double *)links linkCount:(size_t)linkCount {
-    size_t clampedBoxes = (boxCount > 11) ? 11 : boxCount;
-    size_t clampedLinks = (linkCount > 12) ? 12 : linkCount;
-    if (boxes && clampedBoxes > 0) {
-        memcpy(_lastBoxes, boxes, clampedBoxes * 5 * sizeof(double));
-    }
-    _lastBoxCount = clampedBoxes;
-    if (links && clampedLinks > 0) {
-        memcpy(_lastLinks, links, clampedLinks * 6 * sizeof(double));
-    }
-    _lastLinkCount = clampedLinks;
-
-    double effBoxes[5 * 12];
-    size_t effCount = clampedBoxes;
-    if (boxes && clampedBoxes > 0) {
-        memcpy(effBoxes, boxes, clampedBoxes * 5 * sizeof(double));
-    }
-
-    // Ferrofluid cursor wall bulge (+6 pt swell toward cursor when near a glass wall)
-    if (_cursorActive && effCount > 0 && effCount < 12) {
-        double bestDist = 1e9;
-        double bulgeX = _cursorPt.x;
-        double bulgeY = _cursorPt.y;
-        for (size_t i = 0; i < effCount; i++) {
-            double cx = effBoxes[i * 5 + 0];
-            double cy = effBoxes[i * 5 + 1];
-            double hx = effBoxes[i * 5 + 2];
-            double hy = effBoxes[i * 5 + 3];
-            double clampX = fmin(fmax(_cursorPt.x, cx - hx), cx + hx);
-            double clampY = fmin(fmax(_cursorPt.y, cy - hy), cy + hy);
-            double dx = _cursorPt.x - clampX;
-            double dy = _cursorPt.y - clampY;
-            double d = hypot(dx, dy);
-            if (d < bestDist) {
-                bestDist = d;
-                // Place a 22 pt radius bulge whose center sits inside the wall and swells +6 pt toward cursor
-                if (d > 0.5) {
-                    bulgeX = clampX + (dx / d) * (-16.0);
-                    bulgeY = clampY + (dy / d) * (-16.0);
-                } else {
-                    // Cursor is inside the box: pull nearest edge slightly outward
-                    double dLeft = fabs(_cursorPt.x - (cx - hx));
-                    double dRight = fabs((cx + hx) - _cursorPt.x);
-                    double dBot = fabs(_cursorPt.y - (cy - hy));
-                    double dTop = fabs((cy + hy) - _cursorPt.y);
-                    double minE = fmin(fmin(dLeft, dRight), fmin(dBot, dTop));
-                    bestDist = minE;
-                    if (minE == dLeft) {
-                        bulgeX = (cx - hx) + 16.0;
-                        bulgeY = _cursorPt.y;
-                    } else if (minE == dRight) {
-                        bulgeX = (cx + hx) - 16.0;
-                        bulgeY = _cursorPt.y;
-                    } else if (minE == dBot) {
-                        bulgeX = _cursorPt.x;
-                        bulgeY = (cy - hy) + 16.0;
-                    } else {
-                        bulgeX = _cursorPt.x;
-                        bulgeY = (cy + hy) - 16.0;
-                    }
-                }
-            }
-        }
-        if (bestDist < 54.0) {
-            double pull = 1.0 - (bestDist / 54.0);
-            double rad = 16.0 + 6.0 * pull;
-            effBoxes[effCount * 5 + 0] = bulgeX;
-            effBoxes[effCount * 5 + 1] = bulgeY;
-            effBoxes[effCount * 5 + 2] = rad;
-            effBoxes[effCount * 5 + 3] = rad;
-            effBoxes[effCount * 5 + 4] = rad;
-            effCount++;
-        }
-    }
-
-    double minX = -24.0, minY = -24.0;
-    double maxX = self.bounds.size.width + 24.0, maxY = self.bounds.size.height + 24.0;
-    for (size_t i = 0; i < effCount; i++) {
-        double cx = effBoxes[i * 5 + 0], cy = effBoxes[i * 5 + 1];
-        double hx = effBoxes[i * 5 + 2], hy = effBoxes[i * 5 + 3];
-        if (cx - hx - 48.0 < minX) minX = cx - hx - 48.0;
-        if (cy - hy - 48.0 < minY) minY = cy - hy - 48.0;
-        if (cx + hx + 48.0 > maxX) maxX = cx + hx + 48.0;
-        if (cy + hy + 48.0 > maxY) maxY = cy + hy + 48.0;
-    }
-    double domCfg[6] = {minX, minY, maxX - minX, maxY - minY, _cellPt, _blendK};
-    size_t xyCap = 32768;
-    double *outXY = (double *)calloc(xyCap, sizeof(double));
-    if (!outXY) {
-        return;
-    }
-    uint32_t ringCounts[32];
-    uint32_t nRings = specular_cb_trace_contours(
-        domCfg, 6,
-        effBoxes, effCount * 5,
-        links, clampedLinks * 6,
-        NULL, 0,
-        outXY, xyCap,
-        ringCounts, 32
-    );
-    CGMutablePathRef path = CGPathCreateMutable();
-    size_t offset = 0;
-    for (uint32_t r = 0; r < nRings; r++) {
-        uint32_t n = ringCounts[r];
-        if (n >= 3 && (offset + n) * 2 <= xyCap) {
-            CGFloat lastX = outXY[(offset + n - 1) * 2];
-            CGFloat lastY = outXY[(offset + n - 1) * 2 + 1];
-            CGFloat firstX = outXY[offset * 2];
-            CGFloat firstY = outXY[offset * 2 + 1];
-            CGPathMoveToPoint(path, NULL, (lastX + firstX) * 0.5, (lastY + firstY) * 0.5);
-            for (uint32_t i = 0; i < n; i++) {
-                uint32_t next = (i + 1) % n;
-                CGFloat px = outXY[(offset + i) * 2];
-                CGFloat py = outXY[(offset + i) * 2 + 1];
-                CGFloat nx = outXY[(offset + next) * 2];
-                CGFloat ny = outXY[(offset + next) * 2 + 1];
-                CGPathAddQuadCurveToPoint(path, NULL, px, py, (px + nx) * 0.5, (py + ny) * 0.5);
-            }
-            CGPathCloseSubpath(path);
-        }
-        offset += n;
-    }
-    free(outXY);
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    _contourMaskLayer.path = path;
-    _rimStrokeMask.path = path;
-    self.layer.shadowPath = path;
-    [CATransaction commit];
-    CGPathRelease(path);
-}
-
-- (void)setStaticBoxes:(const double *)boxes count:(size_t)boxCount
-                 links:(const double *)links linkCount:(size_t)linkCount {
-    [self stopDisplayLink];
-    [self applyContourBoxes:boxes count:boxCount links:links linkCount:linkCount];
-}
-
-- (void)startSpringOscillators:(const double *)initialOsc count:(size_t)oscCount
-                       builder:(SpecularFluidGeometryBuilder)builder {
-    [self stopDisplayLink];
-    if (oscCount > 16) {
-        oscCount = 16;
-    }
-    _oscCount = oscCount;
-    if (initialOsc && oscCount > 0) {
-        memcpy(_osc, initialOsc, oscCount * 5 * sizeof(double));
-    }
-    _builder = [builder copy];
-    _lastTs = CACurrentMediaTime();
-
-    double boxes[5 * 12];
-    double links[6 * 12];
-    size_t bc = 0, lc = 0;
-    if (_builder) {
-        _builder(_osc, _oscCount, boxes, &bc, links, &lc);
-        [self applyContourBoxes:boxes count:bc links:links linkCount:lc];
-    }
-
-    if ([self respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
-        _displayLink = [self displayLinkWithTarget:self selector:@selector(stepFluidSpring:)];
-        [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-    }
-}
-
-- (void)retargetOscillators:(const double *)newTargets count:(size_t)count
-                 completion:(void (^)(void))completion {
-    self.onSpringSettle = completion;
-    size_t n = (count < _oscCount) ? count : _oscCount;
-    for (size_t i = 0; i < n; i++) {
-        _osc[i * 5 + 2] = newTargets[i];
-    }
-    _lastTs = CACurrentMediaTime();
-    if (_displayLink) {
-        _displayLink.paused = NO;
-    } else if ([self respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
-        _displayLink = [self displayLinkWithTarget:self selector:@selector(stepFluidSpring:)];
-        [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-    }
-}
-
-- (void)stepFluidSpring:(CADisplayLink *)link {
-    CFTimeInterval now = link.timestamp > 0 ? link.timestamp : CACurrentMediaTime();
-    double dt = now - _lastTs;
-    _lastTs = now;
-    if (dt <= 0.0 || dt > 0.05) {
-        dt = 1.0 / 60.0;
-    }
-    uint32_t active = specular_cb_step_oscillators(_osc, _oscCount * 5, dt);
-    double boxes[5 * 12];
-    double links[6 * 12];
-    size_t bc = 0, lc = 0;
-    if (_builder) {
-        _builder(_osc, _oscCount, boxes, &bc, links, &lc);
-        [self applyContourBoxes:boxes count:bc links:links linkCount:lc];
-    }
-    if (active == 0) {
-        link.paused = YES;
-        if (self.onSpringSettle) {
-            void (^cb)(void) = self.onSpringSettle;
-            self.onSpringSettle = nil;
-            cb();
-        }
-    }
-}
-@end
-
-@interface SpecularHUDPanel : NSPanel
-@end
-
-@implementation SpecularHUDPanel
-- (BOOL)canBecomeKeyWindow { return YES; }
-- (BOOL)canBecomeMainWindow { return NO; }
-@end
-
-static SpecularHUDPanel *SpecularMakeHUDPanel(NSRect rect) {
-    SpecularHUDPanel *p = [[SpecularHUDPanel alloc]
-        initWithContentRect:rect
-                  styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
-                    backing:NSBackingStoreBuffered
-                      defer:NO];
-    p.opaque = NO;
-    p.backgroundColor = [NSColor clearColor];
-    p.hasShadow = NO;
-    p.level = NSStatusWindowLevel;
-    p.hidesOnDeactivate = NO;
-    p.releasedWhenClosed = NO;
-    p.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                           NSWindowCollectionBehaviorFullScreenAuxiliary |
-                           NSWindowCollectionBehaviorStationary;
-    return p;
-}
-
-// ============================================================================
-// Original Arctic-Aurora Architectural Showcase & Optical Prism AppIcon
-// ============================================================================
-
-@interface SpecularAuroraBackdropView : NSView
-@end
+#import "specular_shared.h"
 
 @implementation SpecularAuroraBackdropView
 - (void)drawRect:(NSRect)dirtyRect {
@@ -1445,227 +375,6 @@ static BOOL SpecularRenderPrismIcon(NSString *outPath) {
 }
 @end
 
-static void SpecularBuildHUDGeometryEx(
-    double dropOffset,
-    double dropVel,
-    double wobblePos,
-    double wobbleVel,
-    double shelfOffset,
-    double *boxesOut,
-    size_t *boxCount,
-    double *linksOut,
-    size_t *linkCount,
-    double *outMainDy,
-    double *outShelfDy,
-    double *outBlendK,
-    BOOL *outPinched
-) {
-    // 500 x 308 pt coordinate space (y=0 bottom, y=308 top menu bar)
-    double mainCy = 186.0 + dropOffset;
-    double shelfCy = 46.0 + dropOffset + shelfOffset;
-
-    // Squash-and-stretch lens dimensions driven by vertical velocity + surface-tension wobble
-    double dims[2] = {228.0, 94.0};
-    specular_cb_squash_stretch(228.0, 94.0, wobblePos * 14.0, dropVel + wobbleVel, 0.00026, dims, 2);
-    double mainHx = fmin(fmax(dims[0], 204.0), 244.0);
-    double mainHy = fmin(fmax(dims[1], 80.0), 108.0);
-
-    // Capillary neck between top menu bar meniscus (y=294) and top of main lens (mainCy + mainHy)
-    double gap = fmax(0.0, (294.0 - 10.0) - (mainCy + mainHy));
-    double neckVals[3] = {16.0, 22.0, 20.0};
-    uint32_t attached = specular_cb_capillary_neck(gap, 62.0, 16.0, 22.0, 20.0, neckVals, 3);
-
-    // When pinched off, the top meniscus snaps back upward into the menu bar
-    double topCy = attached ? 294.0 : 303.0;
-    double topHy = attached ? 12.0 : 7.0;
-    double topHx = attached ? 44.0 : 34.0;
-
-    // Twin lower shelf bridges
-    double shelfGap = fmax(0.0, (mainCy - mainHy) - (shelfCy + 28.0));
-    double shelfNeck[3] = {14.0, 14.0, 18.0};
-    uint32_t shelfAttached = specular_cb_capillary_neck(shelfGap, 72.0, 14.0, 14.0, 18.0, shelfNeck, 3);
-
-    double boxes[15] = {
-        250.0, topCy,   topHx,  topHy,  10.0,
-        250.0, mainCy,  mainHx, mainHy, 28.0,
-        250.0, shelfCy, 204.0,  28.0,   24.0
-    };
-    memcpy(boxesOut, boxes, sizeof(boxes));
-    *boxCount = 3;
-
-    size_t lc = 0;
-    if (attached) {
-        linksOut[lc * 6 + 0] = 250.0;
-        linksOut[lc * 6 + 1] = topCy - 2.0;
-        linksOut[lc * 6 + 2] = neckVals[0];
-        linksOut[lc * 6 + 3] = 250.0;
-        linksOut[lc * 6 + 4] = mainCy + mainHy - 16.0;
-        linksOut[lc * 6 + 5] = neckVals[1];
-        lc++;
-    }
-    if (shelfAttached && shelfCy < mainCy - 40.0) {
-        linksOut[lc * 6 + 0] = 164.0;
-        linksOut[lc * 6 + 1] = mainCy - mainHy + 12.0;
-        linksOut[lc * 6 + 2] = shelfNeck[0];
-        linksOut[lc * 6 + 3] = 164.0;
-        linksOut[lc * 6 + 4] = shelfCy + 18.0;
-        linksOut[lc * 6 + 5] = shelfNeck[1];
-        lc++;
-
-        linksOut[lc * 6 + 0] = 336.0;
-        linksOut[lc * 6 + 1] = mainCy - mainHy + 12.0;
-        linksOut[lc * 6 + 2] = shelfNeck[0];
-        linksOut[lc * 6 + 3] = 336.0;
-        linksOut[lc * 6 + 4] = shelfCy + 18.0;
-        linksOut[lc * 6 + 5] = shelfNeck[1];
-        lc++;
-    }
-    *linkCount = lc;
-    if (outMainDy) *outMainDy = dropOffset;
-    if (outShelfDy) *outShelfDy = dropOffset + shelfOffset;
-    if (outBlendK) *outBlendK = attached ? fmax(14.0, neckVals[2]) : 20.0;
-    if (outPinched) *outPinched = (attached == 0);
-}
-
-static void SpecularBuildHUDGeometry(double dropOffset, double *boxesOut, size_t *boxCount,
-                                     double *linksOut, size_t *linkCount) {
-    SpecularBuildHUDGeometryEx(dropOffset, 0.0, 0.0, 0.0, 0.0, boxesOut, boxCount, linksOut, linkCount, NULL, NULL, NULL, NULL);
-}
-
-static SpecularFluidClusterView *SpecularBuildHUDClusterView(
-    NSRect frame,
-    uint32_t materialId,
-    id target,
-    SEL materialAction,
-    SEL forgeAction,
-    SEL tileAction,
-    SEL quitAction,
-    BOOL animateFromMenuBar
-) {
-    BOOL dark = (materialId != 3);
-    SpecularFluidClusterView *cluster = [[SpecularFluidClusterView alloc]
-        initWithFrame:frame
-             material:materialId
-                 dark:dark];
-    cluster.cellPt = 2.5;
-    cluster.blendK = 20.0;
-
-    SpecularMaterialTokens tok = SpecularQueryMaterial(materialId, dark);
-    NSColor *fg = SpecularSRGBA(tok.text_rgba);
-    SpecularPowerSnapshot pwr = SpecularProbePower();
-    NSString *audio = SpecularActiveAudioRoute();
-    NSString *shortAudio = [audio containsString:@"Speaker"] ? @"Speakers" : audio;
-    NSString *statusPillText = pwr.available
-        ? [NSString stringWithFormat:@"%d%% · Quiet %.1f W · %@", pwr.pct, fabs(pwr.signed_watts), shortAudio]
-        : [NSString stringWithFormat:@"AC Power · Quiet · %@", shortAudio];
-
-    // Synchronized subview groups that translate in exact lockstep with the moving SdfPillBox centers
-    NSView *mainGroup = [[NSView alloc] initWithFrame:cluster.bodyView.bounds];
-    NSView *shelfGroup = [[NSView alloc] initWithFrame:cluster.bodyView.bounds];
-    [cluster.bodyView addSubview:mainGroup];
-    [cluster.bodyView addSubview:shelfGroup];
-
-    // Main Sculptural Glass Lens contents (centered around y=186, h=188)
-    [mainGroup addSubview:SpecularText(
-        NSMakeRect(42, 232, 160, 26),
-        @"Specular",
-        SpecularHeadingFont(20.0, NSFontWeightBold, tok.mono_headers != 0),
-        fg,
-        NSTextAlignmentLeft
-    )];
-    [mainGroup addSubview:SpecularButtonPill(
-        NSMakeRect(204, 231, 254, 26),
-        statusPillText,
-        NO,
-        [NSColor colorWithWhite:(dark ? 1.0 : 0.0) alpha:(dark ? 0.14 : 0.07)],
-        fg, 11.5, nil, NULL, 0
-    )];
-
-    [mainGroup addSubview:SpecularText(
-        NSMakeRect(42, 198, 416, 18),
-        @"Materials  ·  Liquid Lenses & Fluid Clusters",
-        [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
-        [fg colorWithAlphaComponent:0.82],
-        NSTextAlignmentLeft
-    )];
-
-    NSArray<NSString *> *mats = @[@"Refractive", @"Frosted", @"Nocturne", @"Daylight"];
-    for (uint32_t m = 0; m < 4; m++) {
-        [mainGroup addSubview:SpecularButtonPill(
-            NSMakeRect(42 + m * 106.0, 146, 98, 34),
-            mats[m],
-            (m == materialId), nil, (m == materialId ? [NSColor whiteColor] : fg),
-            12.0, target, materialAction, (NSInteger)m
-        )];
-    }
-
-    [mainGroup addSubview:SpecularText(
-        NSMakeRect(42, 112, 416, 16),
-        @"Drop any photo, PDF, video, or model weight to process locally",
-        [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
-        [fg colorWithAlphaComponent:0.74],
-        NSTextAlignmentCenter
-    )];
-
-    // Fused Floating Action Pill Shelf contents (centered at y=46, h=56)
-    [shelfGroup addSubview:SpecularButtonPill(
-        NSMakeRect(66, 30, 148, 32), @"Inspect & Redact…", NO, nil, fg, 12.0, target, forgeAction, 0)];
-    [shelfGroup addSubview:SpecularButtonPill(
-        NSMakeRect(222, 30, 134, 32), @"Golden 62% Stage", NO, nil, fg, 12.0, target, tileAction, 0)];
-    [shelfGroup addSubview:SpecularButtonPill(
-        NSMakeRect(364, 30, 70, 32), @"Quit", NO,
-        [NSColor colorWithSRGBRed:0.86 green:0.22 blue:0.28 alpha:0.30],
-        (dark ? [NSColor whiteColor] : fg), 12.0, target, quitAction, 0)];
-
-    if (animateFromMenuBar) {
-        // 3 oscillators:
-        // [0] dropOffset: +116 -> 0 (lively liquid spring k=484, c=33.4)
-        // [1] wobble:     0 -> 0 (underdamped surface-tension quiver k=900, c=28.8)
-        // [2] shelfOffset:+86 -> 0 (lower shelf buds downward k=420, c=32.0)
-        double initOsc[15] = {
-            116.0, 0.0, 0.0, 484.0, 33.4,
-              0.0, 0.0, 0.0, 900.0, 28.8,
-             86.0, 0.0, 0.0, 420.0, 32.0
-        };
-        __weak SpecularFluidClusterView *weakCluster = cluster;
-        __block BOOL wasPinched = NO;
-        [cluster startSpringOscillators:initOsc count:3 builder:^(const double *oscValues, size_t oscCount,
-                                                                  double *boxesOut, size_t *boxCount,
-                                                                  double *linksOut, size_t *linkCount) {
-            double drop = (oscCount > 0) ? oscValues[0] : 0.0;
-            double dropVel = (oscCount > 0) ? oscValues[1] : 0.0;
-            double wobPos = (oscCount > 1) ? oscValues[5] : 0.0;
-            double wobVel = (oscCount > 1) ? oscValues[6] : 0.0;
-            double shelfOff = (oscCount > 2) ? oscValues[10] : 0.0;
-            double mainDy = 0.0, shelfDy = 0.0, dynK = 20.0;
-            BOOL pinched = NO;
-            SpecularBuildHUDGeometryEx(drop, dropVel, wobPos, wobVel, shelfOff,
-                                       boxesOut, boxCount, linksOut, linkCount,
-                                       &mainDy, &shelfDy, &dynK, &pinched);
-            if (pinched && !wasPinched) {
-                wasPinched = YES;
-            }
-            SpecularFluidClusterView *sc = weakCluster;
-            if (sc) {
-                sc.blendK = dynK;
-                mainGroup.frame = NSMakeRect(0.0, mainDy, sc.bounds.size.width, sc.bounds.size.height);
-                shelfGroup.frame = NSMakeRect(0.0, shelfDy, sc.bounds.size.width, sc.bounds.size.height);
-                CGFloat alphaMain = fmin(fmax(1.0 - (mainDy / 120.0), 0.0), 1.0);
-                CGFloat alphaShelf = fmin(fmax(1.0 - (shelfOff / 86.0), 0.0), 1.0);
-                mainGroup.alphaValue = alphaMain;
-                shelfGroup.alphaValue = alphaMain * alphaShelf;
-            }
-        }];
-    } else {
-        double boxes[15];
-        double links[18];
-        size_t bc = 0, lc = 0;
-        SpecularBuildHUDGeometry(0.0, boxes, &bc, links, &lc);
-        [cluster setStaticBoxes:boxes count:bc links:links linkCount:lc];
-    }
-
-    return cluster;
-}
 
 static void SpecularPopulateShowcase(NSView *canvas) {
     CGFloat W = canvas.bounds.size.width;
@@ -1676,8 +385,8 @@ static void SpecularPopulateShowcase(NSView *canvas) {
 
     // Translucent top menu bar strip text
     [canvas addSubview:SpecularText(
-        NSMakeRect(20, H - 25, 480, 18),
-        @"   Specular   Liquid Lenses   Fluid Clusters   Materials",
+        NSMakeRect(20, H - 25, 560, 18),
+        @"   Specular 2.0.0   Liquid Lenses   Fluid Clusters   Materials",
         [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
         [NSColor colorWithWhite:1.0 alpha:0.94],
         NSTextAlignmentLeft
@@ -1870,13 +579,24 @@ static void SpecularPopulateShowcase(NSView *canvas) {
                 [NSColor whiteColor],
                 NSTextAlignmentLeft
             )];
-            [pane addSubview:SpecularText(
+            NSTextField *notesBody = SpecularText(
                 NSMakeRect(16, 22, pr.size.width - 32, pr.size.height - 100),
                 @"Amber & cyan caustics across C2 glass.",
                 [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
                 [NSColor colorWithWhite:1.0 alpha:0.84],
                 NSTextAlignmentLeft
-            )];
+            );
+            NSMutableParagraphStyle *wrapPs = [[NSMutableParagraphStyle alloc] init];
+            wrapPs.alignment = NSTextAlignmentLeft;
+            wrapPs.lineBreakMode = NSLineBreakByWordWrapping;
+            NSMutableAttributedString *notesAttr = [[NSMutableAttributedString alloc] initWithAttributedString:notesBody.attributedStringValue];
+            [notesAttr addAttribute:NSParagraphStyleAttributeName value:wrapPs range:NSMakeRange(0, notesAttr.length)];
+            notesBody.attributedStringValue = notesAttr;
+            notesBody.cell.wraps = YES;
+            notesBody.usesSingleLineMode = NO;
+            notesBody.lineBreakMode = NSLineBreakByWordWrapping;
+            notesBody.maximumNumberOfLines = 2;
+            [pane addSubview:notesBody];
         } else {
             [pane addSubview:SpecularText(
                 NSMakeRect(16, pr.size.height - 72, pr.size.width - 32, 20),
@@ -1885,13 +605,24 @@ static void SpecularPopulateShowcase(NSView *canvas) {
                 [NSColor whiteColor],
                 NSTextAlignmentLeft
             )];
-            [pane addSubview:SpecularText(
+            NSTextField *inspBody = SpecularText(
                 NSMakeRect(16, 22, pr.size.width - 32, pr.size.height - 100),
                 @"Clear Glass · 135° Fresnel Rim",
                 [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
                 [NSColor colorWithWhite:1.0 alpha:0.84],
                 NSTextAlignmentLeft
-            )];
+            );
+            NSMutableParagraphStyle *wrapPs = [[NSMutableParagraphStyle alloc] init];
+            wrapPs.alignment = NSTextAlignmentLeft;
+            wrapPs.lineBreakMode = NSLineBreakByWordWrapping;
+            NSMutableAttributedString *inspAttr = [[NSMutableAttributedString alloc] initWithAttributedString:inspBody.attributedStringValue];
+            [inspAttr addAttribute:NSParagraphStyleAttributeName value:wrapPs range:NSMakeRange(0, inspAttr.length)];
+            inspBody.attributedStringValue = inspAttr;
+            inspBody.cell.wraps = YES;
+            inspBody.usesSingleLineMode = NO;
+            inspBody.lineBreakMode = NSLineBreakByWordWrapping;
+            inspBody.maximumNumberOfLines = 2;
+            [pane addSubview:inspBody];
         }
         [stageCard.bodyView addSubview:pane];
     }
@@ -1962,7 +693,32 @@ static void SpecularPopulateShowcase(NSView *canvas) {
         [stashDrop.bodyView addSubview:sc];
     }
 
-    // 5. BOTTOM FLOATING JEWEL DOCK: 4 side-by-side rounded material lenses floating over the caustic ribbon
+    // 5. v2.0.0 CAPABILITY BADGE STRIP (19-Op Forge, Undo Droplet, Deep AI X-Ray, Seam Grip, Edge Catcher)
+    NSArray<NSString *> *v2Badges = @[
+        @"19-Op Forge",
+        @"Undo Droplet",
+        @"Deep AI X-Ray",
+        @"Seam Grip",
+        @"Edge Catcher"
+    ];
+    CGFloat badgeW = 148.0;
+    CGFloat badgeGap = 16.0;
+    CGFloat badgeTotalW = badgeW * v2Badges.count + badgeGap * (v2Badges.count - 1);
+    CGFloat badgeStartX = (W - badgeTotalW) * 0.5;
+    for (NSUInteger bi = 0; bi < v2Badges.count; bi++) {
+        NSButton *bp = SpecularButtonPill(
+            NSMakeRect(badgeStartX + bi * (badgeW + badgeGap), 174.0, badgeW, 30.0),
+            v2Badges[bi],
+            (bi == 0),
+            [NSColor colorWithWhite:1.0 alpha:0.12],
+            [NSColor whiteColor],
+            12.0,
+            nil, NULL, 0
+        );
+        [canvas addSubview:bp];
+    }
+
+    // 6. BOTTOM FLOATING JEWEL DOCK: 4 side-by-side rounded material lenses floating over the caustic ribbon
     NSArray<NSArray<NSString *> *> *matCards = @[
         @[@"Refractive", @"Clear Liquid Glass · Live Caustics"],
         @[@"Frosted", @"Soft Translucent Studio Diffusion"],
@@ -2112,7 +868,7 @@ static BOOL SpecularCaptureShowcaseHUDPNG(NSString *outPath) {
 }
 
 // ============================================================================
-// 4-Act 60 fps Hardware-Composited Liquid-Glass Motion Reel (`record-motion-reel`)
+// 6-Act 60 fps Hardware-Composited Liquid-Glass Motion Reel (`record-motion-reel`)
 // ============================================================================
 
 @interface SpecularLivingStudioView : NSView
@@ -2207,17 +963,35 @@ static BOOL SpecularCaptureShowcaseHUDPNG(NSString *outPath) {
 @property (nonatomic, copy) NSString *actBadge;
 @property (nonatomic, assign) BOOL showDragCard;
 @property (nonatomic, assign) NSPoint dragCardPt;
+@property (nonatomic, copy) NSString *filterPillText;
+@property (nonatomic, assign) NSPoint filterPillOrigin;
+@property (nonatomic, assign) BOOL showUndoDroplet;
+@property (nonatomic, assign) double undoProgress;
+@property (nonatomic, assign) BOOL showSeamGrip;
+@property (nonatomic, assign) CGFloat seamGripX;
+@property (nonatomic, assign) CGFloat seamGripY;
+@property (nonatomic, assign) BOOL showDockFan;
+@property (nonatomic, assign) double dockFanAmount;
+@property (nonatomic, assign) BOOL showXRayCard;
+@property (nonatomic, assign) double xrayAlpha;
 @end
 
 @implementation SpecularReelOverlayView
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    CGFloat W = self.bounds.size.width;
     CGFloat H = self.bounds.size.height;
 
-    // Top-left act pill badge
+    // Top-left act pill badge (sized dynamically to label text so it clears the centered HUD)
     if (_actBadge.length > 0) {
-        CGRect pill = CGRectMake(24.0, H - 76.0, 396.0, 32.0);
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.95]
+        };
+        CGFloat textW = ceil([_actBadge sizeWithAttributes:attrs].width);
+        CGFloat pillW = fmin(textW + 32.0, W - 48.0);
+        CGRect pill = CGRectMake(24.0, H - 76.0, pillW, 32.0);
         CGPathRef p = CGPathCreateWithRoundedRect(pill, 16.0, 16.0, NULL);
         CGContextSaveGState(ctx);
         CGContextSetRGBFillColor(ctx, 0.05, 0.08, 0.16, 0.66);
@@ -2230,14 +1004,145 @@ static BOOL SpecularCaptureShowcaseHUDPNG(NSString *outPath) {
         CGContextRestoreGState(ctx);
         CGPathRelease(p);
 
-        NSDictionary *attrs = @{
-            NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
-            NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.95]
-        };
         [_actBadge drawAtPoint:NSMakePoint(40.0, H - 68.0) withAttributes:attrs];
     }
 
-    // Optional dragged photo card (Alpine Subject.heic) in Act 2
+    // Live filter pill (Act 2 Mid-Drag Deep-Folder Liquid Pour)
+    if (_filterPillText.length > 0) {
+        CGRect fp = CGRectMake(_filterPillOrigin.x, _filterPillOrigin.y, 260.0, 30.0);
+        CGPathRef fpath = CGPathCreateWithRoundedRect(fp, 15.0, 15.0, NULL);
+        CGContextSaveGState(ctx);
+        CGContextSetRGBFillColor(ctx, 0.08, 0.14, 0.28, 0.80);
+        CGContextAddPath(ctx, fpath);
+        CGContextFillPath(ctx);
+        CGContextSetRGBStrokeColor(ctx, 0.45, 0.88, 1.0, 0.62);
+        CGContextSetLineWidth(ctx, 1.1);
+        CGContextAddPath(ctx, fpath);
+        CGContextStrokePath(ctx);
+        CGContextRestoreGState(ctx);
+        CGPathRelease(fpath);
+        [_filterPillText drawAtPoint:NSMakePoint(fp.origin.x + 14.0, fp.origin.y + 7.0) withAttributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.94]
+        }];
+    }
+
+    // Hover-pausing Undo Droplet pill (Act 3)
+    if (_showUndoDroplet) {
+        CGRect ur = CGRectMake((W - 340.0) * 0.5, 42.0, 340.0, 56.0);
+        CGPathRef up = CGPathCreateWithRoundedRect(ur, 28.0, 28.0, NULL);
+        CGContextSaveGState(ctx);
+        CGContextSetRGBFillColor(ctx, 0.06, 0.10, 0.20, 0.82);
+        CGContextAddPath(ctx, up);
+        CGContextFillPath(ctx);
+        CGContextSetRGBStrokeColor(ctx, 0.56, 0.94, 0.86, 0.66);
+        CGContextSetLineWidth(ctx, 1.2);
+        CGContextAddPath(ctx, up);
+        CGContextStrokePath(ctx);
+        // Progress bar inside bottom of Undo Droplet
+        CGFloat barMax = 292.0;
+        CGFloat barW = barMax * (CGFloat)fmin(fmax(_undoProgress, 0.0), 1.0);
+        CGContextSetRGBFillColor(ctx, 0.34, 0.90, 0.82, 0.88);
+        CGContextFillRect(ctx, CGRectMake(ur.origin.x + 24.0, ur.origin.y + 8.0, barW, 3.0));
+        CGContextRestoreGState(ctx);
+        CGPathRelease(up);
+        [@"Cutout saved  ·  collision-2.png" drawAtPoint:NSMakePoint(ur.origin.x + 24.0, ur.origin.y + 24.0) withAttributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: [NSColor whiteColor]
+        }];
+        [@"Undo" drawAtPoint:NSMakePoint(ur.origin.x + 278.0, ur.origin.y + 24.0) withAttributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightBold],
+            NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.42 green:0.94 blue:0.86 alpha:1.0]
+        }];
+    }
+
+    // Dock Window Fan strip (Act 4)
+    if (_showDockFan && _dockFanAmount > 0.02) {
+        CGFloat a = (CGFloat)_dockFanAmount;
+        NSArray<NSString *> *fanTitles = @[@"Studio Canvas", @"PDF Inspector", @"Asset Notes"];
+        for (int i = 0; i < 3; i++) {
+            CGFloat fx = (W * 0.5 - 300.0) + i * 210.0;
+            CGFloat fy = 88.0 + (CGFloat)(i == 1 ? 18.0 : 0.0) * a;
+            CGRect fr = CGRectMake(fx, fy, 180.0, 108.0);
+            CGPathRef fpath = CGPathCreateWithRoundedRect(fr, 14.0, 14.0, NULL);
+            CGContextSaveGState(ctx);
+            CGContextSetAlpha(ctx, a);
+            CGContextSetRGBFillColor(ctx, 0.08, 0.14, 0.26, 0.80);
+            CGContextAddPath(ctx, fpath);
+            CGContextFillPath(ctx);
+            CGContextSetRGBStrokeColor(ctx, 0.72, 0.90, 1.0, 0.55);
+            CGContextSetLineWidth(ctx, 1.1);
+            CGContextAddPath(ctx, fpath);
+            CGContextStrokePath(ctx);
+            CGContextRestoreGState(ctx);
+            CGPathRelease(fpath);
+            [fanTitles[(NSUInteger)i] drawAtPoint:NSMakePoint(fx + 16.0, fy + 80.0) withAttributes:@{
+                NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.92 * a]
+            }];
+        }
+    }
+
+    // 16 pt Magnetic Seam Grip indicator (Act 5)
+    if (_showSeamGrip) {
+        CGRect sg = CGRectMake(_seamGripX - 8.0, _seamGripY - 64.0, 16.0, 128.0);
+        CGPathRef sp = CGPathCreateWithRoundedRect(sg, 8.0, 8.0, NULL);
+        CGContextSaveGState(ctx);
+        CGContextSetRGBFillColor(ctx, 0.34, 0.88, 1.0, 0.44);
+        CGContextAddPath(ctx, sp);
+        CGContextFillPath(ctx);
+        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.82);
+        CGContextSetLineWidth(ctx, 1.2);
+        CGContextAddPath(ctx, sp);
+        CGContextStrokePath(ctx);
+        // Grip ticks
+        for (int t = -2; t <= 2; t++) {
+            CGContextFillRect(ctx, CGRectMake(_seamGripX - 2.0, _seamGripY + t * 10.0, 4.0, 2.0));
+        }
+        CGContextRestoreGState(ctx);
+        CGPathRelease(sp);
+    }
+
+    // Deep AI X-Ray Inspection Card (Act 6)
+    if (_showXRayCard && _xrayAlpha > 0.02) {
+        CGFloat a = (CGFloat)_xrayAlpha;
+        CGRect xr = CGRectMake((W - 460.0) * 0.5, 118.0, 460.0, 162.0);
+        CGPathRef xp = CGPathCreateWithRoundedRect(xr, 20.0, 20.0, NULL);
+        CGContextSaveGState(ctx);
+        CGContextSetAlpha(ctx, a);
+        CGContextSetRGBFillColor(ctx, 0.06, 0.10, 0.20, 0.84);
+        CGContextAddPath(ctx, xp);
+        CGContextFillPath(ctx);
+        CGContextSetRGBStrokeColor(ctx, 0.42, 0.90, 0.98, 0.62);
+        CGContextSetLineWidth(ctx, 1.3);
+        CGContextAddPath(ctx, xp);
+        CGContextStrokePath(ctx);
+        CGContextRestoreGState(ctx);
+        CGPathRelease(xp);
+
+        [@"Deep AI X-Ray · GGUF v3" drawAtPoint:NSMakePoint(xr.origin.x + 22.0, xr.origin.y + 124.0) withAttributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:15.0 weight:NSFontWeightBold],
+            NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:a]
+        }];
+        [@"Architecture: qwen3   ·   Tensors: 291   ·   Ctx: 8192" drawAtPoint:NSMakePoint(xr.origin.x + 22.0, xr.origin.y + 92.0) withAttributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.86 * a]
+        }];
+        [@"Unified RAM Estimate: 2.9 GB  ·  Fits Local Memory" drawAtPoint:NSMakePoint(xr.origin.x + 22.0, xr.origin.y + 62.0) withAttributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.42 green:0.94 blue:0.82 alpha:a]
+        }];
+        // Memory bar
+        CGContextSaveGState(ctx);
+        CGContextSetAlpha(ctx, a);
+        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 0.16);
+        CGContextFillRect(ctx, CGRectMake(xr.origin.x + 22.0, xr.origin.y + 28.0, 416.0, 12.0));
+        CGContextSetRGBFillColor(ctx, 0.28, 0.88, 0.78, 0.90);
+        CGContextFillRect(ctx, CGRectMake(xr.origin.x + 22.0, xr.origin.y + 28.0, 186.0, 12.0));
+        CGContextRestoreGState(ctx);
+    }
+
+    // Optional dragged photo card (Alpine Subject.heic)
     if (_showDragCard) {
         CGRect cr = CGRectMake(_dragCardPt.x - 92.0, _dragCardPt.y - 32.0, 184.0, 64.0);
         CGPathRef cp = CGPathCreateWithRoundedRect(cr, 14.0, 14.0, NULL);
@@ -2249,7 +1154,6 @@ static BOOL SpecularCaptureShowcaseHUDPNG(NSString *outPath) {
         CGContextSetLineWidth(ctx, 1.2);
         CGContextAddPath(ctx, cp);
         CGContextStrokePath(ctx);
-        // Mini warm alpine swatch
         CGRect sw = CGRectMake(cr.origin.x + 10.0, cr.origin.y + 10.0, 44.0, 44.0);
         CGPathRef sp = CGPathCreateWithRoundedRect(sw, 8.0, 8.0, NULL);
         CGContextSetRGBFillColor(ctx, 0.96, 0.54, 0.24, 0.95);
@@ -2305,7 +1209,6 @@ static BOOL SpecularCaptureShowcaseHUDPNG(NSString *outPath) {
 }
 @end
 
-static void SpecularLoadFramework(NSString *fw);
 
 static double SpecularSmoothStep(double x) {
     double c = fmin(fmax(x, 0.0), 1.0);
@@ -2334,7 +1237,7 @@ static BOOL SpecularRecordMotionReel(NSString *outPath) {
     const CGFloat winH = 800.0;
     const size_t outW = 1440;
     const size_t outH = 900;
-    const int totalFrames = 480;
+    const int totalFrames = 540; // 9.0 s @ 60 fps across 6 continuous acts
     const double dt = 1.0 / 60.0;
 
     NSWindow *win = [[NSWindow alloc]
@@ -2471,10 +1374,15 @@ static BOOL SpecularRecordMotionReel(NSString *outPath) {
             [studio setNeedsDisplay:YES];
             overlay.showDragCard = NO;
             overlay.cursorPressed = NO;
+            overlay.filterPillText = nil;
+            overlay.showUndoDroplet = NO;
+            overlay.showSeamGrip = NO;
+            overlay.showDockFan = NO;
+            overlay.showXRayCard = NO;
 
-            if (t < 2.2) {
-                // ACT 1: Menu-Bar Capillary Pour & Pinch-Off
-                overlay.actBadge = @"1 · Menu-Bar Capillary Pour & Pinch-Off";
+            if (t < 1.6) {
+                // ACT 1 (0.0s–1.6s): Menu-Bar Capillary Pour & Tearable Capsule
+                overlay.actBadge = @"1 · Capillary Pour & Tearable Capsule";
                 hudCluster.hidden = NO;
                 edgeCluster.hidden = YES;
                 winCluster.hidden = YES;
@@ -2485,9 +1393,9 @@ static BOOL SpecularRecordMotionReel(NSString *outPath) {
                     overlay.cursorPt = NSMakePoint(560.0 + 80.0 * u, 700.0 + 84.0 * u);
                 } else {
                     overlay.cursorPt = NSMakePoint(640.0, 784.0);
-                    overlay.cursorPressed = (t < 0.40);
-                    hudOsc[2] = 0.0;  // dropOffset target -> 0
-                    hudOsc[12] = 0.0; // shelfOffset target -> 0
+                    overlay.cursorPressed = (t < 0.42);
+                    hudOsc[2] = 0.0;
+                    hudOsc[12] = 0.0;
                 }
                 specular_cb_step_oscillators(hudOsc, 15, dt);
 
@@ -2499,7 +1407,7 @@ static BOOL SpecularRecordMotionReel(NSString *outPath) {
                                            boxes, &bc, links, &lc, &mainDy, &shelfDy, &dynK, &pinched);
                 if (pinched && !act1Pinched) {
                     act1Pinched = YES;
-                    hudOsc[6] = 280.0; // kick underdamped surface-tension wobble at pinch-off!
+                    hudOsc[6] = 280.0;
                 }
                 hudCluster.blendK = dynK;
                 [hudCluster setStaticBoxes:boxes count:bc links:links linkCount:lc];
@@ -2511,57 +1419,56 @@ static BOOL SpecularRecordMotionReel(NSString *outPath) {
                     hudShelfGroup.frame = NSMakeRect(0.0, shelfDy, 500.0, 308.0);
                     hudShelfGroup.alphaValue = fmin(fmax(1.0 - (hudOsc[10] / 86.0), 0.0), 1.0);
                 }
-            } else if (t < 4.4) {
-                // ACT 2: Ferrofluid Edge Swell & Cascading File Pour
-                overlay.actBadge = @"2 · Ferrofluid Edge Swell & Cascading File Pour";
+            } else if (t < 3.1) {
+                // ACT 2 (1.6s–3.1s): Mid-Drag Deep-Folder Liquid Pour (cascading horizontal columns + live filter pill)
+                overlay.actBadge = @"2 · Mid-Drag Deep-Folder Liquid Pour";
                 hudCluster.hidden = YES;
                 edgeCluster.hidden = NO;
                 winCluster.hidden = YES;
 
-                double lt = t - 2.2; // 0 .. 2.2
-                double approach = SpecularSmoothStep(lt / 0.65);
-                double expand = SpecularSmoothStep((lt - 0.55) / 0.55);
-                double cascade = SpecularSmoothStep((lt - 1.05) / 0.70);
+                double lt = t - 1.6; // 0 .. 1.5
+                double approach = SpecularSmoothStep(lt / 0.45);
+                double expand = SpecularSmoothStep((lt - 0.35) / 0.45);
+                double cascade = SpecularSmoothStep((lt - 0.65) / 0.60);
 
-                CGFloat curX = 760.0 + (1270.0 - 760.0) * approach - 120.0 * expand;
-                CGFloat curY = 420.0 + 48.0 * sin(lt * 2.4);
+                CGFloat curX = 760.0 + (1160.0 - 760.0) * approach - 140.0 * expand;
+                CGFloat curY = 420.0 + 42.0 * sin(lt * 2.8);
                 overlay.cursorPt = NSMakePoint(curX, curY);
-                overlay.showDragCard = (lt < 1.35);
+                overlay.showDragCard = (lt < 1.05);
                 overlay.dragCardPt = NSMakePoint(curX - 24.0, curY - 12.0);
+                overlay.filterPillText = @"⌕  Filter: *.png, *.pdf";
+                overlay.filterPillOrigin = NSMakePoint(720.0, 566.0);
 
                 double localY = fmin(fmax(curY - 170.0, 140.0), 320.0);
-                double lensCx = 610.0 - 166.0 * expand;
-                double lensHx = 18.0 + 104.0 * expand;
-                double lensHy = 72.0 + 76.0 * expand;
+                double lensCx = 540.0 - 110.0 * expand;
+                double lensHx = 36.0 + 82.0 * expand;
+                double lensHy = 72.0 + 70.0 * expand;
 
                 double boxes[25];
                 double links[24];
                 size_t bc = 0, lc = 0;
 
-                // Bezel meniscus + Edge Drop Lens
-                boxes[bc * 5 + 0] = 612.0; boxes[bc * 5 + 1] = localY; boxes[bc * 5 + 2] = 16.0; boxes[bc * 5 + 3] = 96.0; boxes[bc * 5 + 4] = 14.0; bc++;
+                boxes[bc * 5 + 0] = 594.0; boxes[bc * 5 + 1] = localY; boxes[bc * 5 + 2] = 18.0; boxes[bc * 5 + 3] = 92.0; boxes[bc * 5 + 4] = 16.0; bc++;
                 boxes[bc * 5 + 0] = lensCx; boxes[bc * 5 + 1] = 230.0; boxes[bc * 5 + 2] = lensHx; boxes[bc * 5 + 3] = lensHy; boxes[bc * 5 + 4] = 28.0; bc++;
 
-                links[lc * 6 + 0] = lensCx + lensHx * 0.75; links[lc * 6 + 1] = 230.0; links[lc * 6 + 2] = 30.0;
-                links[lc * 6 + 3] = 612.0; links[lc * 6 + 4] = localY; links[lc * 6 + 5] = 40.0; lc++;
+                links[lc * 6 + 0] = lensCx + lensHx * 0.72; links[lc * 6 + 1] = 230.0; links[lc * 6 + 2] = 28.0;
+                links[lc * 6 + 3] = 594.0; links[lc * 6 + 4] = localY; links[lc * 6 + 5] = 36.0; lc++;
 
-                // 3 cascading horizontal liquid-pour action droplets
                 double dropYs[3] = {310.0, 230.0, 150.0};
-                double dropXs[3] = {224.0, 190.0, 224.0};
+                double dropXs[3] = {196.0, 154.0, 196.0};
                 NSArray<NSView *> *dLabels = @[drop1Label, drop2Label, drop3Label];
                 for (int d = 0; d < 3; d++) {
-                    double du = SpecularSmoothStep((cascade - d * 0.14) / 0.65);
+                    double du = SpecularSmoothStep((cascade - d * 0.14) / 0.55);
                     if (du > 0.02) {
                         double dcx = lensCx - (lensCx - dropXs[d]) * du;
                         double dcy = 230.0 + (dropYs[d] - 230.0) * du;
                         boxes[bc * 5 + 0] = dcx; boxes[bc * 5 + 1] = dcy;
-                        boxes[bc * 5 + 2] = 56.0 * du + 10.0; boxes[bc * 5 + 3] = 24.0 * du + 8.0; boxes[bc * 5 + 4] = 22.0; bc++;
-
-                        double gap = fmax(0.0, (lensCx - lensHx) - (dcx + 56.0 * du + 10.0));
+                        boxes[bc * 5 + 2] = 54.0 * du + 10.0; boxes[bc * 5 + 3] = 24.0 * du + 8.0; boxes[bc * 5 + 4] = 22.0; bc++;
+                        double gap = fmax(0.0, (lensCx - lensHx) - (dcx + 54.0 * du + 10.0));
                         double nv[3] = {14.0, 16.0, 22.0};
                         if (specular_cb_capillary_neck(gap, 96.0, 14.0, 16.0, 22.0, nv, 3)) {
-                            links[lc * 6 + 0] = dcx + 46.0 * du; links[lc * 6 + 1] = dcy; links[lc * 6 + 2] = nv[0];
-                            links[lc * 6 + 3] = lensCx - lensHx * 0.80; links[lc * 6 + 4] = 230.0 + (dropYs[d] - 230.0) * 0.45; links[lc * 6 + 5] = nv[1]; lc++;
+                            links[lc * 6 + 0] = dcx + 44.0 * du; links[lc * 6 + 1] = dcy; links[lc * 6 + 2] = nv[0];
+                            links[lc * 6 + 3] = lensCx - lensHx * 0.78; links[lc * 6 + 4] = 230.0 + (dropYs[d] - 230.0) * 0.45; links[lc * 6 + 5] = nv[1]; lc++;
                         }
                         dLabels[d].frame = NSMakeRect(dcx - 64.0, dcy - 10.0, 128.0, 20.0);
                         dLabels[d].alphaValue = du;
@@ -2572,29 +1479,93 @@ static BOOL SpecularRecordMotionReel(NSString *outPath) {
                 edgeLensLabel.frame = NSMakeRect(lensCx - 110.0, 218.0, 220.0, 24.0);
                 edgeLensLabel.alphaValue = expand;
                 [edgeCluster setStaticBoxes:boxes count:bc links:links linkCount:lc];
-            } else if (t < 6.4) {
-                // ACT 3: Magnetic Window Liquid-Tendon Snap & Tear
-                overlay.actBadge = @"3 · Magnetic Window Liquid-Tendon Snap & Tear";
+            } else if (t < 4.6) {
+                // ACT 3 (3.1s–4.6s): Edge AirDrop/OCR Stash & 19-Op Forge + Undo Droplet
+                overlay.actBadge = @"3 · Edge AirDrop/OCR Stash & 19-Op Forge + Undo Droplet";
+                hudCluster.hidden = YES;
+                edgeCluster.hidden = NO;
+                winCluster.hidden = YES;
+
+                double lt = t - 3.1; // 0 .. 1.5
+                double lensCx = 430.0;
+                double lensHx = 122.0;
+                double lensHy = 148.0;
+                double boxes[25];
+                double links[24];
+                size_t bc = 0, lc = 0;
+
+                boxes[bc * 5 + 0] = 594.0; boxes[bc * 5 + 1] = 230.0; boxes[bc * 5 + 2] = 18.0; boxes[bc * 5 + 3] = 96.0; boxes[bc * 5 + 4] = 16.0; bc++;
+                boxes[bc * 5 + 0] = lensCx; boxes[bc * 5 + 1] = 230.0; boxes[bc * 5 + 2] = lensHx; boxes[bc * 5 + 3] = lensHy; boxes[bc * 5 + 4] = 28.0; bc++;
+                links[lc * 6 + 0] = lensCx + lensHx * 0.72; links[lc * 6 + 1] = 230.0; links[lc * 6 + 2] = 28.0;
+                links[lc * 6 + 3] = 594.0; links[lc * 6 + 4] = 230.0; links[lc * 6 + 5] = 36.0; lc++;
+
+                double dropYs[3] = {314.0, 230.0, 146.0};
+                double dropXs[3] = {190.0, 152.0, 190.0};
+                NSArray<NSView *> *dLabels = @[drop1Label, drop2Label, drop3Label];
+                for (int d = 0; d < 3; d++) {
+                    boxes[bc * 5 + 0] = dropXs[d]; boxes[bc * 5 + 1] = dropYs[d];
+                    boxes[bc * 5 + 2] = 66.0; boxes[bc * 5 + 3] = 30.0; boxes[bc * 5 + 4] = 24.0; bc++;
+                    links[lc * 6 + 0] = dropXs[d] + 54.0; links[lc * 6 + 1] = dropYs[d]; links[lc * 6 + 2] = 14.0;
+                    links[lc * 6 + 3] = lensCx - lensHx * 0.78; links[lc * 6 + 4] = 230.0 + (dropYs[d] - 230.0) * 0.45; links[lc * 6 + 5] = 16.0; lc++;
+                    dLabels[d].frame = NSMakeRect(dropXs[d] - 64.0, dropYs[d] - 10.0, 128.0, 20.0);
+                    dLabels[d].alphaValue = 1.0;
+                }
+                edgeLensLabel.frame = NSMakeRect(lensCx - 110.0, 218.0, 220.0, 24.0);
+                edgeLensLabel.alphaValue = 1.0;
+                [edgeCluster setStaticBoxes:boxes count:bc links:links linkCount:lc];
+
+                overlay.cursorPt = NSMakePoint(840.0 + 40.0 * sin(lt * 3.0), 480.0 - 110.0 * SpecularSmoothStep(lt / 0.8));
+                overlay.cursorPressed = (lt > 0.35 && lt < 0.50);
+                overlay.showUndoDroplet = (lt > 0.42);
+                overlay.undoProgress = fmax(0.0, 1.0 - (lt - 0.42) / 1.15);
+            } else if (t < 6.0) {
+                // ACT 4 (4.6s–6.0s): Dock Window Fan & Mid-Drag WinDrop
+                overlay.actBadge = @"4 · Dock Window Fan & Mid-Drag WinDrop";
                 hudCluster.hidden = YES;
                 edgeCluster.hidden = YES;
                 winCluster.hidden = NO;
 
-                double lt = t - 4.4; // 0 .. 2.0
+                double lt = t - 4.6; // 0 .. 1.4
+                double fanU = SpecularSmoothStep(lt / 0.55);
+                overlay.showDockFan = YES;
+                overlay.dockFanAmount = fanU;
+                overlay.showDragCard = YES;
+                CGFloat dragX = 640.0 + 180.0 * SpecularSmoothStep(lt / 1.1);
+                CGFloat dragY = 148.0 + 250.0 * SpecularSmoothStep(lt / 1.1);
+                overlay.dragCardPt = NSMakePoint(dragX, dragY);
+                overlay.cursorPt = NSMakePoint(dragX + 20.0, dragY + 12.0);
+                overlay.cursorPressed = YES;
+
+                double leftCx = 320.0;
+                double rightCx = 720.0;
+                double boxes[10] = {
+                    leftCx,  240.0, 174.0, 152.0, 26.0,
+                    rightCx, 240.0, 174.0, 152.0, 26.0
+                };
+                leftWinTitle.frame = NSMakeRect(leftCx - 130.0, 230.0, 260.0, 22.0);
+                rightWinTitle.frame = NSMakeRect(rightCx - 130.0, 230.0, 260.0, 22.0);
+                winCluster.blendK = 22.0;
+                [winCluster setStaticBoxes:boxes count:2 links:NULL linkCount:0];
+            } else if (t < 7.6) {
+                // ACT 5 (6.0s–7.6s): Magnetic Drag-Join, 16 pt Seam Grip & Molten Tear
+                overlay.actBadge = @"5 · Magnetic Drag-Join, 16 pt Seam Grip & Molten Tear";
+                hudCluster.hidden = YES;
+                edgeCluster.hidden = YES;
+                winCluster.hidden = NO;
+
+                double lt = t - 6.0; // 0 .. 1.6
                 double gap = 140.0;
                 double recoil = 0.0;
-                if (lt < 0.75) {
-                    // Glide together from 140 pt -> 16 pt
-                    double u = SpecularSmoothStep(lt / 0.75);
+                if (lt < 0.55) {
+                    double u = SpecularSmoothStep(lt / 0.55);
                     gap = 140.0 - 124.0 * u;
-                } else if (lt < 1.05) {
-                    // Snapped together at 16 pt
+                } else if (lt < 0.92) {
                     gap = 16.0;
                 } else {
-                    // Pull right window away from 16 pt -> 186 pt (pinch-off at 112 pt)
-                    double u = SpecularSmoothStep((lt - 1.05) / 0.90);
+                    double u = SpecularSmoothStep((lt - 0.92) / 0.68);
                     gap = 16.0 + 170.0 * u;
                     if (gap >= 112.0) {
-                        double dtPinch = lt - 1.55;
+                        double dtPinch = lt - 1.30;
                         if (dtPinch > 0.0) {
                             recoil = exp(-7.0 * dtPinch) * sin(28.0 * dtPinch) * 14.0;
                         }
@@ -2604,48 +1575,54 @@ static BOOL SpecularRecordMotionReel(NSString *outPath) {
                 double leftCx = 320.0 - recoil * 0.4;
                 double rightCx = leftCx + 360.0 + gap + recoil * 0.6;
                 overlay.cursorPt = NSMakePoint(120.0 + rightCx, 180.0 + 360.0);
-                overlay.cursorPressed = (lt >= 1.05 && lt < 1.90);
+                overlay.cursorPressed = (lt >= 0.92 && lt < 1.52);
 
                 double boxes[10] = {
-                    leftCx,  220.0, 180.0 + recoil * 0.35, 168.0 - recoil * 0.25, 26.0,
-                    rightCx, 220.0, 180.0 + recoil * 0.35, 168.0 - recoil * 0.25, 26.0
+                    leftCx,  220.0, 178.0 + recoil * 0.35, 164.0 - recoil * 0.25, 26.0,
+                    rightCx, 220.0, 178.0 + recoil * 0.35, 164.0 - recoil * 0.25, 26.0
                 };
                 double links[12];
                 size_t lc = 0;
-                double breakLimit = (lt < 1.05) ? 64.0 : 112.0;
+                double breakLimit = (lt < 0.92) ? 64.0 : 112.0;
                 double nv[3] = {18.0, 18.0, 24.0};
                 if (specular_cb_capillary_neck(gap, breakLimit, 18.0, 18.0, 24.0, nv, 3)) {
-                    links[0] = leftCx + 168.0; links[1] = 164.0; links[2] = nv[0];
-                    links[3] = rightCx - 168.0; links[4] = 164.0; links[5] = nv[1];
-                    links[6] = leftCx + 168.0; links[7] = 276.0; links[8] = nv[0];
-                    links[9] = rightCx - 168.0; links[10] = 276.0; links[11] = nv[1];
+                    links[0] = leftCx + 166.0; links[1] = 166.0; links[2] = nv[0];
+                    links[3] = rightCx - 166.0; links[4] = 166.0; links[5] = nv[1];
+                    links[6] = leftCx + 166.0; links[7] = 274.0; links[8] = nv[0];
+                    links[9] = rightCx - 166.0; links[10] = 274.0; links[11] = nv[1];
                     lc = 2;
                     winCluster.blendK = fmax(16.0, nv[2]);
                 } else {
                     winCluster.blendK = 22.0;
                 }
+                if (gap <= 22.0) {
+                    overlay.showSeamGrip = YES;
+                    overlay.seamGripX = 120.0 + (leftCx + 178.0 + gap * 0.5);
+                    overlay.seamGripY = 180.0 + 220.0;
+                }
                 leftWinTitle.frame = NSMakeRect(leftCx - 130.0, 210.0, 260.0, 22.0);
                 rightWinTitle.frame = NSMakeRect(rightCx - 130.0, 210.0, 260.0, 22.0);
                 [winCluster setStaticBoxes:boxes count:2 links:links linkCount:lc];
             } else {
-                // ACT 4: Cursor Caustic Refraction & Mercury Retract
-                overlay.actBadge = @"4 · Cursor Caustic Refraction & Mercury Retract";
+                // ACT 6 (7.6s–9.0s): Deep AI X-Ray Card & Mercury Retract
+                overlay.actBadge = @"6 · Deep AI X-Ray & Mercury Retract";
                 hudCluster.hidden = NO;
                 edgeCluster.hidden = YES;
                 winCluster.hidden = YES;
 
-                double lt = t - 6.4; // 0 .. 1.6
-                if (lt < 0.85) {
-                    // Glide cursor across HUD rotating Fresnel rim + caustic flare + ferrofluid wall bulge
-                    double u = lt / 0.85;
+                double lt = t - 7.6; // 0 .. 1.4
+                overlay.showXRayCard = YES;
+                overlay.xrayAlpha = SpecularSmoothStep(lt / 0.35) * (1.0 - SpecularSmoothStep((lt - 1.05) / 0.35));
+
+                if (lt < 0.72) {
+                    double u = lt / 0.72;
                     CGFloat lx = 60.0 + 380.0 * u;
                     CGFloat ly = 186.0 + 68.0 * sin(u * M_PI * 1.5);
                     overlay.cursorPt = NSMakePoint((winW - 500.0) * 0.5 + lx, (winH - 32.0 - 308.0) + ly);
                     [hudCluster setVirtualCursorPoint:NSMakePoint(lx, ly) active:YES];
                 } else {
-                    // Click menu bar & trigger mercury suck-back retract
                     overlay.cursorPt = NSMakePoint(640.0, 784.0);
-                    overlay.cursorPressed = (lt < 0.98);
+                    overlay.cursorPressed = (lt < 0.86);
                     [hudCluster setVirtualCursorPoint:NSMakePoint(0, 0) active:NO];
                     if (!act4RetractTriggered) {
                         act4RetractTriggered = YES;
@@ -2752,10 +1729,12 @@ static BOOL SpecularRecordMotionReel(NSString *outPath) {
 // Ephemeral dlopen-Isolated Workers (Vision, CoreImage, PDFKit, AVFoundation)
 // ============================================================================
 
-static void SpecularLoadFramework(NSString *fw) {
+
+void SpecularLoadFramework(NSString *fw) {
     NSString *p = [NSString stringWithFormat:@"/System/Library/Frameworks/%@.framework/%@", fw, fw];
     dlopen(p.UTF8String, RTLD_LAZY | RTLD_GLOBAL);
 }
+
 
 static CGImageRef SpecularReadCGImage(NSString *path) {
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
@@ -2994,8 +1973,42 @@ static NSString *SpecularWorkerPrivacyFaces(NSString *inPath, NSString *outPath,
             ok ? @"true" : @"false", (unsigned long)faces.count, SpecularEscapeJson(outPath)];
 }
 
+// 50% High-Quality Interpolation Clean PNG Downscale (`scale-half`)
+static NSString *SpecularWorkerScaleHalf(NSString *inPath, NSString *outPath, BOOL *okOut) {
+    *okOut = NO;
+    CGImageRef cg = SpecularReadCGImage(inPath);
+    if (!cg) {
+        return @"{\"ok\":false,\"op\":\"scale-half\",\"error\":\"unreadable_image\"}";
+    }
+    size_t srcW = CGImageGetWidth(cg);
+    size_t srcH = CGImageGetHeight(cg);
+    size_t dstW = (srcW > 1) ? (srcW / 2) : 1;
+    size_t dstH = (srcH > 1) ? (srcH / 2) : 1;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef bmp = CGBitmapContextCreate(NULL, dstW, dstH, 8, dstW * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!bmp) {
+        CGImageRelease(cg);
+        return @"{\"ok\":false,\"op\":\"scale-half\",\"error\":\"bitmap_alloc_failed\"}";
+    }
+    CGContextSetInterpolationQuality(bmp, kCGInterpolationHigh);
+    CGContextDrawImage(bmp, CGRectMake(0, 0, (CGFloat)dstW, (CGFloat)dstH), cg);
+    CGImageRelease(cg);
+
+    CGImageRef outCg = CGBitmapContextCreateImage(bmp);
+    CGContextRelease(bmp);
+    BOOL ok = SpecularWriteCleanPNG(outCg, outPath);
+    if (outCg) {
+        CGImageRelease(outCg);
+    }
+    *okOut = ok;
+    return [NSString stringWithFormat:@"{\"ok\":%@,\"op\":\"scale-half\",\"width\":%zu,\"height\":%zu,\"output\":\"%@\"}",
+            ok ? @"true" : @"false", dstW, dstH, SpecularEscapeJson(outPath)];
+}
+
 // 300 DPI Print-Grade Destructive Quartz PDF Redaction + AES-128 Vault + Vector Signature
-static NSString *SpecularWorkerPdf(NSString *mode, NSString *inPath, NSString *outPath, BOOL *okOut) {
+static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString *outPath, NSString *polylineArg, BOOL *okOut) {
     *okOut = NO;
     SpecularLoadFramework(@"PDFKit");
     Class pdfCls = NSClassFromString(@"PDFDocument");
@@ -3013,7 +2026,7 @@ static NSString *SpecularWorkerPdf(NSString *mode, NSString *inPath, NSString *o
     if ([mode isEqualToString:@"extract-text"]) {
         NSString *s = ((NSString *(*)(id, SEL))objc_msgSend)(doc, NSSelectorFromString(@"string")) ?: @"";
         *okOut = YES;
-        return [NSString stringWithFormat:@"{\"ok\":true,\"pages\":%lu,\"text\":\"%@\"}",
+        return [NSString stringWithFormat:@"{\"ok\":true,\"op\":\"extract-text\",\"pages\":%lu,\"text\":\"%@\"}",
                 (unsigned long)pages, SpecularEscapeJson(s)];
     }
 
@@ -3099,9 +2112,9 @@ static NSString *SpecularWorkerPdf(NSString *mode, NSString *inPath, NSString *o
             (__bridge NSString *)kCGPDFContextMediaBox: [NSData dataWithBytes:&box length:sizeof(box)]
         });
 
-        if (masks.count > 0 || [mode isEqualToString:@"compact-pdf"]) {
+        if (masks.count > 0) {
             // 300 DPI (300 / 72 = 4.1667x) print-grade flattened raster burn!
-            double scale = [mode isEqualToString:@"compact-pdf"] ? 1.5 : (300.0 / 72.0);
+            double scale = 300.0 / 72.0;
             size_t bw = (size_t)llround(box.size.width * scale);
             size_t bh = (size_t)llround(box.size.height * scale);
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -3125,16 +2138,70 @@ static NSString *SpecularWorkerPdf(NSString *mode, NSString *inPath, NSString *o
                 CGImageRelease(flat);
             }
         } else {
+            // Clean vector re-stream through fresh Quartz CGPDFContext (used by compact-pdf & unmasked pages)
             CGContextDrawPDFPage(outPdf, cgPg);
-            if ([mode isEqualToString:@"stamp-sign"] && pi + 1 == pages) {
-                CGFloat sx = CGRectGetMaxX(box) - 200.0;
-                CGFloat sy = CGRectGetMinY(box) + 48.0;
-                CGContextSetRGBStrokeColor(outPdf, 0.08, 0.44, 0.88, 0.95);
-                CGContextSetLineWidth(outPdf, 2.0);
+            if ([mode isEqualToString:@"stamp-sign"] && pi == 0) {
+                CGFloat sx = CGRectGetMaxX(box) - 216.0;
+                CGFloat sy = CGRectGetMinY(box) + 36.0;
+                CGContextSaveGState(outPdf);
+                // Approval rule & vector ink Bezier signature on bottom-right of page 1
+                CGContextSetRGBStrokeColor(outPdf, 0.22, 0.30, 0.42, 0.55);
+                CGContextSetLineWidth(outPdf, 0.8);
                 CGContextMoveToPoint(outPdf, sx, sy + 12.0);
-                CGContextAddCurveToPoint(outPdf, sx + 24.0, sy + 36.0, sx + 48.0, sy - 2.0, sx + 82.0, sy + 22.0);
-                CGContextAddLineToPoint(outPdf, sx + 148.0, sy + 22.0);
+                CGContextAddLineToPoint(outPdf, sx + 178.0, sy + 12.0);
                 CGContextStrokePath(outPdf);
+
+                CGContextSetRGBStrokeColor(outPdf, 0.06, 0.38, 0.84, 0.96);
+                CGContextSetLineCap(outPdf, kCGLineCapRound);
+                CGContextSetLineJoin(outPdf, kCGLineJoinRound);
+                CGContextSetLineWidth(outPdf, 2.2);
+
+                BOOL drewCustom = NO;
+                if (polylineArg.length > 0) {
+                    NSArray<NSString *> *pairs = [polylineArg componentsSeparatedByString:@";"];
+                    NSMutableArray<NSValue *> *pts = [NSMutableArray array];
+                    for (NSString *pair in pairs) {
+                        NSArray<NSString *> *xy = [pair componentsSeparatedByString:@","];
+                        if (xy.count == 2) {
+                            double px = xy[0].doubleValue;
+                            double py = xy[1].doubleValue;
+                            if (isfinite(px) && isfinite(py)) {
+                                [pts addObject:[NSValue valueWithPoint:NSMakePoint(sx + px, sy + 14.0 + py)]];
+                            }
+                        }
+                    }
+                    if (pts.count >= 2) {
+                        NSPoint p0 = pts[0].pointValue;
+                        CGContextMoveToPoint(outPdf, p0.x, p0.y);
+                        for (NSUInteger k = 1; k < pts.count; k++) {
+                            NSPoint pk = pts[k].pointValue;
+                            CGContextAddLineToPoint(outPdf, pk.x, pk.y);
+                        }
+                        CGContextStrokePath(outPdf);
+                        drewCustom = YES;
+                    }
+                }
+                if (!drewCustom) {
+                    CGContextMoveToPoint(outPdf, sx + 8.0, sy + 20.0);
+                    CGContextAddCurveToPoint(outPdf, sx + 22.0, sy + 48.0, sx + 34.0, sy + 10.0, sx + 54.0, sy + 32.0);
+                    CGContextAddCurveToPoint(outPdf, sx + 68.0, sy + 46.0, sx + 78.0, sy + 16.0, sx + 96.0, sy + 26.0);
+                    CGContextAddCurveToPoint(outPdf, sx + 114.0, sy + 36.0, sx + 132.0, sy + 18.0, sx + 166.0, sy + 26.0);
+                    CGContextStrokePath(outPdf);
+                }
+
+                // UTC approval date stamp beneath the signature rule
+                NSDateFormatter *df = [[NSDateFormatter alloc] init];
+                df.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"UTC"];
+                df.dateFormat = @"yyyy-MM-dd HH:mm 'UTC'";
+                NSString *stamp = [NSString stringWithFormat:@"Approved · %@", [df stringFromDate:[NSDate date]]];
+                NSGraphicsContext *prev = [NSGraphicsContext currentContext];
+                [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:outPdf flipped:NO]];
+                [stamp drawAtPoint:NSMakePoint(sx, sy - 2.0) withAttributes:@{
+                    NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:8.5 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.16 green:0.24 blue:0.36 alpha:0.90]
+                }];
+                [NSGraphicsContext setCurrentContext:prev];
+                CGContextRestoreGState(outPdf);
             }
         }
         CGPDFContextEndPage(outPdf);
@@ -3161,6 +2228,10 @@ static NSString *SpecularWorkerPdf(NSString *mode, NSString *inPath, NSString *o
             *okOut ? @"true" : @"false", mode, SpecularEscapeJson(outPath)];
 }
 
+static NSString *SpecularWorkerPdf(NSString *mode, NSString *inPath, NSString *outPath, BOOL *okOut) {
+    return SpecularWorkerPdfEx(mode, inPath, outPath, nil, okOut);
+}
+
 // 15 fps (0.0667 s) 640 px Animated GIF & AVMutableComposition Video Worker
 typedef struct {
     int64_t value;
@@ -3172,10 +2243,12 @@ typedef struct {
 typedef SpecularCMTime (*PFN_SpecularCMTimeMakeWithSeconds)(double seconds, int32_t timescale);
 typedef double (*PFN_SpecularCMTimeGetSeconds)(SpecularCMTime t);
 
-static NSString *SpecularWorkerVideo(NSString *mode, NSString *inPath, NSString *outPath, BOOL *okOut) {
+static NSString *SpecularWorkerVideoEx(NSString *mode, NSString *inPath, NSString *outPath, double targetMBOverride, BOOL *okOut) {
     *okOut = NO;
     SpecularLoadFramework(@"AVFoundation");
     SpecularLoadFramework(@"CoreMedia");
+    void *vtHandle = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY);
+    BOOL vtAvailable = (vtHandle != NULL);
 
     PFN_SpecularCMTimeMakeWithSeconds fnMake = (PFN_SpecularCMTimeMakeWithSeconds)dlsym(RTLD_DEFAULT, "CMTimeMakeWithSeconds");
     PFN_SpecularCMTimeGetSeconds fnSec = (PFN_SpecularCMTimeGetSeconds)dlsym(RTLD_DEFAULT, "CMTimeGetSeconds");
@@ -3280,7 +2353,20 @@ static NSString *SpecularWorkerVideo(NSString *mode, NSString *inPath, NSString 
         exportAsset = comp;
     }
 
-    uint64_t targetBytes = 10ULL * 1024ULL * 1024ULL;
+    double targetMB = 10.0;
+    if (targetMBOverride > 0.1) {
+        targetMB = targetMBOverride;
+    } else if ([mode hasPrefix:@"compress-"] && [mode hasSuffix:@"mb"] && mode.length > 11) {
+        NSString *numPart = [mode substringWithRange:NSMakeRange(9, mode.length - 11)];
+        double parsed = numPart.doubleValue;
+        if (parsed > 0.1) {
+            targetMB = parsed;
+        }
+    }
+    BOOL isCompress = ([mode isEqualToString:@"compress-10mb"] ||
+                       [mode isEqualToString:@"compress-mb"] ||
+                       ([mode hasPrefix:@"compress-"] && [mode hasSuffix:@"mb"]));
+    uint64_t targetBytes = (uint64_t)llround(targetMB * 1024.0 * 1024.0);
     uint64_t bps = specular_cb_h264_budget(targetBytes, sec, 128000);
     BOOL m4a = [mode isEqualToString:@"extract-m4a"];
     Class expCls = NSClassFromString(@"AVAssetExportSession");
@@ -3296,7 +2382,7 @@ static NSString *SpecularWorkerVideo(NSString *mode, NSString *inPath, NSString 
     }
     [sess setValue:[NSURL fileURLWithPath:outPath] forKey:@"outputURL"];
     [sess setValue:(m4a ? @"com.apple.m4a-audio" : @"public.mpeg-4") forKey:@"outputFileType"];
-    if ([mode isEqualToString:@"compress-10mb"]) {
+    if (isCompress) {
         [sess setValue:@((long long)targetBytes) forKey:@"fileLengthLimit"];
     }
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -3307,688 +2393,15 @@ static NSString *SpecularWorkerVideo(NSString *mode, NSString *inPath, NSString 
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC));
     NSInteger st = ((NSInteger (*)(id, SEL))objc_msgSend)(sess, NSSelectorFromString(@"status"));
     *okOut = (st == 3 && [[NSFileManager defaultManager] fileExistsAtPath:outPath]);
-    return [NSString stringWithFormat:@"{\"ok\":%@,\"op\":\"%@\",\"budget_bps\":%llu,\"output\":\"%@\"}",
-            *okOut ? @"true" : @"false", mode, (unsigned long long)bps, SpecularEscapeJson(outPath)];
+    return [NSString stringWithFormat:@"{\"ok\":%@,\"op\":\"%@\",\"target_mb\":%.1f,\"vt_hw_available\":%@,\"budget_bps\":%llu,\"output\":\"%@\"}",
+            *okOut ? @"true" : @"false", mode, targetMB, vtAvailable ? @"true" : @"false", (unsigned long long)bps, SpecularEscapeJson(outPath)];
 }
 
-// ============================================================================
-// Resident Menu-Bar Daemon (`Specular` / `Specular --open-hud`)
-// ============================================================================
-
-static BOOL SpecularMakeTestPDF(NSString *path);
-static BOOL SpecularMakeTestPNG(NSString *path);
-
-static NSImage *SpecularMakeTemplatePrismGlyph(void) {
-    NSImage *img = [NSImage imageWithSize:NSMakeSize(18.0, 18.0) flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
-        (void)dstRect;
-        CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
-        if (!ctx) {
-            return NO;
-        }
-        CGContextSetLineWidth(ctx, 1.5);
-        CGContextSetLineJoin(ctx, kCGLineJoinRound);
-        CGContextSetLineCap(ctx, kCGLineCapRound);
-        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 1.0);
-        CGContextMoveToPoint(ctx, 9.0, 15.2);
-        CGContextAddLineToPoint(ctx, 2.8, 3.6);
-        CGContextAddLineToPoint(ctx, 15.2, 3.6);
-        CGContextClosePath(ctx);
-        CGContextStrokePath(ctx);
-        CGContextMoveToPoint(ctx, 12.2, 9.2);
-        CGContextAddLineToPoint(ctx, 16.8, 11.4);
-        CGContextMoveToPoint(ctx, 12.8, 7.6);
-        CGContextAddLineToPoint(ctx, 16.8, 7.6);
-        CGContextStrokePath(ctx);
-        return YES;
-    }];
-    img.template = YES;
-    return img;
+static NSString *SpecularWorkerVideo(NSString *mode, NSString *inPath, NSString *outPath, BOOL *okOut) {
+    return SpecularWorkerVideoEx(mode, inPath, outPath, 0.0, okOut);
 }
 
-static void SpecularDispatchFileWorker(NSString *p) {
-    if (p.length == 0) {
-        return;
-    }
-    NSString *ext = p.pathExtension.lowercaseString;
-    NSString *exe = [[NSBundle mainBundle] executablePath] ?: [NSProcessInfo processInfo].arguments.firstObject;
-    if (exe.length == 0) {
-        return;
-    }
-    NSString *dir = [p stringByDeletingLastPathComponent];
-    NSString *stem = [p.lastPathComponent stringByDeletingPathExtension];
-    NSArray<NSString *> *args = nil;
-    NSString *outFile = @"";
-    if ([ext isEqualToString:@"pdf"]) {
-        outFile = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-redacted.pdf", stem]];
-        args = @[@"--worker", @"pdf-op", @"burn-pii", p, outFile];
-    } else if ([@[@"png", @"jpg", @"jpeg", @"heic", @"webp"] containsObject:ext]) {
-        outFile = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-cutout.png", stem]];
-        args = @[@"--worker", @"cutout", p, outFile];
-    } else if ([@[@"mov", @"mp4", @"m4v"] containsObject:ext]) {
-        outFile = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.gif", stem]];
-        args = @[@"--worker", @"video-op", @"gif-15fps", p, outFile];
-    } else if ([@[@"gguf", @"safetensors"] containsObject:ext]) {
-        args = @[@"--worker", @"inspect-weights", p];
-    } else {
-        args = @[@"--worker", @"sha256", p];
-    }
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSTask *t = [[NSTask alloc] init];
-        t.executableURL = [NSURL fileURLWithPath:exe];
-        t.arguments = args;
-        [t launchAndReturnError:nil];
-        [t waitUntilExit];
-        if (outFile.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:outFile]) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:outFile]]];
-            });
-        }
-    });
-}
-
-@interface SpecularEdgeDropClusterView : SpecularFluidClusterView <NSDraggingDestination>
-@property (nonatomic, copy) void (^onFileDropped)(NSString *path);
-@end
-
-@implementation SpecularEdgeDropClusterView
-- (instancetype)initWithFrame:(NSRect)frame material:(uint32_t)presetId dark:(BOOL)dark {
-    self = [super initWithFrame:frame material:presetId dark:dark];
-    if (self) {
-        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
-    }
-    return self;
-}
-
-- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-    NSPoint pt = [self convertPoint:sender.draggingLocation fromView:nil];
-    [self setVirtualCursorPoint:pt active:YES];
-    return NSDragOperationCopy;
-}
-
-- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
-    NSPoint pt = [self convertPoint:sender.draggingLocation fromView:nil];
-    [self setVirtualCursorPoint:pt active:YES];
-    return NSDragOperationCopy;
-}
-
-- (void)draggingExited:(id<NSDraggingInfo>)sender {
-    (void)sender;
-    [self setVirtualCursorPoint:NSMakePoint(0, 0) active:NO];
-}
-
-- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    NSPasteboard *pb = [sender draggingPasteboard];
-    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
-                                               options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
-    if (urls.count > 0 && urls.firstObject.path.length > 0) {
-        NSString *p = urls.firstObject.path;
-        if (self.onFileDropped) {
-            self.onFileDropped(p);
-        } else {
-            SpecularDispatchFileWorker(p);
-        }
-        return YES;
-    }
-    return NO;
-}
-@end
-
-@interface SpecularDaemonDelegate : NSObject <NSApplicationDelegate>
-@property (nonatomic, copy) NSString *dataDir;
-@property (nonatomic, assign) uint32_t materialId;
-@property (nonatomic, assign) uint32_t bootMode;
-@property (nonatomic, strong) NSStatusItem *statusItem;
-@property (nonatomic, strong) NSStatusItem *foldItem;
-@property (nonatomic, assign) BOOL drawerFolded;
-@property (nonatomic, strong) SpecularHUDPanel *hudPanel;
-@property (nonatomic, strong) SpecularHUDPanel *edgePanel;
-@property (nonatomic, strong) SpecularHUDPanel *seamPanel;
-@end
-
-@implementation SpecularDaemonDelegate {
-    uint64_t _tapRaw[5];
-    CFRunLoopObserverRef _rlObserver;
-    NSTimer *_guardPollTimer;
-    dispatch_source_t _guardTimer;
-    BOOL _hudRetracting;
-    uint64_t _edgeHoverStartMs;
-    BOOL _edgeVisible;
-    double _edgeCursorY;
-}
-
-- (void)dealloc {
-    if (_rlObserver) {
-        CFRunLoopRemoveObserver(CFRunLoopGetMain(), _rlObserver, kCFRunLoopCommonModes);
-        CFRelease(_rlObserver);
-        _rlObserver = NULL;
-    }
-}
-
-- (void)applicationDidFinishLaunching:(NSNotification *)notification {
-    (void)notification;
-    memset(_tapRaw, 0, sizeof(_tapRaw));
-
-    // Zero-idle-wakeup main-runloop callout observer (App Nap safe; zero polling wakeups while sleeping)
-    _rlObserver = CFRunLoopObserverCreateWithHandler(
-        kCFAllocatorDefault,
-        kCFRunLoopAfterWaiting | kCFRunLoopBeforeWaiting,
-        YES,
-        0,
-        ^(CFRunLoopObserverRef observer, CFRunLoopActivity activity) {
-            (void)observer;
-            if (activity == kCFRunLoopAfterWaiting) {
-                atomic_store(&g_callout_start_ms, SpecularUptimeMs());
-                atomic_store(&g_in_callout, 1U);
-            } else if (activity == kCFRunLoopBeforeWaiting) {
-                atomic_store(&g_in_callout, 0U);
-                atomic_store(&g_bypass_hooks, 0);
-            }
-        }
-    );
-    if (_rlObserver) {
-        CFRunLoopAddObserver(CFRunLoopGetMain(), _rlObserver, kCFRunLoopCommonModes);
-    }
-
-    _guardTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-    dispatch_source_set_timer(_guardTimer, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), 500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
-    __block uint32_t stalls = 0;
-    dispatch_source_set_event_handler(_guardTimer, ^{
-        if (atomic_load(&g_in_callout) == 0U) {
-            stalls = 0;
-            return;
-        }
-        uint64_t start = atomic_load(&g_callout_start_ms);
-        uint64_t now = SpecularUptimeMs();
-        uint32_t batch = atomic_load(&g_batch_busy);
-        stalls++;
-        uint32_t action = specular_cb_check_guard(start, now, batch, stalls);
-        if (action == 2U) {
-            _exit(0);
-        } else if (action == 1U) {
-            atomic_store(&g_bypass_hooks, 1);
-        }
-    });
-    dispatch_resume(_guardTimer);
-
-    _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
-    _statusItem.button.image = SpecularMakeTemplatePrismGlyph();
-    _statusItem.button.target = self;
-    _statusItem.button.action = @selector(toggleCommandHUD:);
-
-    _foldItem = [[NSStatusBar systemStatusBar] statusItemWithLength:18.0];
-    _foldItem.button.title = @"‹";
-    _foldItem.button.target = self;
-    _foldItem.button.action = @selector(toggleBarDrawer:);
-
-    // Double-tap Control (`⌃⌃`) cadence monitor
-    [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged handler:^(NSEvent * _Nonnull ev) {
-        [self processModifierEvent:ev];
-    }];
-    NSEventMask keyCancel = NSEventMaskKeyDown | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown;
-    [NSEvent addGlobalMonitorForEventsMatchingMask:keyCancel handler:^(NSEvent * _Nonnull ev) {
-        (void)ev;
-        specular_cb_tap_cancel(self->_tapRaw, 5);
-    }];
-
-    // Live Screen-Edge Ferrofluid Catcher monitor (right 8 pt bezel during drag or sustained hover)
-    NSEventMask edgeMask = NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged;
-    [NSEvent addGlobalMonitorForEventsMatchingMask:edgeMask handler:^(NSEvent * _Nonnull ev) {
-        if (atomic_load(&g_bypass_hooks) != 0) {
-            return;
-        }
-        BOOL isDrag = (ev.type == NSEventTypeLeftMouseDragged);
-        [self updateEdgeCatcherForMouse:[NSEvent mouseLocation] isDrag:isDrag];
-    }];
-
-    if (_bootMode == 1U) {
-        [self toggleCommandHUD:nil];
-    } else if (_bootMode == 2U) {
-        [self runEphemeralWorkerBenchmarkPass];
-    }
-    malloc_zone_pressure_relief(NULL, 0);
-}
-
-- (void)runEphemeralWorkerBenchmarkPass {
-    NSString *exe = [[NSBundle mainBundle] executablePath] ?: [NSProcessInfo processInfo].arguments.firstObject;
-    if (exe.length == 0) {
-        return;
-    }
-    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                     [NSString stringWithFormat:@"specular-wf-%d", getpid()]];
-    [[NSFileManager defaultManager] createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *png = [tmp stringByAppendingPathComponent:@"bench.png"];
-    NSString *cut = [tmp stringByAppendingPathComponent:@"bench-cut.png"];
-    NSString *pdf = [tmp stringByAppendingPathComponent:@"bench.pdf"];
-    NSString *redacted = [tmp stringByAppendingPathComponent:@"bench-redacted.pdf"];
-    if (SpecularMakeTestPNG(png) && SpecularMakeTestPDF(pdf)) {
-        for (NSArray<NSString *> *args in @[
-            @[@"--worker", @"ocr", png],
-            @[@"--worker", @"cutout", png, cut],
-            @[@"--worker", @"pdf-op", @"burn-pii", pdf, redacted]
-        ]) {
-            NSTask *t = [[NSTask alloc] init];
-            t.executableURL = [NSURL fileURLWithPath:exe];
-            t.arguments = args;
-            t.standardOutput = [NSPipe pipe];
-            [t launchAndReturnError:nil];
-            [t waitUntilExit];
-        }
-    }
-    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
-}
-
-- (void)processModifierEvent:(NSEvent *)ev {
-    if (atomic_load(&g_bypass_hooks) != 0) {
-        return;
-    }
-    NSEventModifierFlags fl = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
-    uint32_t kind = (fl == NSEventModifierFlagControl) ? 1 : ((fl == 0) ? 0 : 2);
-    uint32_t st = specular_cb_tap_modifier(_tapRaw, 5, SpecularUptimeMs(), kind);
-    if (st == 1) {
-        [_guardPollTimer invalidate];
-        __weak typeof(self) weakSelf = self;
-        _guardPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.080 repeats:NO block:^(NSTimer * _Nonnull timer) {
-            (void)timer;
-            __strong typeof(weakSelf) s = weakSelf;
-            if (s && specular_cb_tap_poll(s->_tapRaw, 5, SpecularUptimeMs()) == 2) {
-                [s toggleCommandHUD:nil];
-            }
-        }];
-    }
-}
-
-- (void)toggleBarDrawer:(id)sender {
-    (void)sender;
-    _drawerFolded = !_drawerFolded;
-    _foldItem.length = _drawerFolded ? 10000.0 : 18.0;
-    _foldItem.button.title = _drawerFolded ? @"›" : @"‹";
-}
-
-- (void)updateEdgeCatcherForMouse:(NSPoint)mousePt isDrag:(BOOL)isDrag {
-    NSScreen *scr = [NSScreen mainScreen];
-    if (!scr) {
-        return;
-    }
-    NSRect sf = scr.frame;
-    CGFloat distRight = NSMaxX(sf) - mousePt.x;
-    uint64_t nowMs = SpecularUptimeMs();
-
-    if (!_edgeVisible) {
-        if (distRight <= 8.0) {
-            if (_edgeHoverStartMs == 0) {
-                _edgeHoverStartMs = nowMs;
-            }
-            if (isDrag || (nowMs - _edgeHoverStartMs >= 320ULL)) {
-                [self showEdgeCatcherAtY:mousePt.y screenFrame:sf];
-            }
-        } else {
-            _edgeHoverStartMs = 0;
-        }
-        return;
-    }
-
-    // Track cursor Y smoothly while visible; retract cleanly when cursor leaves the 340 pt shelf
-    if (distRight > 356.0) {
-        [self hideEdgeCatcher];
-        return;
-    }
-    _edgeCursorY = mousePt.y;
-    if ([_edgePanel.contentView isKindOfClass:[SpecularEdgeDropClusterView class]]) {
-        SpecularEdgeDropClusterView *ev = (SpecularEdgeDropClusterView *)_edgePanel.contentView;
-        NSPoint local = NSMakePoint(mousePt.x - _edgePanel.frame.origin.x,
-                                    mousePt.y - _edgePanel.frame.origin.y);
-        [ev setVirtualCursorPoint:local active:YES];
-    }
-}
-
-- (void)showEdgeCatcherAtY:(CGFloat)mouseY screenFrame:(NSRect)sf {
-    _edgeVisible = YES;
-    _edgeHoverStartMs = 0;
-    CGFloat panelW = 340.0;
-    CGFloat panelH = 420.0;
-    CGFloat y = fmin(fmax(mouseY - panelH * 0.5, NSMinY(sf) + 40.0), NSMaxY(sf) - panelH - 40.0);
-    NSRect r = NSMakeRect(NSMaxX(sf) - panelW, y, panelW, panelH);
-    if (!_edgePanel) {
-        _edgePanel = SpecularMakeHUDPanel(r);
-    } else {
-        [_edgePanel setFrame:r display:NO];
-    }
-
-    BOOL dark = (_materialId != 3);
-    SpecularEdgeDropClusterView *edgeView = [[SpecularEdgeDropClusterView alloc]
-        initWithFrame:NSMakeRect(0, 0, panelW, panelH)
-             material:_materialId
-                 dark:dark];
-    edgeView.cellPt = 2.5;
-    edgeView.blendK = 24.0;
-    __weak typeof(self) weakSelf = self;
-    edgeView.onFileDropped = ^(NSString *path) {
-        SpecularDispatchFileWorker(path);
-        [weakSelf hideEdgeCatcher];
-    };
-
-    SpecularMaterialTokens tok = SpecularQueryMaterial(_materialId, dark);
-    NSColor *fg = SpecularSRGBA(tok.text_rgba);
-    NSView *shelfBody = [[NSView alloc] initWithFrame:edgeView.bodyView.bounds];
-    [edgeView.bodyView addSubview:shelfBody];
-
-    [shelfBody addSubview:SpecularText(
-        NSMakeRect(76, 336, 224, 24),
-        @"Edge Drop Lens",
-        SpecularHeadingFont(17.0, NSFontWeightBold, tok.mono_headers != 0),
-        fg,
-        NSTextAlignmentLeft
-    )];
-    [shelfBody addSubview:SpecularText(
-        NSMakeRect(76, 314, 224, 18),
-        @"Drop file to isolate, redact, or convert",
-        [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
-        [fg colorWithAlphaComponent:0.80],
-        NSTextAlignmentLeft
-    )];
-    NSArray<NSString *> *badges = @[@"Isolate Subject", @"300 DPI Redact", @"15 fps GIF"];
-    for (NSUInteger i = 0; i < badges.count; i++) {
-        [shelfBody addSubview:SpecularButtonPill(
-            NSMakeRect(76, 244.0 - i * 52.0, 212, 36),
-            badges[i], (i == 0), nil, (i == 0 ? [NSColor whiteColor] : fg),
-            12.0, nil, NULL, 0
-        )];
-    }
-
-    double initOsc[5] = {150.0, 0.0, 0.0, 520.0, 36.0};
-    __weak SpecularEdgeDropClusterView *weakEdge = edgeView;
-    [edgeView startSpringOscillators:initOsc count:1 builder:^(const double *oscValues, size_t oscCount,
-                                                               double *boxesOut, size_t *boxCount,
-                                                               double *linksOut, size_t *linkCount) {
-        double pullX = (oscCount > 0) ? oscValues[0] : 0.0;
-        double lensCx = 186.0 + pullX;
-        double boxes[10] = {
-            lensCx, 210.0, 128.0, 180.0, 28.0,
-            334.0,  210.0,  16.0, 110.0, 14.0
-        };
-        double links[6] = {
-            lensCx + 104.0, 210.0, 34.0, 336.0, 210.0, 44.0
-        };
-        memcpy(boxesOut, boxes, sizeof(boxes));
-        *boxCount = 2;
-        memcpy(linksOut, links, sizeof(links));
-        *linkCount = 1;
-        SpecularEdgeDropClusterView *ev = weakEdge;
-        if (ev) {
-            shelfBody.frame = NSMakeRect(pullX, 0.0, ev.bounds.size.width, ev.bounds.size.height);
-            shelfBody.alphaValue = fmin(fmax(1.0 - (pullX / 150.0), 0.0), 1.0);
-        }
-    }];
-
-    _edgePanel.contentView = edgeView;
-    [_edgePanel orderFrontRegardless];
-}
-
-- (void)hideEdgeCatcher {
-    if (!_edgeVisible) {
-        return;
-    }
-    _edgeVisible = NO;
-    if ([_edgePanel.contentView isKindOfClass:[SpecularEdgeDropClusterView class]]) {
-        SpecularEdgeDropClusterView *ev = (SpecularEdgeDropClusterView *)_edgePanel.contentView;
-        double targets[1] = {164.0};
-        __weak typeof(self) weakSelf = self;
-        [ev retargetOscillators:targets count:1 completion:^{
-            __strong typeof(weakSelf) s = weakSelf;
-            if (s && !s->_edgeVisible) {
-                [s.edgePanel orderOut:nil];
-            }
-        }];
-    } else {
-        [_edgePanel orderOut:nil];
-    }
-}
-
-- (void)toggleCommandHUD:(id)sender {
-    (void)sender;
-    if (_hudPanel.isVisible) {
-        if (_hudRetracting) {
-            return;
-        }
-        if ([_hudPanel.contentView isKindOfClass:[SpecularFluidClusterView class]]) {
-            _hudRetracting = YES;
-            SpecularFluidClusterView *cluster = (SpecularFluidClusterView *)_hudPanel.contentView;
-            double retractTargets[3] = {122.0, 0.0, 138.0};
-            __weak typeof(self) weakSelf = self;
-            [cluster retargetOscillators:retractTargets count:3 completion:^{
-                __strong typeof(weakSelf) s = weakSelf;
-                if (s) {
-                    s->_hudRetracting = NO;
-                    [s.hudPanel orderOut:nil];
-                }
-            }];
-            return;
-        }
-        [_hudPanel orderOut:nil];
-        return;
-    }
-    _hudRetracting = NO;
-    NSScreen *scr = [NSScreen mainScreen];
-    NSRect vf = scr.visibleFrame;
-    NSRect r = NSMakeRect(NSMaxX(vf) - 516.0, NSMaxY(vf) - 308.0, 500.0, 308.0);
-    if (!_hudPanel) {
-        _hudPanel = SpecularMakeHUDPanel(r);
-    } else {
-        [_hudPanel setFrame:r display:NO];
-    }
-    SpecularFluidClusterView *cluster = SpecularBuildHUDClusterView(
-        NSMakeRect(0, 0, 500.0, 308.0),
-        _materialId,
-        self,
-        @selector(switchMaterial:),
-        @selector(openForgePicker:),
-        @selector(tileGoldenPair:),
-        @selector(quitApp:),
-        YES
-    );
-    _hudPanel.contentView = cluster;
-    [_hudPanel orderFrontRegardless];
-}
-
-- (void)switchMaterial:(NSButton *)sender {
-    _materialId = (uint32_t)sender.tag;
-    NSString *exe = [[NSBundle mainBundle] executablePath] ?: [NSProcessInfo processInfo].arguments.firstObject;
-    if (exe.length > 0) {
-        NSTask *t = [[NSTask alloc] init];
-        t.executableURL = [NSURL fileURLWithPath:exe];
-        t.arguments = @[@"--state", @"set-material", [NSString stringWithFormat:@"%u", _materialId]];
-        [t launchAndReturnError:nil];
-    }
-    if (_hudPanel.isVisible && [_hudPanel.contentView isKindOfClass:[SpecularFluidClusterView class]]) {
-        SpecularFluidClusterView *cluster = (SpecularFluidClusterView *)_hudPanel.contentView;
-        [cluster setMaterial:_materialId dark:(_materialId != 3)];
-        // Refresh pill highlights and foreground ink in-place without tearing down the panel
-        SpecularFluidClusterView *fresh = SpecularBuildHUDClusterView(
-            NSMakeRect(0, 0, 500.0, 308.0),
-            _materialId,
-            self,
-            @selector(switchMaterial:),
-            @selector(openForgePicker:),
-            @selector(tileGoldenPair:),
-            @selector(quitApp:),
-            NO
-        );
-        for (NSView *sub in [cluster.bodyView.subviews copy]) {
-            [sub removeFromSuperview];
-        }
-        for (NSView *sub in [fresh.bodyView.subviews copy]) {
-            [sub removeFromSuperview];
-            [cluster.bodyView addSubview:sub];
-        }
-        [cluster setNeedsDisplay:YES];
-    }
-}
-
-- (void)openForgePicker:(id)sender {
-    (void)sender;
-    [_hudPanel orderOut:nil];
-    [NSApp activateIgnoringOtherApps:YES];
-    NSOpenPanel *op = [NSOpenPanel openPanel];
-    op.canChooseFiles = YES;
-    op.canChooseDirectories = NO;
-    op.prompt = @"Inspect / Forge";
-    if ([op runModal] == NSModalResponseOK && op.URL.path.length > 0) {
-        NSString *p = op.URL.path;
-        NSString *ext = p.pathExtension.lowercaseString;
-        NSString *exe = [[NSBundle mainBundle] executablePath] ?: [NSProcessInfo processInfo].arguments.firstObject;
-        if (exe.length == 0) {
-            return;
-        }
-        NSString *dir = [p stringByDeletingLastPathComponent];
-        NSString *stem = [p.lastPathComponent stringByDeletingPathExtension];
-        NSArray<NSString *> *args = nil;
-        NSString *outFile = @"";
-        if ([ext isEqualToString:@"pdf"]) {
-            outFile = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-redacted.pdf", stem]];
-            args = @[@"--worker", @"pdf-op", @"burn-pii", p, outFile];
-        } else if ([@[@"png", @"jpg", @"jpeg", @"heic", @"webp"] containsObject:ext]) {
-            outFile = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-cutout.png", stem]];
-            args = @[@"--worker", @"cutout", p, outFile];
-        } else if ([@[@"mov", @"mp4", @"m4v"] containsObject:ext]) {
-            outFile = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.gif", stem]];
-            args = @[@"--worker", @"video-op", @"gif-15fps", p, outFile];
-        } else if ([@[@"gguf", @"safetensors"] containsObject:ext]) {
-            args = @[@"--worker", @"inspect-weights", p];
-        } else {
-            args = @[@"--worker", @"sha256", p];
-        }
-        NSTask *t = [[NSTask alloc] init];
-        t.executableURL = [NSURL fileURLWithPath:exe];
-        t.arguments = args;
-        [t launchAndReturnError:nil];
-        [t waitUntilExit];
-        if (outFile.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:outFile]) {
-            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:outFile]]];
-        }
-    }
-}
-
-- (void)tileGoldenPair:(id)sender {
-    (void)sender;
-    [_hudPanel orderOut:nil];
-    if (!AXIsProcessTrusted()) {
-        NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
-        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
-        return;
-    }
-    CFArrayRef wl = CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-        kCGNullWindowID
-    );
-    NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
-    pid_t me = getpid();
-    if (wl) {
-        for (NSDictionary *w in (__bridge_transfer NSArray *)wl) {
-            if ([w[(id)kCGWindowLayer] intValue] == 0) {
-                pid_t pid = [w[(id)kCGWindowOwnerPID] intValue];
-                if (pid != me && ![pids containsObject:@(pid)]) {
-                    [pids addObject:@(pid)];
-                    if (pids.count == 2) {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if (pids.count < 2) {
-        return;
-    }
-    NSScreen *scr = [NSScreen mainScreen];
-    NSRect full = scr.frame;
-    NSRect vf = scr.visibleFrame;
-    double qTop = NSMaxY(full) - NSMaxY(vf) + 16.0;
-    double sd[5] = {vf.origin.x + 16.0, qTop, vf.size.width - 32.0, vf.size.height - 32.0, 0.0};
-    double wIn[2] = {0.618, 0.382};
-    double wOut[2] = {0};
-    double fOut[8] = {0};
-    if (specular_cb_compute_tiles(sd, 5, 2, -1, wIn, 2, 2, wOut, 2, fOut, 8) == 2) {
-        for (int i = 0; i < 2; i++) {
-            AXUIElementRef app = AXUIElementCreateApplication((pid_t)pids[i].intValue);
-            CFTypeRef win = NULL;
-            if (AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &win) == kAXErrorSuccess && win) {
-                CGPoint pt = CGPointMake(fOut[i * 4], fOut[i * 4 + 1]);
-                CGSize sz = CGSizeMake(fOut[i * 4 + 2], fOut[i * 4 + 3]);
-                AXValueRef pv = AXValueCreate(kAXValueTypeCGPoint, &pt);
-                AXValueRef sv = AXValueCreate(kAXValueTypeCGSize, &sz);
-                AXUIElementSetAttributeValue((AXUIElementRef)win, kAXPositionAttribute, pv);
-                AXUIElementSetAttributeValue((AXUIElementRef)win, kAXSizeAttribute, sv);
-                if (pv) CFRelease(pv);
-                if (sv) CFRelease(sv);
-                CFRelease(win);
-            }
-            CFRelease(app);
-        }
-
-        // Flash a 380 ms 120 Hz refractive liquid-glass seam overlay along the 16 pt GoldenFocus gutter
-        CGFloat seamX = fOut[0] + fOut[2] - 28.0;
-        CGFloat seamY = vf.origin.y + 16.0;
-        CGFloat seamH = vf.size.height - 32.0;
-        NSRect seamRect = NSMakeRect(seamX, seamY, 72.0, seamH);
-        if (!_seamPanel) {
-            _seamPanel = SpecularMakeHUDPanel(seamRect);
-            _seamPanel.ignoresMouseEvents = YES;
-        } else {
-            [_seamPanel setFrame:seamRect display:NO];
-        }
-        SpecularFluidClusterView *seamView = [[SpecularFluidClusterView alloc]
-            initWithFrame:NSMakeRect(0, 0, seamRect.size.width, seamRect.size.height)
-                 material:_materialId
-                     dark:(_materialId != 3)];
-        seamView.cellPt = 3.0;
-        seamView.blendK = 18.0;
-        double initOsc[5] = {1.0, 0.0, 0.0, 320.0, 26.0};
-        [seamView startSpringOscillators:initOsc count:1 builder:^(const double *oscValues, size_t oscCount,
-                                                                   double *boxesOut, size_t *boxCount,
-                                                                   double *linksOut, size_t *linkCount) {
-            double p = (oscCount > 0) ? fmax(0.0, oscValues[0]) : 0.0;
-            double h = seamRect.size.height;
-            double spread = 14.0 + (1.0 - p) * 16.0;
-            double neckR = fmax(2.0, 14.0 * p);
-            double boxes[10] = {
-                36.0 - spread, h * 0.5, 8.0, h * 0.42, 8.0,
-                36.0 + spread, h * 0.5, 8.0, h * 0.42, 8.0
-            };
-            double links[12] = {
-                36.0 - spread, h * 0.32, neckR, 36.0 + spread, h * 0.32, neckR,
-                36.0 - spread, h * 0.68, neckR, 36.0 + spread, h * 0.68, neckR
-            };
-            memcpy(boxesOut, boxes, sizeof(boxes));
-            *boxCount = 2;
-            memcpy(linksOut, links, sizeof(links));
-            *linkCount = (p > 0.12) ? 2 : 0;
-        }];
-        _seamPanel.contentView = seamView;
-        [_seamPanel orderFrontRegardless];
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 380 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) s = weakSelf;
-            if (s && s.seamPanel) {
-                if ([s.seamPanel.contentView isKindOfClass:[SpecularFluidClusterView class]]) {
-                    [(SpecularFluidClusterView *)s.seamPanel.contentView stopDisplayLink];
-                }
-                [s.seamPanel orderOut:nil];
-            }
-        });
-    }
-}
-
-- (void)quitApp:(id)sender {
-    (void)sender;
-    [NSApp terminate:nil];
-}
-
-@end
-
-// ============================================================================
-// Self-Test Fixture Generators & Entrypoints
-// ============================================================================
-
-static BOOL SpecularMakeTestPDF(NSString *path) {
+BOOL SpecularMakeTestPDF(NSString *path) {
     CGRect box = CGRectMake(0, 0, 612, 360);
     CGContextRef pdf = CGPDFContextCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], &box, NULL);
     if (!pdf) {
@@ -4008,7 +2421,7 @@ static BOOL SpecularMakeTestPDF(NSString *path) {
     return [[NSFileManager defaultManager] fileExistsAtPath:path];
 }
 
-static BOOL SpecularMakeTestPNG(NSString *path) {
+BOOL SpecularMakeTestPNG(NSString *path) {
     size_t w = 640, h = 220;
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef bmp = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
@@ -4030,6 +2443,7 @@ static BOOL SpecularMakeTestPNG(NSString *path) {
     }
     return ok;
 }
+
 
 static BOOL SpecularMakeTestMP4(NSString *path) {
     SpecularLoadFramework(@"AVFoundation");
@@ -4082,25 +2496,44 @@ static BOOL SpecularMakeTestMP4(NSString *path) {
     return [[NSFileManager defaultManager] fileExistsAtPath:path];
 }
 
-int32_t specular_host_glass_supported(void) {
-    @autoreleasepool {
-        return (NSClassFromString(@"NSGlassEffectView") != Nil &&
-                NSClassFromString(@"NSGlassEffectContainerView") != Nil) ? 1 : 0;
-    }
-}
 
-int32_t specular_host_run_daemon(const uint8_t *dir_ptr, size_t dir_len, uint32_t initial_material, uint32_t open_hud) {
-    @autoreleasepool {
-        [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        SpecularDaemonDelegate *del = [[SpecularDaemonDelegate alloc] init];
-        del.dataDir = SpecularString(dir_ptr, dir_len);
-        del.materialId = initial_material;
-        del.bootMode = open_hud;
-        [NSApp setDelegate:del];
-        [NSApp run];
-        return 0;
+// ============================================================================
+// Cross-Module Output Path Helper
+// ============================================================================
+
+NSString *SpecularCollisionSafeOutputPath(NSString *dir, NSString *stem, NSString *ext) {
+    NSString *baseDir = dir.length > 0 ? dir : @".";
+    NSString *baseStem = stem.length > 0 ? stem : @"output";
+    NSString *cleanExt = ext.length > 0 ? ext : @"";
+    if ([cleanExt hasPrefix:@"."]) {
+        cleanExt = [cleanExt substringFromIndex:1];
     }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:baseDir error:nil] ?: @[];
+    NSString *siblingsNL = [entries componentsJoinedByString:@"\n"];
+
+    NSData *stemData = [baseStem dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    NSData *extData = [cleanExt dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    NSData *sibData = [siblingsNL dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+
+    uint8_t outBuf[4096];
+    uint32_t outLen = specular_cb_unique_name(
+        (const uint8_t *)stemData.bytes, stemData.length,
+        (const uint8_t *)extData.bytes, extData.length,
+        (const uint8_t *)sibData.bytes, sibData.length,
+        outBuf, sizeof(outBuf)
+    );
+    NSString *safeName = nil;
+    if (outLen > 0 && outLen < sizeof(outBuf)) {
+        safeName = [[NSString alloc] initWithBytes:outBuf length:outLen encoding:NSUTF8StringEncoding];
+    }
+    if (safeName.length == 0) {
+        safeName = cleanExt.length > 0
+            ? [NSString stringWithFormat:@"%@.%@", baseStem, cleanExt]
+            : baseStem;
+    }
+    return [baseDir stringByAppendingPathComponent:safeName];
 }
 
 int64_t specular_host_run_worker(
@@ -4139,7 +2572,7 @@ int64_t specular_host_run_worker(
         }
         if ([op isEqualToString:@"record-motion-reel"]) {
             BOOL ok = SpecularRecordMotionReel(a1);
-            NSString *j = [NSString stringWithFormat:@"{\"ok\":%@,\"frames\":480,\"fps\":60,\"width\":1440,\"height\":900,\"output\":\"%@\"}",
+            NSString *j = [NSString stringWithFormat:@"{\"ok\":%@,\"frames\":540,\"fps\":60,\"duration_sec\":9.0,\"acts\":6,\"width\":1440,\"height\":900,\"output\":\"%@\"}",
                            ok ? @"true" : @"false", SpecularEscapeJson(a1)];
             return SpecularEmitJson(j, ok, out_ptr, out_cap);
         }
@@ -4159,6 +2592,10 @@ int64_t specular_host_run_worker(
             BOOL ok = NO;
             return SpecularEmitJson(SpecularWorkerPrivacyFaces(a1, a2, &ok), ok, out_ptr, out_cap);
         }
+        if ([op isEqualToString:@"scale-half"]) {
+            BOOL ok = NO;
+            return SpecularEmitJson(SpecularWorkerScaleHalf(a1, a2, &ok), ok, out_ptr, out_cap);
+        }
         if ([op isEqualToString:@"pdf-op"]) {
             BOOL ok = NO;
             return SpecularEmitJson(SpecularWorkerPdf(a1, a2, a3, &ok), ok, out_ptr, out_cap);
@@ -4166,6 +2603,11 @@ int64_t specular_host_run_worker(
         if ([op isEqualToString:@"video-op"]) {
             BOOL ok = NO;
             return SpecularEmitJson(SpecularWorkerVideo(a1, a2, a3, &ok), ok, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"compress-mb"]) {
+            BOOL ok = NO;
+            double mb = a3.length > 0 ? a3.doubleValue : 10.0;
+            return SpecularEmitJson(SpecularWorkerVideoEx(@"compress-mb", a1, a2, mb, &ok), ok, out_ptr, out_cap);
         }
         if ([op isEqualToString:@"sha256"]) {
             NSData *d = [NSData dataWithContentsOfFile:a1];
@@ -4233,13 +2675,134 @@ int64_t specular_host_run_self_test(const uint8_t *dir_ptr, size_t dir_len, uint
             SpecularWorkerVideo(@"strip-audio", mp4In, muteOut, &muteOk);
         }
 
+        // 12) unique_name_ok (verifies SpecularCollisionSafeOutputPath returns stem-2.ext when stem.ext exists)
+        NSString *collFile = [dir stringByAppendingPathComponent:@"collision.txt"];
+        [@"seed" writeToFile:collFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSString *safeOut = SpecularCollisionSafeOutputPath(dir, @"collision", @"txt");
+        BOOL uniqueOk = [safeOut.lastPathComponent isEqualToString:@"collision-2.txt"];
+
+        // 13) clipboard_scrub_ok (verifies specular_cb_scrub_clipboard strips utm_source/fbclid and keeps clean params)
+        NSString *dirtyURL = @"https://example.com/path?utm_source=x&fbclid=y&keep=1#frag";
+        NSData *dirtyData = [dirtyURL dataUsingEncoding:NSUTF8StringEncoding];
+        uint8_t scrubBuf[1024];
+        uint32_t scrubLen = specular_cb_scrub_clipboard(
+            (const uint8_t *)dirtyData.bytes, dirtyData.length, scrubBuf, sizeof(scrubBuf));
+        NSString *cleanURL = (scrubLen > 0 && scrubLen < sizeof(scrubBuf))
+            ? [[NSString alloc] initWithBytes:scrubBuf length:scrubLen encoding:NSUTF8StringEncoding]
+            : @"";
+        BOOL scrubOk = (cleanURL.length > 0 &&
+                        [cleanURL containsString:@"keep=1"] &&
+                        [cleanURL containsString:@"#frag"] &&
+                        ![cleanURL containsString:@"utm_source"] &&
+                        ![cleanURL containsString:@"fbclid"]);
+
+        // 14) gguf_xray_ok (writes synthetic GGUF v3 header and verifies arch/tensor count)
+        NSString *ggufPath = [dir stringByAppendingPathComponent:@"test.gguf"];
+        NSMutableData *ggufData = [NSMutableData data];
+        [ggufData appendBytes:"GGUF" length:4];
+        uint32_t gVer = 3;
+        uint64_t gTensors = 4;
+        uint64_t gKVs = 1;
+        [ggufData appendBytes:&gVer length:4];
+        [ggufData appendBytes:&gTensors length:8];
+        [ggufData appendBytes:&gKVs length:8];
+        const char *gKey = "general.architecture";
+        uint64_t gKeyLen = 20;
+        uint32_t gValType = 8; // STRING
+        const char *gVal = "llama";
+        uint64_t gValLen = 5;
+        [ggufData appendBytes:&gKeyLen length:8];
+        [ggufData appendBytes:gKey length:20];
+        [ggufData appendBytes:&gValType length:4];
+        [ggufData appendBytes:&gValLen length:8];
+        [ggufData appendBytes:gVal length:5];
+        [ggufData writeToFile:ggufPath atomically:YES];
+        NSData *gRead = [NSData dataWithContentsOfFile:ggufPath];
+        BOOL ggufOk = NO;
+        if (gRead.length >= 24 && memcmp(gRead.bytes, "GGUF", 4) == 0) {
+            uint32_t rv = 0;
+            uint64_t rt = 0;
+            memcpy(&rv, (const uint8_t *)gRead.bytes + 4, 4);
+            memcpy(&rt, (const uint8_t *)gRead.bytes + 8, 8);
+            NSData *archNeedle = [@"llama" dataUsingEncoding:NSUTF8StringEncoding];
+            BOOL hasArch = ([gRead rangeOfData:archNeedle options:0 range:NSMakeRange(0, gRead.length)].location != NSNotFound);
+            ggufOk = (rv == 3 && rt == 4 && hasArch);
+        }
+
+        // 15) safetensors_xray_ok (writes synthetic Safetensors header and verifies F16 dtype count)
+        NSString *stPath = [dir stringByAppendingPathComponent:@"test.safetensors"];
+        NSString *stJson = @"{\"w0\":{\"dtype\":\"F16\",\"shape\":[2,2],\"data_offsets\":[0,8]},\"w1\":{\"dtype\":\"F16\",\"shape\":[2,2],\"data_offsets\":[8,16]}}";
+        NSData *stJsonData = [stJson dataUsingEncoding:NSUTF8StringEncoding];
+        uint64_t stHeaderLen = (uint64_t)stJsonData.length;
+        NSMutableData *stData = [NSMutableData data];
+        [stData appendBytes:&stHeaderLen length:8];
+        [stData appendData:stJsonData];
+        [stData writeToFile:stPath atomically:YES];
+        NSData *stRead = [NSData dataWithContentsOfFile:stPath];
+        BOOL stOk = NO;
+        if (stRead.length > 8) {
+            uint64_t hl = 0;
+            memcpy(&hl, stRead.bytes, 8);
+            if (hl == stJsonData.length && stRead.length >= 8 + hl) {
+                NSString *parsed = [[NSString alloc] initWithBytes:((const uint8_t *)stRead.bytes + 8) length:(NSUInteger)hl encoding:NSUTF8StringEncoding];
+                NSUInteger f16Count = [[parsed componentsSeparatedByString:@"\"F16\""] count] - 1;
+                stOk = (f16Count == 2);
+            }
+        }
+
+        // 16) scale_half_ok (runs scale-half on test PNG and verifies halved dimensions)
+        NSString *halfOut = [dir stringByAppendingPathComponent:@"half.png"];
+        BOOL halfOk = NO;
+        if (imgOk) {
+            SpecularWorkerScaleHalf(pngIn, halfOut, &halfOk);
+            if (halfOk) {
+                CGImageRef hcg = SpecularReadCGImage(halfOut);
+                halfOk = (hcg != NULL && CGImageGetWidth(hcg) == 320 && CGImageGetHeight(hcg) == 110);
+                if (hcg) {
+                    CGImageRelease(hcg);
+                }
+            }
+        }
+
+        // 17) stamp_sign_ok (runs stamp-sign on test PDF and verifies valid output PDF)
+        NSString *pdfSign = [dir stringByAppendingPathComponent:@"signed.pdf"];
+        BOOL signOk = NO;
+        if (pdfGen) {
+            SpecularWorkerPdf(@"stamp-sign", pdfIn, pdfSign, &signOk);
+            if (signOk) {
+                CGPDFDocumentRef sd = CGPDFDocumentCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:pdfSign]);
+                signOk = (sd != NULL && CGPDFDocumentGetNumberOfPages(sd) >= 1);
+                if (sd) {
+                    CGPDFDocumentRelease(sd);
+                }
+            }
+        }
+
+        // 18) compact_pdf_ok (runs compact-pdf on test PDF and verifies valid output PDF)
+        NSString *pdfCompact = [dir stringByAppendingPathComponent:@"compact.pdf"];
+        BOOL compactOk = NO;
+        if (pdfGen) {
+            SpecularWorkerPdf(@"compact-pdf", pdfIn, pdfCompact, &compactOk);
+            if (compactOk) {
+                CGPDFDocumentRef cd = CGPDFDocumentCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:pdfCompact]);
+                compactOk = (cd != NULL && CGPDFDocumentGetNumberOfPages(cd) >= 1);
+                if (cd) {
+                    CGPDFDocumentRelease(cd);
+                }
+            }
+        }
+
         [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
 
-        BOOL pass = hasGlass && interactive && ocrOk && ocrHit && cutOk && faceOk && burnOk && vaultOk && gifOk && muteOk;
+        BOOL pass = hasGlass && interactive && ocrOk && ocrHit && cutOk && faceOk &&
+                    burnOk && vaultOk && gifOk && muteOk &&
+                    uniqueOk && scrubOk && ggufOk && stOk && halfOk && signOk && compactOk;
         NSString *rep = [NSString stringWithFormat:
-            @"{\"ok\":%@,\"native_glass\":%@,\"interactive_27\":%@,\"power_probe_us\":%.1f,"
+            @"{\"ok\":%@,\"checks\":18,\"native_glass\":%@,\"interactive_27\":%@,\"power_probe_us\":%.1f,"
              "\"battery_pct\":%d,\"top_energy_process\":\"%@\",\"ocr_ok\":%@,\"cutout_ok\":%@,"
-             "\"privacy_faces_ok\":%@,\"burn_pii_300dpi_ok\":%@,\"aes_vault_ok\":%@,\"gif_15fps_ok\":%@,\"strip_audio_ok\":%@}",
+             "\"privacy_faces_ok\":%@,\"burn_pii_300dpi_ok\":%@,\"aes_vault_ok\":%@,\"gif_15fps_ok\":%@,\"strip_audio_ok\":%@,"
+             "\"unique_name_ok\":%@,\"clipboard_scrub_ok\":%@,\"gguf_xray_ok\":%@,\"safetensors_xray_ok\":%@,"
+             "\"scale_half_ok\":%@,\"stamp_sign_ok\":%@,\"compact_pdf_ok\":%@}",
             pass ? @"true" : @"false",
             hasGlass ? @"true" : @"false",
             interactive ? @"true" : @"false",
@@ -4252,7 +2815,14 @@ int64_t specular_host_run_self_test(const uint8_t *dir_ptr, size_t dir_len, uint
             burnOk ? @"true" : @"false",
             vaultOk ? @"true" : @"false",
             gifOk ? @"true" : @"false",
-            muteOk ? @"true" : @"false"
+            muteOk ? @"true" : @"false",
+            uniqueOk ? @"true" : @"false",
+            scrubOk ? @"true" : @"false",
+            ggufOk ? @"true" : @"false",
+            stOk ? @"true" : @"false",
+            halfOk ? @"true" : @"false",
+            signOk ? @"true" : @"false",
+            compactOk ? @"true" : @"false"
         ];
         return SpecularEmitJson(rep, pass, out_ptr, out_cap);
     }

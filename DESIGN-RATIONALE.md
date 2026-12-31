@@ -52,3 +52,18 @@ All spatial radii and container merge distances sit on Apple's **8-point spatial
 - **Destructive PDF Redaction:** `300 DPI` print-grade rasterization of redacted pages into a fresh `CGPDFContext` followed by post-write byte-level + `PDFDocument` re-scan asserting `surviving_pii == 0`.
 - **Face Privacy Mosaic:** `clamp(min(w, h) * 0.125, 4.0, 32.0)` ($8\times 8$ macro-blocks across any detected face bounding box) + Gaussian smoothing + EXIF/GPS dictionary strip.
 - **Media Export:** `15 fps` ($66.7\text{ ms}$ delay), `640 px` even-aligned animated GIFs; `0.92` MP4 container payload factor ($8\%$ muxing/audio container overhead) with a `64 kbps` video bitrate floor.
+
+## 6. v2.0.0 Modular Host, Interaction Fabric & Packaging Rationale
+
+- **Modular 5-Unit Native Host:** Decomposes the Objective-C host into five single-responsibility units so WindowServer glass rendering, input guards/watchers, forge actions, preferences, and lifecycle code stay independently auditable without expanding the resident memory footprint.
+- **Floating Hover-Pausing Undo Droplet & Collision-Safe Sibling Naming:** Keeps reversal reachable as a compact floating droplet that suspends dismissal under pointer hover, while collision-safe sibling naming guarantees non-destructive writes when target paths already exist.
+- **Zero-Polling AirDrop & OCR Watcher:** Drives quarantine detection and OCR stash indexing from OS file events rather than timer polling, preserving `0.0%` idle CPU while maintaining instant pickup of incoming AirDrop transfers.
+- **19-Op Capillary Forge Fan:** Organizes all 19 file, media, PDF, clipboard, and model-weight actions into a single capillary fan so high-frequency operations stay one drag or tap away without cluttering the base HUD.
+- **Magnetic Drag-Join & 16 pt Seam Grip:** Aligns paired windows onto the Apple 8-point spatial grid (`16 pt = 2 × 8 pt` seam grip) so users can join adjacent edges magnetically and resize both panes through a single tactile handle.
+- **Mid-Drag Deep-Folder Pour Router:** Routes active drag sessions straight into nested destination folders mid-drag, eliminating multi-step Finder navigation and intermediate drops.
+- **Dock Window Fan & WinDrop:** Extends the liquid-glass interaction model to the Dock band with a fanned window picker and direct drop-to-window targeting.
+- **Deep GGUF, Safetensors & CoreML X-Ray:** Extends the bounded header inspector into a deep structural X-ray covering `GGUF`, `Safetensors`, and `CoreML` packages without mapping multi-gigabyte weight tensors into RAM.
+- **Smart Clipboard Scrubber:** Sanitizes copied content on demand to remove tracking tokens and stray formatting before paste while keeping inspection local and zero-network.
+- **Tearable Bar Overflow Capsule:** Lets overflow menu-bar items detach as a tearable glass capsule, unifying bar overflow management with the same capillary pinch-off mechanics used by the primary HUD.
+- **Pinch-Off Haptics & Accessibility Modes:** Pairs capillary breakup events with synchronized haptic pulses while honoring reduced-motion and high-contrast accessibility modes so physical cues remain legible across user preferences.
+- **Ephemeral Preferences Lens & Homebrew Cask:** Presents settings inside an ephemeral lens that discards its backing pages on close, and ships a standard `packaging/homebrew/specular.rb` Cask targeting `arm64` on macOS Sequoia (`>= 15.0`) with `zap` cleanup paths.

@@ -243,3 +243,147 @@ pub fn take_latest_undo(mut hist: UndoHistory) -> Option<UndoRecord> {
     hist.items.truncate(last)
     .Some(item)
 }
+
+priv fn is_url_terminator(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39 || b == 60 || b == 62 || b == 41 || b == 93 || b == 125
+}
+
+priv fn is_tracking_param(key_lower: str) -> bool {
+    key_lower == "utm_source"
+        || key_lower == "utm_medium"
+        || key_lower == "utm_campaign"
+        || key_lower == "utm_term"
+        || key_lower == "utm_content"
+        || key_lower == "fbclid"
+        || key_lower == "gclid"
+        || key_lower == "igshid"
+        || key_lower == "mc_eid"
+        || key_lower == "si"
+}
+
+priv fn bytes_match(buf: [u8], pos: u64, lit: [u8]) -> bool {
+    if (pos + lit.len > buf.len) {
+        return false
+    }
+    for i in 0u64..lit.len {
+        if (buf[pos + i] != lit[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scrub_single_url(url_bytes: [u8]) -> str {
+    let total = url_bytes.len
+    let hash_idx = total
+    for i in 0u64..total {
+        if (url_bytes[i] == 35) {
+            hash_idx = i
+            break
+        }
+    }
+    let fragment = if (hash_idx < total) {
+        std.text.from_utf8_lossy(url_bytes[hash_idx..total])
+    } else {
+        ""
+    }
+
+    let q_idx = hash_idx
+    for i in 0u64..hash_idx {
+        if (url_bytes[i] == 63) {
+            q_idx = i
+            break
+        }
+    }
+    if (q_idx == hash_idx) {
+        return std.text.from_utf8_lossy(url_bytes)
+    }
+    let base = std.text.from_utf8_lossy(url_bytes[0..q_idx])
+    let q_start = q_idx + 1
+    let kept: Vec<str> = []
+    let start = q_start
+    for i in q_start..(hash_idx + 1) {
+        let at_sep = i == hash_idx || url_bytes[i] == 38
+        if (at_sep) {
+            if (i > start) {
+                let eq_idx = i
+                for j in start..i {
+                    if (url_bytes[j] == 61) {
+                        eq_idx = j
+                        break
+                    }
+                }
+                let raw_key = std.text.from_utf8_lossy(url_bytes[start..eq_idx])
+                let key_low = std.text.ascii_lower_str(raw_key)
+                if (!is_tracking_param(key_low)) {
+                    kept.push(std.text.from_utf8_lossy(url_bytes[start..i]))
+                }
+            }
+            start = i + 1
+        }
+    }
+    if (kept.is_empty()) {
+        return "$base$fragment"
+    }
+    let joined = kept[0].clone()
+    for i in 1u64..kept.len() {
+        joined = "$joined&${kept[i]}"
+    }
+    "$base?$joined$fragment"
+}
+
+priv fn starts_with_scheme(buf: [u8], pos: u64) -> bool {
+    let https_lit: [u8; 8] = [104, 116, 116, 112, 115, 58, 47, 47]
+    let http_lit: [u8; 7] = [104, 116, 116, 112, 58, 47, 47]
+    bytes_match(buf, pos, https_lit) || bytes_match(buf, pos, http_lit)
+}
+
+priv fn looks_like_json(buf: [u8]) -> bool {
+    for i in 0u64..buf.len {
+        let b = buf[i]
+        if (b != 32 && b != 9 && b != 10 && b != 13) {
+            return b == 123 || b == 91
+        }
+    }
+    false
+}
+
+// Strips tracking query params from http(s) URLs while keeping clean params and #fragments.
+// Leaves JSON payloads starting with '{' or '[' untouched for downstream pretty-printing.
+pub fn scrub_clipboard_text(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let buf = raw.view_of()
+    if (looks_like_json(buf)) {
+        return input.clone()
+    }
+    let n = buf.len
+    let out = ""
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        if (buf[i] == 104 && starts_with_scheme(buf, i)) {
+            if (i > seg_start) {
+                let prefix = std.text.from_utf8_lossy(buf[seg_start..i])
+                out = "$out$prefix"
+            }
+            let j = i
+            while (j < n && !is_url_terminator(buf[j])) {
+                j += 1
+            }
+            let clean = scrub_single_url(buf[i..j])
+            out = "$out$clean"
+            i = j
+            seg_start = j
+        } else {
+            i += 1
+        }
+    }
+    if (seg_start == 0) {
+        return input.clone()
+    }
+    if (seg_start < n) {
+        let tail = std.text.from_utf8_lossy(buf[seg_start..n])
+        out = "$out$tail"
+    }
+    out
+}

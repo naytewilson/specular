@@ -393,6 +393,48 @@ pub fn impl_find_pii(utf8: [u8], mut out_triples: [u64]) -> u32 {
     written
 }
 
+priv fn write_utf8_out(text: str, mut out_buf: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    let v = bytes.view_of()
+    let n = std.num.min(v.len, out_buf.len)
+    for i in 0u64..n {
+        out_buf[i] = v[i]
+    }
+    std.num.min(n, std.u32.MAX.to_u64()).to_u32()
+}
+
+pub fn impl_unique_name(stem: [u8], ext: [u8], siblings_newline: [u8], mut out_buf: [u8]) -> u32 {
+    let stem_s = std.text.from_utf8_lossy(stem)
+    let ext_s = std.text.from_utf8_lossy(ext)
+    let siblings: Vec<str> = []
+    let start: u64 = 0
+    for i in 0u64..(siblings_newline.len + 1) {
+        let at_end = i == siblings_newline.len || siblings_newline[i] == 10
+        if (at_end) {
+            let end = i
+            if (end > start && siblings_newline[end - 1] == 13) {
+                end = end - 1
+            }
+            if (end > start) {
+                siblings.push(std.text.from_utf8_lossy(siblings_newline[start..end]))
+            }
+            start = i + 1
+        }
+    }
+    let resolved = specular_core.unique_output_name(stem_s, ext_s, siblings.view_of())
+    write_utf8_out(resolved, mut out_buf)
+}
+
+pub fn impl_scrub_clipboard(raw: [u8], mut out_buf: [u8]) -> u32 {
+    let input = std.text.from_utf8_lossy(raw)
+    let scrubbed = specular_core.scrub_clipboard_text(input)
+    let pretty: Option<str> = try std.json.format_pretty(scrubbed)
+    if (pretty is .Some(formatted)) {
+        return write_utf8_out(formatted, mut out_buf)
+    }
+    write_utf8_out(scrubbed, mut out_buf)
+}
+
 @export("specular_cb_material_tokens")
 pub fn cb_material_tokens(preset_id: u32, dark_mode: u32, mut out_floats: [f64], mut out_u32s: [u32]) -> i32 {
     impl_material_tokens(preset_id, dark_mode, mut out_floats, mut out_u32s)
@@ -515,4 +557,14 @@ pub fn cb_squash_stretch(
 @export("specular_cb_find_pii")
 pub fn cb_find_pii(utf8: [u8], mut out_triples: [u64]) -> u32 {
     impl_find_pii(utf8, mut out_triples)
+}
+
+@export("specular_cb_unique_name")
+pub fn cb_unique_name(stem: [u8], ext: [u8], siblings_newline: [u8], mut out_buf: [u8]) -> u32 {
+    impl_unique_name(stem, ext, siblings_newline, mut out_buf)
+}
+
+@export("specular_cb_scrub_clipboard")
+pub fn cb_scrub_clipboard(raw: [u8], mut out_buf: [u8]) -> u32 {
+    impl_scrub_clipboard(raw, mut out_buf)
 }

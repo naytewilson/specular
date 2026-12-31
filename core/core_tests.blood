@@ -220,3 +220,21 @@ test "capillary_physics_incompressible_squash_and_underdamped_ripple" {
     assert(oscillator_at_rest(rip))
     assert(std.f64.abs(rip.x - 100.0) < 0.01)
 }
+
+test "version_and_smart_clipboard_scrubber" {
+    assert(version() == "2.0.0")
+    assert(modifier_label(MODIFIER_CONTROL) == "control")
+    assert(modifier_label(MODIFIER_OPTION) == "option")
+    assert(modifier_label(MODIFIER_SHIFT) == "shift")
+    assert(modifier_label(MODIFIER_COMMAND) == "command")
+
+    let dirty = "Check https://example.com/docs?utm_source=feed&page=2&fbclid=abc123&si=xyz987#install and http://test.dev/a?utm_campaign=x&gclid=y"
+    let clean = scrub_clipboard_text(dirty)
+    assert(clean == "Check https://example.com/docs?page=2#install and http://test.dev/a")
+
+    let raw_json = "{\"url\":\"https://example.com?utm_source=keep_json&id=1\"}"
+    assert(scrub_clipboard_text(raw_json) == raw_json)
+
+    let all_tracked = "https://example.com/p?utm_term=t&utm_content=c&utm_medium=m&igshid=i&mc_eid=e"
+    assert(scrub_clipboard_text(all_tracked) == "https://example.com/p")
+}
