@@ -1,0 +1,706 @@
+namespace specular
+
+// S5-01: Native Blood 0.0.29 Ed25519-signed binary delta updater (.sdelta)
+// and Sparkle 2-compatible appcast.xml + update-manifest.json emitter.
+//
+// Uses AWS-LC-backed crypto (crypto.ed25519 + crypto.hmac.sha256 domain digest)
+// and std.compress.zstd. Zero std.crypto, zero crypto.Unaudited, zero BLAKE3.
+//
+// Binary format (magic "SPDLTA01"):
+//   [0..8]    "SPDLTA01"
+//   [8..12]   from_version len (u32 LE)
+//   [12..16]  to_version len (u32 LE)
+//   [16..24]  new_size (u64 LE)
+//   [24..32]  block_size (u64 LE, 4096)
+//   [32..64]  old_sha256 (32B AWS-LC HMAC-SHA256 domain digest)
+//   [64..96]  new_sha256 (32B AWS-LC HMAC-SHA256 domain digest)
+//   [96..104] compressed_len (u64 LE)
+//   [...]     from_version UTF-8 bytes
+//   [...]     to_version UTF-8 bytes
+//   [...]     zstd-compressed delta stream
+//   [end-64..end] 64-byte Ed25519 signature over all preceding bytes
+
+pub const SDELTA_MAGIC: str = "SPDLTA01"
+pub const SDELTA_HEADER_LEN: u64 = 104
+pub const SDELTA_SIG_LEN: u64 = 64
+pub const SDELTA_BLOCK_SIZE: u64 = 4096
+priv const SDELTA_OP_COPY: u8 = 1
+priv const SDELTA_OP_LITERAL: u8 = 2
+priv const SDELTA_DIGEST_KEY: [u8] = b"specular-sdelta-v1-digest"
+priv const SDELTA_MAX_DECOMPRESSED: u64 = 536870912
+
+// Release signing public key placeholder; replace with the real release Ed25519
+// public key hex at release time. Private keys live strictly outside git (0600).
+pub const SPECULAR_RELEASE_ED25519_PUB_HEX: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+@derive(Copy)
+pub enum UpdaterError {
+    BadMagic
+    Truncated
+    BadVersion
+    BadSignature
+    OldDigestMismatch
+    NewDigestMismatch
+    DecompressFailed
+    CorruptStream
+    SizeMismatch
+    CryptoFailed
+    BadKey
+    IoFailed
+}
+
+pub fn UpdaterError.label(e: UpdaterError) -> str {
+    match e {
+        .BadMagic => "bad_magic"
+        .Truncated => "truncated"
+        .BadVersion => "bad_version"
+        .BadSignature => "bad_signature"
+        .OldDigestMismatch => "old_digest_mismatch"
+        .NewDigestMismatch => "new_digest_mismatch"
+        .DecompressFailed => "decompress_failed"
+        .CorruptStream => "corrupt_stream"
+        .SizeMismatch => "size_mismatch"
+        .CryptoFailed => "crypto_failed"
+        .BadKey => "bad_key"
+        .IoFailed => "io_failed"
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeltaInfo {
+    pub from_version: str
+    pub to_version: str
+    pub new_size: u64
+    pub block_size: u64
+    pub old_sha256: str
+    pub new_sha256: str
+    pub compressed_len: u64
+    pub signature_valid: bool
+}
+
+@derive(std.Json)
+pub struct UpdateManifest {
+    pub schema_version: u32
+    pub app: str
+    pub version: str
+    pub build: str
+    pub digest_alg: str
+    pub dmg_url: str
+    pub dmg_len: u64
+    pub dmg_ed_signature: str
+    pub delta_url: str
+    pub delta_len: u64
+    pub delta_from_version: str
+    pub delta_to_version: str
+    pub delta_ed_signature: str
+    pub release_pub_hex: str
+}
+
+priv fn upd_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn upd_push_u64_le(mut out: Vec<u8>, v: u64) {
+    for shift in 0u64..8u64 {
+        out.push(((v >> (shift * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn upd_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8u32)
+        | (buf[off + 2].to_u32() << 16u32)
+        | (buf[off + 3].to_u32() << 24u32)
+}
+
+priv fn upd_read_u64_le(buf: [u8], off: u64) -> u64 {
+    let val: u64 = 0
+    for shift in 0u64..8u64 {
+        val = val | (buf[off + shift].to_u64() << (shift * 8u64))
+    }
+    val
+}
+
+priv fn upd_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if (a.len != b.len) {
+        return false
+    }
+    for i in 0u64..a.len {
+        if (a[i] != b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn upd_slice_32(buf: [u8], off: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = buf[off + i]
+    }
+    out
+}
+
+priv fn upd_slice_64(buf: [u8], off: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        out[i] = buf[off + i]
+    }
+    out
+}
+
+priv fn upd_digest_32(data: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { UpdaterError } {
+    crypto.hmac.sha256(SDELTA_DIGEST_KEY, data) catch {
+        _ => fail UpdaterError.CryptoFailed
+    }
+}
+
+priv fn upd_hex_str(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0u64..bytes.len {
+        let b = bytes[i].to_u64()
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u64) & 0xfu64) & 127u8)
+        out.push_byte(std.enc.hex_digit_lower(b & 0xfu64) & 127u8)
+    }
+    out
+}
+
+priv fn upd_decode_key_32(raw: [u8]) -> [u8; 32] fails { UpdaterError } {
+    if (raw.len == 32) {
+        return upd_slice_32(raw, 0)
+    }
+    let text = std.text.from_utf8_lossy(raw).trim()
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.enc.hex_decode(text, mut out) catch {
+        _ => fail UpdaterError.BadKey
+    }
+    if (n != 32) {
+        fail UpdaterError.BadKey
+    }
+    out
+}
+
+priv fn upd_next_pow2(n: u64) -> u64 {
+    let p: u64 = 16
+    while (p < n) {
+        p = p * 2
+    }
+    p
+}
+
+priv fn upd_build_block_table(old_bin: [u8], block_size: u64) -> (Vec<u64>, Vec<u64>) {
+    let num_blocks = if (old_bin.len == 0) { 0u64 } else { (old_bin.len + block_size - 1) / block_size }
+    let cap = upd_next_pow2(num_blocks * 2 + 8)
+    let hashes: Vec<u64> = Vec.filled(cap, 0u64)
+    let slots: Vec<u64> = Vec.filled(cap, 0u64)
+    let mask = cap - 1
+    for idx in 0u64..num_blocks {
+        let start = idx * block_size
+        let end = std.num.min(start + block_size, old_bin.len)
+        let h = std.hash.fnv1a(old_bin[start..end])
+        let pos = h & mask
+        while (slots[pos] != 0) {
+            pos = (pos + 1) & mask
+        }
+        hashes[pos] = h
+        slots[pos] = idx + 1
+    }
+    (hashes, slots)
+}
+
+priv fn upd_find_matching_block(
+    old_bin: [u8],
+    chunk: [u8],
+    block_size: u64,
+    hashes: [u64],
+    slots: [u64],
+) -> Option<u64> {
+    if (slots.len == 0) {
+        return .None
+    }
+    let mask = slots.len - 1
+    let h = std.hash.fnv1a(chunk)
+    let pos = h & mask
+    let probes: u64 = 0
+    while (slots[pos] != 0 && probes < 32) {
+        if (hashes[pos] == h) {
+            let idx = slots[pos] - 1
+            let start = idx * block_size
+            let end = std.num.min(start + block_size, old_bin.len)
+            if (upd_bytes_eq(old_bin[start..end], chunk)) {
+                return .Some(idx)
+            }
+        }
+        pos = (pos + 1) & mask
+        probes = probes + 1
+    }
+    .None
+}
+
+priv fn upd_encode_delta_ops(old_bin: [u8], new_bin: [u8], block_size: u64) -> Vec<u8> {
+    let tbl = upd_build_block_table(old_bin, block_size)
+    let hashes = tbl.0
+    let slots = tbl.1
+    let op_count: u32 = 0
+    let body: Vec<u8> = []
+    let off: u64 = 0
+    while (off < new_bin.len) {
+        let end = std.num.min(off + block_size, new_bin.len)
+        let chunk = new_bin[off..end]
+        let found = upd_find_matching_block(old_bin, chunk, block_size, hashes.view_of(), slots.view_of())
+        if (found is .Some(idx)) {
+            body.push(SDELTA_OP_COPY)
+            upd_push_u32_le(mut body, idx.to_u32())
+            upd_push_u32_le(mut body, chunk.len.to_u32())
+        } else {
+            body.push(SDELTA_OP_LITERAL)
+            upd_push_u32_le(mut body, chunk.len.to_u32())
+            body.push_bytes(chunk)
+        }
+        op_count = op_count + 1
+        off = end
+    }
+    let out: Vec<u8> = []
+    upd_push_u32_le(mut out, op_count)
+    out.push_bytes(body.view_of())
+    out
+}
+
+priv fn upd_parse_header(sdelta: [u8]) -> (DeltaInfo, u64, u64) fails { UpdaterError } {
+    if (sdelta.len < SDELTA_HEADER_LEN + SDELTA_SIG_LEN) {
+        fail UpdaterError.Truncated
+    }
+    let magic = std.text.from_utf8_lossy(sdelta[0..8])
+    if (magic != SDELTA_MAGIC) {
+        fail UpdaterError.BadMagic
+    }
+    let from_len = upd_read_u32_le(sdelta, 8).to_u64()
+    let to_len = upd_read_u32_le(sdelta, 12).to_u64()
+    let new_size = upd_read_u64_le(sdelta, 16)
+    let block_size = upd_read_u64_le(sdelta, 24)
+    let old_dig = upd_slice_32(sdelta, 32)
+    let new_dig = upd_slice_32(sdelta, 64)
+    let comp_len = upd_read_u64_le(sdelta, 96)
+    let payload_off = SDELTA_HEADER_LEN + from_len + to_len
+    let sig_off = payload_off + comp_len
+    if (block_size == 0 || sig_off + SDELTA_SIG_LEN != sdelta.len) {
+        fail UpdaterError.Truncated
+    }
+    let from_ver = std.text.from_utf8_lossy(sdelta[SDELTA_HEADER_LEN..(SDELTA_HEADER_LEN + from_len)])
+    let to_ver = std.text.from_utf8_lossy(sdelta[(SDELTA_HEADER_LEN + from_len)..payload_off])
+    let info = DeltaInfo {
+        from_version: from_ver
+        to_version: to_ver
+        new_size: new_size
+        block_size: block_size
+        old_sha256: upd_hex_str(old_dig)
+        new_sha256: upd_hex_str(new_dig)
+        compressed_len: comp_len
+        signature_valid: false
+    }
+    (info, payload_off, sig_off)
+}
+
+priv fn upd_verify_ed25519(msg: [u8], sig_bytes: [u8; 64], pub_bytes: [u8; 32]) -> bool needs { crypto.Crypto } {
+    let pk = crypto.ed25519.PublicKey.new(pub_bytes)
+    let sig = crypto.ed25519.Signature.new(sig_bytes)
+    pk.verify(msg, sig)
+}
+
+priv fn upd_sign_ed25519(msg: [u8], seed: [u8; 32]) -> [u8; 64] needs { crypto.Crypto } fails { UpdaterError } {
+    let sk = crypto.ed25519.SecretKey.new(seed)
+    defer crypto.ed25519.SecretKey.wipe(move sk)
+    let sig = sk.sign(msg) catch {
+        _ => fail UpdaterError.CryptoFailed
+    }
+    sig.to_bytes()
+}
+
+priv fn upd_derive_pub(seed: [u8; 32]) -> [u8; 32] needs { crypto.Crypto } fails { UpdaterError } {
+    let sk = crypto.ed25519.SecretKey.new(seed)
+    defer crypto.ed25519.SecretKey.wipe(move sk)
+    let pk = sk.public_key() catch {
+        _ => fail UpdaterError.CryptoFailed
+    }
+    pk.to_bytes()
+}
+
+pub fn updater_create_delta_bytes(
+    old_bin: [u8],
+    new_bin: [u8],
+    from_ver: str,
+    to_ver: str,
+    seed: [u8; 32],
+) -> Vec<u8> needs { crypto.Crypto } fails { UpdaterError } {
+    let old_dig = upd_digest_32(old_bin)?
+    let new_dig = upd_digest_32(new_bin)?
+    let raw_stream = upd_encode_delta_ops(old_bin, new_bin, SDELTA_BLOCK_SIZE)
+    let compressed = std.compress.zstd.compress(raw_stream.view_of())
+    let fb = std.bytes.of_str(from_ver)
+    let tb = std.bytes.of_str(to_ver)
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(SDELTA_MAGIC).view_of())
+    upd_push_u32_le(mut out, fb.len().to_u32())
+    upd_push_u32_le(mut out, tb.len().to_u32())
+    upd_push_u64_le(mut out, new_bin.len)
+    upd_push_u64_le(mut out, SDELTA_BLOCK_SIZE)
+    out.push_bytes(old_dig[0..])
+    out.push_bytes(new_dig[0..])
+    upd_push_u64_le(mut out, compressed.len())
+    out.push_bytes(fb.view_of())
+    out.push_bytes(tb.view_of())
+    out.push_bytes(compressed.view_of())
+    let sig = upd_sign_ed25519(out.view_of(), seed)?
+    out.push_bytes(sig[0..])
+    out
+}
+
+pub fn updater_verify_delta_bytes(sdelta: [u8], pub_bytes: [u8; 32]) -> DeltaInfo needs { crypto.Crypto } fails { UpdaterError } {
+    let parsed = upd_parse_header(sdelta)?
+    let info = parsed.0
+    let sig_off = parsed.2
+    let sig = upd_slice_64(sdelta, sig_off)
+    if (!upd_verify_ed25519(sdelta[0..sig_off], sig, pub_bytes)) {
+        fail UpdaterError.BadSignature
+    }
+    info.signature_valid = true
+    info
+}
+
+priv fn upd_replay_stream(
+    old_bin: [u8],
+    stream: [u8],
+    block_size: u64,
+    expected_size: u64,
+) -> Vec<u8> fails { UpdaterError } {
+    if (stream.len < 4) {
+        fail UpdaterError.CorruptStream
+    }
+    let op_count = upd_read_u32_le(stream, 0).to_u64()
+    let pos: u64 = 4
+    let out: Vec<u8> = []
+    for _ in 0u64..op_count {
+        if (pos >= stream.len) {
+            fail UpdaterError.CorruptStream
+        }
+        let tag = stream[pos]
+        pos = pos + 1
+        if (tag == SDELTA_OP_COPY) {
+            if (pos + 8 > stream.len) {
+                fail UpdaterError.CorruptStream
+            }
+            let idx = upd_read_u32_le(stream, pos).to_u64()
+            let len = upd_read_u32_le(stream, pos + 4).to_u64()
+            pos = pos + 8
+            let src_start = idx * block_size
+            if (src_start + len > old_bin.len) {
+                fail UpdaterError.CorruptStream
+            }
+            out.push_bytes(old_bin[src_start..(src_start + len)])
+        } else if (tag == SDELTA_OP_LITERAL) {
+            if (pos + 4 > stream.len) {
+                fail UpdaterError.CorruptStream
+            }
+            let len = upd_read_u32_le(stream, pos).to_u64()
+            pos = pos + 4
+            if (pos + len > stream.len) {
+                fail UpdaterError.CorruptStream
+            }
+            out.push_bytes(stream[pos..(pos + len)])
+            pos = pos + len
+        } else {
+            fail UpdaterError.CorruptStream
+        }
+    }
+    if (pos != stream.len) {
+        fail UpdaterError.CorruptStream
+    }
+    if (out.len() != expected_size) {
+        fail UpdaterError.SizeMismatch
+    }
+    out
+}
+
+pub fn updater_apply_delta_bytes(
+    old_bin: [u8],
+    sdelta: [u8],
+    pub_bytes: [u8; 32],
+) -> Vec<u8> needs { crypto.Crypto } fails { UpdaterError } {
+    let parsed = upd_parse_header(sdelta)?
+    let info = parsed.0
+    let payload_off = parsed.1
+    let sig_off = parsed.2
+    let sig = upd_slice_64(sdelta, sig_off)
+    if (!upd_verify_ed25519(sdelta[0..sig_off], sig, pub_bytes)) {
+        fail UpdaterError.BadSignature
+    }
+    let old_dig = upd_digest_32(old_bin)?
+    if (!upd_bytes_eq(old_dig, sdelta[32..64])) {
+        fail UpdaterError.OldDigestMismatch
+    }
+    let max_out = std.num.min(info.new_size + (info.new_size / 8) + 65536, SDELTA_MAX_DECOMPRESSED)
+    let raw_stream = std.compress.zstd.decompress(sdelta[payload_off..sig_off], max_out) catch {
+        _ => fail UpdaterError.DecompressFailed
+    }
+    let reconstructed = upd_replay_stream(old_bin, raw_stream.view_of(), info.block_size, info.new_size)?
+    let new_dig = upd_digest_32(reconstructed.view_of())?
+    if (!upd_bytes_eq(new_dig, sdelta[64..96])) {
+        fail UpdaterError.NewDigestMismatch
+    }
+    reconstructed
+}
+
+priv fn upd_build_appcast_xml(m: UpdateManifest) -> str {
+    let out: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+    out.push("<rss version=\"2.0\" xmlns:sparkle=\"http://www.andymatuschak.org/xml-namespaces/sparkle\">\n")
+    out.push("  <channel>\n")
+    out.push("    <title>Specular</title>\n")
+    out.push("    <item>\n")
+    out.push("      <title>Specular ${m.version}</title>\n")
+    out.push("      <sparkle:version>${m.build}</sparkle:version>\n")
+    out.push("      <sparkle:shortVersionString>${m.version}</sparkle:shortVersionString>\n")
+    out.push("      <enclosure url=\"${m.dmg_url}\" length=\"${m.dmg_len}\" type=\"application/octet-stream\" sparkle:edSignature=\"${m.dmg_ed_signature}\" />\n")
+    out.push("      <sparkle:deltas>\n")
+    out.push("        <enclosure url=\"${m.delta_url}\" sparkle:deltaFrom=\"${m.delta_from_version}\" length=\"${m.delta_len}\" type=\"application/octet-stream\" sparkle:edSignature=\"${m.delta_ed_signature}\" />\n")
+    out.push("      </sparkle:deltas>\n")
+    out.push("    </item>\n")
+    out.push("  </channel>\n")
+    out.push("</rss>\n")
+    out
+}
+
+priv fn upd_read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { UpdaterError } {
+    std.sys.Fs.read(path) catch {
+        _ => fail UpdaterError.IoFailed
+    }
+}
+
+priv fn upd_write_file_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { UpdaterError } {
+    std.sys.Fs.write_atomic(path, data) catch {
+        _ => fail UpdaterError.IoFailed
+    }
+}
+
+priv fn upd_cmd_keygen(pub_path: str, sec_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, crypto.Crypto } {
+    let seed_vec = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => {
+            println_out("{\"ok\":false,\"error\":\"rng_failed\"}")
+            return 1
+        }
+    }
+    let seed = upd_slice_32(seed_vec.view_of(), 0)
+    let pub_res = try upd_derive_pub(seed)
+    let pub_bytes = match pub_res {
+        .Ok(p) => p
+        .Err(e) => {
+            println_out("{\"ok\":false,\"error\":\"${e.label()}\"}")
+            return 1
+        }
+    }
+    let pub_hex = upd_hex_str(pub_bytes)
+    let sec_hex = upd_hex_str(seed)
+    let w1 = try upd_write_file_bytes(pub_path, std.bytes.of_str("$pub_hex\n").view_of())
+    let w2 = try upd_write_file_bytes(sec_path, std.bytes.of_str("$sec_hex\n").view_of())
+    if (w1.is_err() || w2.is_err()) {
+        println_out("{\"ok\":false,\"error\":\"write_failed\"}")
+        return 1
+    }
+    println_out("{\"ok\":true,\"op\":\"updater\",\"sub\":\"keygen\",\"pub_path\":\"$pub_path\",\"sec_path\":\"$sec_path\",\"pub_hex\":\"$pub_hex\"}")
+    0
+}
+
+priv fn upd_cmd_delta_create(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, crypto.Crypto } {
+    if (av.len < 8) {
+        println_out("{\"ok\":false,\"error\":\"usage_delta_create\"}")
+        return 2
+    }
+    let old_b = upd_read_file_bytes(av[2]) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let new_b = upd_read_file_bytes(av[3]) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let sec_raw = upd_read_file_bytes(av[7]) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let seed = upd_decode_key_32(sec_raw.view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let sdelta = updater_create_delta_bytes(old_b.view_of(), new_b.view_of(), av[5], av[6], seed) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    upd_write_file_bytes(av[4], sdelta.view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    println_out("{\"ok\":true,\"op\":\"updater\",\"sub\":\"delta-create\",\"out\":\"${av[4]}\",\"bytes\":${sdelta.len()}}")
+    0
+}
+
+priv fn upd_cmd_delta_verify(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, crypto.Crypto } {
+    if (av.len < 4) {
+        println_out("{\"ok\":false,\"error\":\"usage_delta_verify\"}")
+        return 2
+    }
+    let sdelta = upd_read_file_bytes(av[2]) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let pub_raw = upd_read_file_bytes(av[3]) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let pub_b = upd_decode_key_32(pub_raw.view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let info = updater_verify_delta_bytes(sdelta.view_of(), pub_b) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    println_out("{\"ok\":true,\"op\":\"updater\",\"sub\":\"delta-verify\",\"delta\":${std.json.encode(info)}}")
+    0
+}
+
+priv fn upd_cmd_delta_apply(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, crypto.Crypto } {
+    if (av.len < 6) {
+        println_out("{\"ok\":false,\"error\":\"usage_delta_apply\"}")
+        return 2
+    }
+    let old_b = upd_read_file_bytes(av[2]) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let sdelta = upd_read_file_bytes(av[3]) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let pub_raw = upd_read_file_bytes(av[5]) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let pub_b = upd_decode_key_32(pub_raw.view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let out_b = updater_apply_delta_bytes(old_b.view_of(), sdelta.view_of(), pub_b) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    upd_write_file_bytes(av[4], out_b.view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    println_out("{\"ok\":true,\"op\":\"updater\",\"sub\":\"delta-apply\",\"out\":\"${av[4]}\",\"bytes\":${out_b.len()}}")
+    0
+}
+
+priv fn upd_cmd_appcast(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, crypto.Crypto } {
+    if (av.len < 9) {
+        println_out("{\"ok\":false,\"error\":\"usage_appcast\"}")
+        return 2
+    }
+    let dmg_b = upd_read_file_bytes(av[2]) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let sd_b = upd_read_file_bytes(av[3]) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let sec_raw = upd_read_file_bytes(av[8]) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let seed = upd_decode_key_32(sec_raw.view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let pub_b = upd_derive_pub(seed) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let info = upd_parse_header(sd_b.view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let dmg_sig = upd_sign_ed25519(dmg_b.view_of(), seed) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let sd_sig = upd_sign_ed25519(sd_b.view_of(), seed) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let base = av[6]
+    let dmg_name = specular_core.basename_from_path(av[2])
+    let sd_name = specular_core.basename_from_path(av[3])
+    let manifest = UpdateManifest {
+        schema_version: 1
+        app: "Specular"
+        version: av[4].clone()
+        build: av[5].clone()
+        digest_alg: "hmac-sha256-awslc"
+        dmg_url: "$base/$dmg_name"
+        dmg_len: dmg_b.len()
+        dmg_ed_signature: std.enc.base64_str(dmg_sig, std.enc.Base64.Standard)
+        delta_url: "$base/$sd_name"
+        delta_len: sd_b.len()
+        delta_from_version: info.0.from_version
+        delta_to_version: info.0.to_version
+        delta_ed_signature: std.enc.base64_str(sd_sig, std.enc.Base64.Standard)
+        release_pub_hex: upd_hex_str(pub_b)
+    }
+    let xml = upd_build_appcast_xml(manifest)
+    let out_xml = av[7]
+    let out_dir = std.path.parent(out_xml) ?? "."
+    let manifest_path = std.path.join(out_dir, "update-manifest.json")
+    upd_write_file_bytes(out_xml, std.bytes.of_str(xml).view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    upd_write_file_bytes(manifest_path, std.bytes.of_str(std.json.encode(manifest)).view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    println_out("{\"ok\":true,\"op\":\"updater\",\"sub\":\"appcast\",\"appcast\":\"$out_xml\",\"manifest\":\"$manifest_path\"}")
+    0
+}
+
+pub fn dispatch_updater_cli(av: [str], _data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, crypto.Crypto, NativeHost } {
+    if (av.len < 2) {
+        println_out("{\"ok\":false,\"error\":\"missing_updater_subcommand\"}")
+        return 2
+    }
+    let sub = av[1]
+    if (sub == "keygen" && av.len >= 4) {
+        return upd_cmd_keygen(av[2], av[3])
+    }
+    if (sub == "delta-create") {
+        return upd_cmd_delta_create(av)
+    }
+    if (sub == "delta-verify") {
+        return upd_cmd_delta_verify(av)
+    }
+    if (sub == "delta-apply") {
+        return upd_cmd_delta_apply(av)
+    }
+    if (sub == "appcast") {
+        return upd_cmd_appcast(av)
+    }
+    if (sub == "status") {
+        println_out("{\"ok\":true,\"op\":\"updater\",\"sub\":\"status\",\"format\":\"SPDLTA01\",\"crypto\":\"crypto.awslc+ed25519\",\"compression\":\"zstd\",\"block_size\":$SDELTA_BLOCK_SIZE,\"release_pub_hex\":\"$SPECULAR_RELEASE_ED25519_PUB_HEX\"}")
+        return 0
+    }
+    println_out("{\"ok\":false,\"error\":\"unknown_updater_subcommand:$sub\"}")
+    1
+}
+
+pub fn updater_self_test_json(_scratch_dir: str) -> (bool, str) needs { crypto.Crypto } {
+    let seed: [u8; 32] = [0x42u8; 32]
+    let pub_b = upd_derive_pub(seed) catch {
+        e => return (false, "{\"ok\":false,\"stage\":\"updater_derive_pub\",\"error\":\"${e.label()}\"}")
+    }
+    let old_bin: Vec<u8> = Vec.filled(8192, 0x41u8)
+    let new_bin = old_bin.clone()
+    new_bin[5000] = 0x5Au8
+    new_bin.push(0x99u8)
+    let sdelta = updater_create_delta_bytes(old_bin.view_of(), new_bin.view_of(), "3.0.0", "3.1.0", seed) catch {
+        e => return (false, "{\"ok\":false,\"stage\":\"updater_create_delta\",\"error\":\"${e.label()}\"}")
+    }
+    let applied = updater_apply_delta_bytes(old_bin.view_of(), sdelta.view_of(), pub_b) catch {
+        e => return (false, "{\"ok\":false,\"stage\":\"updater_apply_delta\",\"error\":\"${e.label()}\"}")
+    }
+    if (!upd_bytes_eq(applied.view_of(), new_bin.view_of())) {
+        return (false, "{\"ok\":false,\"stage\":\"updater_roundtrip_mismatch\"}")
+    }
+    let tampered = sdelta.clone()
+    tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 0x01u8
+    let reject_tamper = try updater_verify_delta_bytes(tampered.view_of(), pub_b)
+    if (reject_tamper.is_ok()) {
+        return (false, "{\"ok\":false,\"stage\":\"updater_tamper_accepted\"}")
+    }
+    (true, "{\"ok\":true,\"stage\":\"updater\",\"delta_bytes\":${sdelta.len()},\"tamper_rejected\":true}")
+}
