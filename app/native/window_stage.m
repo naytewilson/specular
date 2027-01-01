@@ -962,9 +962,117 @@ void SpecularSaveCurrentStageProfile(NSString *title, uint32_t topologyId, NSStr
     });
 }
 
+static NSString *SpecularDisplayUUIDForScreen(NSScreen *scr) {
+    if (!scr) {
+        return @"";
+    }
+    NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
+    CGDirectDisplayID did = num ? (CGDirectDisplayID)num.unsignedIntValue : kCGNullDirectDisplay;
+    if (did != kCGNullDirectDisplay) {
+        CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(did);
+        if (uuid) {
+            NSString *str = (__bridge_transfer NSString *)CFUUIDCreateString(kCFAllocatorDefault, uuid);
+            CFRelease(uuid);
+            if (str.length > 0) {
+                return str;
+            }
+        }
+        return [NSString stringWithFormat:@"display-%u", did];
+    }
+    return @"";
+}
+
+static NSDictionary *SpecularDisplayIdentityDict(NSScreen *scr) {
+    if (!scr) {
+        return @{};
+    }
+    NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
+    CGDirectDisplayID did = num ? (CGDirectDisplayID)num.unsignedIntValue : kCGNullDirectDisplay;
+    double scale = scr.backingScaleFactor > 0.0 ? scr.backingScaleFactor : 1.0;
+    size_t pixW = (did != kCGNullDirectDisplay) ? CGDisplayPixelsWide(did) : (size_t)llround(scr.frame.size.width * scale);
+    size_t pixH = (did != kCGNullDirectDisplay) ? CGDisplayPixelsHigh(did) : (size_t)llround(scr.frame.size.height * scale);
+    NSString *uuid = SpecularDisplayUUIDForScreen(scr);
+    return @{
+        @"uuid": uuid ?: @"",
+        @"display_id": @((uint32_t)did),
+        @"pixel_w": @((uint64_t)pixW),
+        @"pixel_h": @((uint64_t)pixH),
+        @"backing_scale": @(scale),
+        @"frame": @{
+            @"x": @(scr.frame.origin.x),
+            @"y": @(scr.frame.origin.y),
+            @"w": @(scr.frame.size.width),
+            @"h": @(scr.frame.size.height)
+        },
+        @"visible_frame": @{
+            @"x": @(scr.visibleFrame.origin.x),
+            @"y": @(scr.visibleFrame.origin.y),
+            @"w": @(scr.visibleFrame.size.width),
+            @"h": @(scr.visibleFrame.size.height)
+        }
+    };
+}
+
+static NSScreen *SpecularResolveScreenByUUID(NSString *uuid, BOOL *outRemapped) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (uuid.length > 0) {
+        for (NSScreen *scr in screens) {
+            if ([SpecularDisplayUUIDForScreen(scr) isEqualToString:uuid]) {
+                if (outRemapped) *outRemapped = NO;
+                return scr;
+            }
+        }
+    }
+    if (outRemapped) *outRemapped = (uuid.length > 0);
+    return [NSScreen mainScreen] ?: screens.firstObject;
+}
+
+static NSString *SpecularAXCopyWindowTitle(AXUIElementRef win) {
+    if (!win) {
+        return @"";
+    }
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(win, kAXTitleAttribute, &val) != kAXErrorSuccess || !val) {
+        if (val) CFRelease(val);
+        return @"";
+    }
+    NSString *out = @"";
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        out = [(__bridge NSString *)val copy];
+    }
+    CFRelease(val);
+    return out;
+}
+
+static void SpecularWriteRestoreJson(NSString *dataDir, NSString *filename, NSDictionary *payload) {
+    if (dataDir.length == 0 || filename.length == 0 || !payload) {
+        return;
+    }
+    NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:nil];
+    if (!json) {
+        return;
+    }
+    NSString *path = [dataDir stringByAppendingPathComponent:filename];
+    [json writeToFile:path options:NSDataWritingAtomic error:nil];
+}
+
+static NSArray<NSDictionary *> *SpecularDisplayIdentitiesArray(void) {
+    NSMutableArray<NSDictionary *> *arr = [NSMutableArray array];
+    for (NSScreen *scr in [NSScreen screens]) {
+        [arr addObject:SpecularDisplayIdentityDict(scr)];
+    }
+    return arr;
+}
+
 static void SpecularApplyProfileLayoutAcrossScreens(NSArray<NSString *> *bundleIds,
+                                                    NSDictionary<NSString *, NSString *> *windowHints,
+                                                    NSString *preferredDisplayUUID,
                                                     uint32_t topologyId,
-                                                    uint32_t materialId) {
+                                                    uint32_t materialId,
+                                                    NSString *dataDir,
+                                                    NSString *profileId,
+                                                    NSArray<NSString *> *missingAppsInput,
+                                                    NSArray<NSString *> *unavailableDocsInput) {
     if (!AXIsProcessTrusted() || bundleIds.count == 0) {
         return;
     }
@@ -972,39 +1080,121 @@ static void SpecularApplyProfileLayoutAcrossScreens(NSArray<NSString *> *bundleI
     if (screens.count == 0) {
         return;
     }
+    BOOL remappedPreferred = NO;
+    NSScreen *primaryTarget = SpecularResolveScreenByUUID(preferredDisplayUUID, &remappedPreferred);
+
     NSMutableArray<NSDictionary *> *targets = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *undoEntries = [NSMutableArray array];
+    NSMutableArray<NSString *> *restoredApps = [NSMutableArray array];
+    NSMutableArray<NSString *> *reusedWindows = [NSMutableArray array];
+    NSMutableArray<NSString *> *missingApps = [NSMutableArray arrayWithArray:(missingAppsInput ?: @[])];
+    NSMutableArray<NSString *> *unavailableDocs = [NSMutableArray arrayWithArray:(unavailableDocsInput ?: @[])];
+
     for (NSString *bid in bundleIds) {
         NSArray<NSRunningApplication *> *running = [NSRunningApplication runningApplicationsWithBundleIdentifier:bid];
         if (running.count == 0) {
+            if (![missingApps containsObject:bid]) {
+                [missingApps addObject:bid];
+            }
             continue;
         }
         pid_t pid = running.firstObject.processIdentifier;
-        AXUIElementRef win = SpecularAXCopyFocusedWindow(pid);
+        AXUIElementRef win = NULL;
+        NSString *hint = windowHints ? (windowHints[bid] ?: @"") : @"";
+
+        // Match existing open windows first so duplicate app instances/windows are never spawned.
+        if (hint.length > 0) {
+            AXUIElementRef appRef = AXUIElementCreateApplication(pid);
+            CFTypeRef winArr = NULL;
+            if (appRef && AXUIElementCopyAttributeValue(appRef, kAXWindowsAttribute, &winArr) == kAXErrorSuccess && winArr) {
+                if (CFGetTypeID(winArr) == CFArrayGetTypeID()) {
+                    for (id item in (__bridge NSArray *)winArr) {
+                        AXUIElementRef cand = (__bridge AXUIElementRef)item;
+                        NSString *title = SpecularAXCopyWindowTitle(cand);
+                        if (title.length > 0 && [title localizedCaseInsensitiveContainsString:hint]) {
+                            win = (AXUIElementRef)CFRetain(cand);
+                            [reusedWindows addObject:bid];
+                            break;
+                        }
+                    }
+                }
+                CFRelease(winArr);
+            }
+            if (appRef) CFRelease(appRef);
+        }
+        if (!win) {
+            win = SpecularAXCopyFocusedWindow(pid);
+            if (win) {
+                [reusedWindows addObject:bid];
+            }
+        }
         if (win) {
-            [targets addObject:@{@"pid": @(pid), @"win": (__bridge_transfer id)win}];
+            CGRect oldFrame = CGRectZero;
+            if (SpecularAXCopyFrame(win, &oldFrame)) {
+                [undoEntries addObject:@{
+                    @"bundle_id": bid,
+                    @"pid": @(pid),
+                    @"x": @(oldFrame.origin.x),
+                    @"y": @(oldFrame.origin.y),
+                    @"w": @(oldFrame.size.width),
+                    @"h": @(oldFrame.size.height)
+                }];
+            }
+            [targets addObject:@{@"pid": @(pid), @"bundle_id": bid, @"win": (__bridge_transfer id)win}];
+            [restoredApps addObject:bid];
+        } else if (![missingApps containsObject:bid]) {
+            [missingApps addObject:bid];
         }
     }
+
+    NSString *undoSnapshotId = [NSString stringWithFormat:@"undo-%llu", (unsigned long long)time(NULL)];
+    SpecularWriteRestoreJson(dataDir, @"last-restore-undo.json", @{
+        @"snapshot_id": undoSnapshotId,
+        @"profile_id": profileId ?: @"",
+        @"windows": undoEntries
+    });
+
     if (targets.count == 0) {
+        SpecularWriteRestoreJson(dataDir, @"last-restore-receipt.json", @{
+            @"profile_id": profileId ?: @"",
+            @"status": @"partial_empty",
+            @"restored": restoredApps,
+            @"reused_windows": reusedWindows,
+            @"missing_apps": missingApps,
+            @"unavailable_docs": unavailableDocs,
+            @"remapped_displays": @(remappedPreferred ? 1 : 0),
+            @"undo_snapshot_id": undoSnapshotId,
+            @"displays": SpecularDisplayIdentitiesArray()
+        });
         return;
     }
 
-    // Partition targets evenly across connected multi-DPI NSScreens
+    // Partition targets across connected multi-DPI NSScreens (preferred UUID first when present).
     NSUInteger screenCount = screens.count;
-    NSMutableArray<NSMutableArray<NSDictionary *> *> *buckets = [NSMutableArray arrayWithCapacity:screenCount];
-    for (NSUInteger s = 0; s < screenCount; s++) {
+    NSMutableArray<NSScreen *> *orderedScreens = [NSMutableArray arrayWithCapacity:screenCount];
+    if (primaryTarget) {
+        [orderedScreens addObject:primaryTarget];
+    }
+    for (NSScreen *scr in screens) {
+        if (![orderedScreens containsObject:scr]) {
+            [orderedScreens addObject:scr];
+        }
+    }
+    NSMutableArray<NSMutableArray<NSDictionary *> *> *buckets = [NSMutableArray arrayWithCapacity:orderedScreens.count];
+    for (NSUInteger s = 0; s < orderedScreens.count; s++) {
         [buckets addObject:[NSMutableArray array]];
     }
     for (NSUInteger i = 0; i < targets.count; i++) {
-        [buckets[i % screenCount] addObject:targets[i]];
+        [buckets[i % orderedScreens.count] addObject:targets[i]];
     }
 
     uint32_t topo = (topologyId <= 3) ? topologyId : 2;
-    for (NSUInteger s = 0; s < screenCount; s++) {
+    for (NSUInteger s = 0; s < orderedScreens.count; s++) {
         NSArray<NSDictionary *> *bucket = buckets[s];
         if (bucket.count == 0) {
             continue;
         }
-        CGRect stageRect = SpecularAXStageFromVisibleFrame(screens[s].visibleFrame);
+        CGRect stageRect = SpecularAXStageFromVisibleFrame(orderedScreens[s].visibleFrame);
         uint32_t count = (uint32_t)MIN(bucket.count, (NSUInteger)4);
         if (count == 1) {
             AXUIElementRef win = (__bridge AXUIElementRef)bucket[0][@"win"];
@@ -1043,6 +1233,19 @@ static void SpecularApplyProfileLayoutAcrossScreens(NSArray<NSString *> *bundleI
             SpecularFlashSeamOverlay(seamRect, materialId, kTileGutterPt, NO, NO);
         }
     }
+
+    NSString *status = (missingApps.count == 0 && unavailableDocs.count == 0) ? @"complete" : @"partial";
+    SpecularWriteRestoreJson(dataDir, @"last-restore-receipt.json", @{
+        @"profile_id": profileId ?: @"",
+        @"status": status,
+        @"restored": restoredApps,
+        @"reused_windows": reusedWindows,
+        @"missing_apps": missingApps,
+        @"unavailable_docs": unavailableDocs,
+        @"remapped_displays": @(remappedPreferred ? 1 : 0),
+        @"undo_snapshot_id": undoSnapshotId,
+        @"displays": SpecularDisplayIdentitiesArray()
+    });
 }
 
 void SpecularRestoreStageProfile(NSString *profileId, uint32_t materialId, NSString *dataDir) {
@@ -1098,7 +1301,11 @@ void SpecularRestoreStageProfile(NSString *profileId, uint32_t materialId, NSStr
             return;
         }
         uint32_t topo = [chosen[@"topology_id"] unsignedIntValue];
+        NSString *preferredDisplayUUID = [chosen[@"display_uuid"] isKindOfClass:[NSString class]] ? chosen[@"display_uuid"] : @"";
         NSMutableArray<NSString *> *bundleIds = [NSMutableArray array];
+        NSMutableDictionary<NSString *, NSString *> *windowHints = [NSMutableDictionary dictionary];
+        NSMutableArray<NSString *> *unavailableDocs = [NSMutableArray array];
+        NSFileManager *fm = [NSFileManager defaultManager];
         NSArray *cols = chosen[@"columns"];
         if ([cols isKindOfClass:[NSArray class]]) {
             for (NSDictionary *col in cols) {
@@ -1111,6 +1318,13 @@ void SpecularRestoreStageProfile(NSString *profileId, uint32_t materialId, NSStr
                     if ([bid isKindOfClass:[NSString class]] && bid.length > 0 && ![bundleIds containsObject:bid]) {
                         [bundleIds addObject:bid];
                     }
+                    NSString *hint = pane[@"window_hint"];
+                    if ([bid isKindOfClass:[NSString class]] && [hint isKindOfClass:[NSString class]] && hint.length > 0) {
+                        windowHints[bid] = hint;
+                        if ([hint hasPrefix:@"/"] && ![fm fileExistsAtPath:hint]) {
+                            [unavailableDocs addObject:hint];
+                        }
+                    }
                 }
             }
         }
@@ -1120,6 +1334,7 @@ void SpecularRestoreStageProfile(NSString *profileId, uint32_t materialId, NSStr
 
         dispatch_async(dispatch_get_main_queue(), ^{
             NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+            NSMutableArray<NSString *> *missingApps = [NSMutableArray array];
             BOOL launchedAny = NO;
             for (NSString *bid in bundleIds) {
                 if ([NSRunningApplication runningApplicationsWithBundleIdentifier:bid].count == 0) {
@@ -1129,6 +1344,8 @@ void SpecularRestoreStageProfile(NSString *profileId, uint32_t materialId, NSStr
                         cfg.activates = NO;
                         [ws openApplicationAtURL:appURL configuration:cfg completionHandler:nil];
                         launchedAny = YES;
+                    } else {
+                        [missingApps addObject:bid];
                     }
                 }
             }
@@ -1136,10 +1353,10 @@ void SpecularRestoreStageProfile(NSString *profileId, uint32_t materialId, NSStr
             if (delayMs > 0) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayMs * NSEC_PER_MSEC)),
                                dispatch_get_main_queue(), ^{
-                    SpecularApplyProfileLayoutAcrossScreens(bundleIds, topo, materialId);
+                    SpecularApplyProfileLayoutAcrossScreens(bundleIds, windowHints, preferredDisplayUUID, topo, materialId, dirCopy, targetId, missingApps, unavailableDocs);
                 });
             } else {
-                SpecularApplyProfileLayoutAcrossScreens(bundleIds, topo, materialId);
+                SpecularApplyProfileLayoutAcrossScreens(bundleIds, windowHints, preferredDisplayUUID, topo, materialId, dirCopy, targetId, missingApps, unavailableDocs);
             }
         });
     });

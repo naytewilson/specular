@@ -1,0 +1,123 @@
+namespace specular_core
+
+test "g01_all_seven_flux_kinds_and_compatible_actions" {
+    for id in 0u32..7u32 {
+        let kind = flux_kind_from_id(id)
+        assert(flux_kind_to_id(kind) == id)
+        assert(!flux_kind_label(kind).is_empty())
+
+        let obj = flux_object_new(
+            "obj-${id}",
+            kind,
+            "Sample",
+            "file:///tmp/sample",
+            "application/octet-stream",
+            "sha256:aaa",
+            1000,
+            2048,
+        )
+        assert(obj.schema_version == FLUX_SCHEMA_VERSION)
+        let actions = flux_compatible_actions(obj)
+        assert(!actions.is_empty())
+        for i in 0u64..actions.len() {
+            assert(actions[i].target_kind == kind)
+            assert(!actions[i].id.is_empty())
+        }
+    }
+}
+
+test "g01_stale_source_and_duplicate_transform_guards" {
+    let doc = flux_object_new(
+        "doc-42",
+        .Document,
+        "Tax Form",
+        "file:///Users/test/tax.pdf",
+        "application/pdf",
+        "sha256:1111",
+        1700000000,
+        4096,
+    )
+    let live_same = FluxSourceRevision {
+        content_hash: "sha256:1111"
+        mtime_sec: 1700000000
+        byte_size: 4096
+        generation: 1
+    }
+    let live_stale_hash = FluxSourceRevision {
+        content_hash: "sha256:9999"
+        mtime_sec: 1700000000
+        byte_size: 4096
+        generation: 1
+    }
+    let live_stale_mtime = FluxSourceRevision {
+        content_hash: "sha256:1111"
+        mtime_sec: 1700000099
+        byte_size: 4096
+        generation: 1
+    }
+
+    let empty_seen: [str] = []
+    let r1 = flux_validate_transform(doc, "pdf.burn_pii", live_same, empty_seen)
+    assert(r1.0 == .Ready)
+    assert(!r1.1.is_empty())
+
+    // Stale hash or mtime blocks execution until revalidated.
+    let r_hash = flux_validate_transform(doc, "pdf.burn_pii", live_stale_hash, empty_seen)
+    assert(r_hash.0 == .StaleSource)
+    let r_mtime = flux_validate_transform(doc, "pdf.burn_pii", live_stale_mtime, empty_seen)
+    assert(r_mtime.0 == .StaleSource)
+
+    // Duplicate idempotency key prevents duplicate re-transform.
+    let seen: [str] = [r1.1]
+    let r_dup = flux_validate_transform(doc, "pdf.burn_pii", live_same, seen)
+    assert(r_dup.0 == .DuplicateSkipped)
+
+    // Incompatible action for Document is rejected cleanly.
+    let r_bad = flux_validate_transform(doc, "img.strip_exif", live_same, empty_seen)
+    assert(r_bad.0 == .IncompatibleAction)
+}
+
+test "g01_provenance_chain_preserved_across_derivation" {
+    let root = flux_object_new(
+        "src-1",
+        .Image,
+        "Scan",
+        "file:///Users/test/scan.png",
+        "image/png",
+        "sha256:a0",
+        100,
+        5000,
+    )
+    let ocr = flux_derive_object(
+        root,
+        "ocr-2",
+        .Text,
+        "img.ocr",
+        "memory://ocr-2",
+        "sha256:b1",
+        101,
+        1200,
+        1700000101,
+    )
+    assert(ocr.revision.generation == 2)
+    assert(ocr.provenance.len() == 1)
+    assert(ocr.provenance[0].action_id == "img.ocr")
+    assert(ocr.provenance[0].input_object_id == "src-1")
+
+    let summary = flux_derive_object(
+        ocr,
+        "sum-3",
+        .Text,
+        "text.summarize",
+        "memory://sum-3",
+        "sha256:c2",
+        102,
+        400,
+        1700000102,
+    )
+    assert(summary.revision.generation == 3)
+    assert(summary.provenance.len() == 2)
+    assert(summary.provenance[0].input_object_id == "src-1")
+    assert(summary.provenance[1].input_object_id == "ocr-2")
+    assert(summary.provenance[1].action_id == "text.summarize")
+}

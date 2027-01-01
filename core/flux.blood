@@ -1,0 +1,267 @@
+namespace specular_core
+
+// Versioned FluxObject model across 7 payload kinds with revision-checked transforms,
+// provenance tracking, idempotency keys, and compatibility queries.
+pub const FLUX_SCHEMA_VERSION: u32 = 1
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FluxKind {
+    Document
+    Image
+    Url
+    Text
+    Model
+    Window
+    Collection
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FluxTransformStatus {
+    Ready
+    StaleSource
+    DuplicateSkipped
+    IncompatibleAction
+    MissingObject
+}
+
+@derive(std.Json)
+pub struct FluxSourceRevision {
+    pub content_hash: str
+    pub mtime_sec: u64
+    pub byte_size: u64
+    pub generation: u64
+}
+
+@derive(std.Json)
+pub struct FluxProvenanceStep {
+    pub action_id: str
+    pub input_object_id: str
+    pub input_generation: u64
+    pub timestamp_sec: u64
+}
+
+@derive(std.Json)
+pub struct FluxActionSpec {
+    pub id: str
+    pub label: str
+    pub target_kind: FluxKind
+    pub mutates_source: bool
+    pub requires_fresh: bool
+}
+
+@derive(std.Json)
+pub struct FluxObject {
+    pub schema_version: u32
+    pub object_id: str
+    pub kind: FluxKind
+    pub title: str
+    pub uri: str
+    pub mime_type: str
+    pub revision: FluxSourceRevision
+    pub provenance: Vec<FluxProvenanceStep>
+    pub child_ids: Vec<str>
+}
+
+pub fn flux_kind_to_id(kind: FluxKind) -> u32 {
+    match (kind) {
+        .Document => 0
+        .Image => 1
+        .Url => 2
+        .Text => 3
+        .Model => 4
+        .Window => 5
+        .Collection => 6
+    }
+}
+
+pub fn flux_kind_from_id(id: u32) -> FluxKind {
+    match (id) {
+        1 => .Image
+        2 => .Url
+        3 => .Text
+        4 => .Model
+        5 => .Window
+        6 => .Collection
+        _ => .Document
+    }
+}
+
+pub fn flux_kind_label(kind: FluxKind) -> str {
+    match (kind) {
+        .Document => "document"
+        .Image => "image"
+        .Url => "url"
+        .Text => "text"
+        .Model => "model"
+        .Window => "window"
+        .Collection => "collection"
+    }
+}
+
+pub fn flux_object_new(
+    object_id: str,
+    kind: FluxKind,
+    title: str,
+    uri: str,
+    mime_type: str,
+    content_hash: str,
+    mtime_sec: u64,
+    byte_size: u64,
+) -> FluxObject {
+    let prov: Vec<FluxProvenanceStep> = []
+    let children: Vec<str> = []
+    FluxObject {
+        schema_version: FLUX_SCHEMA_VERSION
+        object_id: object_id.clone()
+        kind: kind
+        title: title.clone()
+        uri: uri.clone()
+        mime_type: mime_type.clone()
+        revision: FluxSourceRevision {
+            content_hash: content_hash.clone()
+            mtime_sec: mtime_sec
+            byte_size: byte_size
+            generation: 1
+        }
+        provenance: move prov
+        child_ids: move children
+    }
+}
+
+pub fn flux_revision_matches(expected: FluxSourceRevision, live: FluxSourceRevision) -> bool {
+    expected.content_hash == live.content_hash &&
+        expected.mtime_sec == live.mtime_sec &&
+        expected.byte_size == live.byte_size
+}
+
+pub fn flux_dedup_key(object_id: str, action_id: str, rev: FluxSourceRevision) -> str {
+    "${object_id}:${action_id}:${rev.content_hash}:${rev.generation}"
+}
+
+pub fn flux_compatible_actions(obj: FluxObject) -> Vec<FluxActionSpec> {
+    let out: Vec<FluxActionSpec> = []
+    match (obj.kind) {
+        .Document => {
+            out.push(FluxActionSpec { id: "pdf.extract_text", label: "Extract Text", target_kind: .Document, mutates_source: false, requires_fresh: true })
+            out.push(FluxActionSpec { id: "pdf.burn_pii", label: "Redact PII", target_kind: .Document, mutates_source: false, requires_fresh: true })
+            out.push(FluxActionSpec { id: "pdf.encrypt", label: "Encrypt Vault", target_kind: .Document, mutates_source: false, requires_fresh: true })
+            out.push(FluxActionSpec { id: "stash.pin", label: "Pin to Stash", target_kind: .Document, mutates_source: false, requires_fresh: false })
+        }
+        .Image => {
+            out.push(FluxActionSpec { id: "img.ocr", label: "Recognize Text", target_kind: .Image, mutates_source: false, requires_fresh: true })
+            out.push(FluxActionSpec { id: "img.convert_heic", label: "Convert Image", target_kind: .Image, mutates_source: false, requires_fresh: true })
+            out.push(FluxActionSpec { id: "img.strip_exif", label: "Strip Metadata", target_kind: .Image, mutates_source: false, requires_fresh: true })
+            out.push(FluxActionSpec { id: "stash.pin", label: "Pin to Stash", target_kind: .Image, mutates_source: false, requires_fresh: false })
+        }
+        .Url => {
+            out.push(FluxActionSpec { id: "url.clean", label: "Strip Tracking", target_kind: .Url, mutates_source: false, requires_fresh: false })
+            out.push(FluxActionSpec { id: "url.open", label: "Open Link", target_kind: .Url, mutates_source: false, requires_fresh: false })
+            out.push(FluxActionSpec { id: "stash.pin", label: "Pin to Stash", target_kind: .Url, mutates_source: false, requires_fresh: false })
+        }
+        .Text => {
+            out.push(FluxActionSpec { id: "text.summarize", label: "Summarize", target_kind: .Text, mutates_source: false, requires_fresh: true })
+            out.push(FluxActionSpec { id: "text.copy", label: "Copy Text", target_kind: .Text, mutates_source: false, requires_fresh: false })
+            out.push(FluxActionSpec { id: "stash.pin", label: "Pin to Stash", target_kind: .Text, mutates_source: false, requires_fresh: false })
+        }
+        .Model => {
+            out.push(FluxActionSpec { id: "model.xray", label: "Inspect Metadata", target_kind: .Model, mutates_source: false, requires_fresh: true })
+            out.push(FluxActionSpec { id: "model.estimate_ram", label: "Estimate RAM", target_kind: .Model, mutates_source: false, requires_fresh: true })
+            out.push(FluxActionSpec { id: "stash.pin", label: "Pin to Stash", target_kind: .Model, mutates_source: false, requires_fresh: false })
+        }
+        .Window => {
+            out.push(FluxActionSpec { id: "window.tile", label: "Tile Window", target_kind: .Window, mutates_source: false, requires_fresh: false })
+            out.push(FluxActionSpec { id: "window.snap_group", label: "Snap to Group", target_kind: .Window, mutates_source: false, requires_fresh: false })
+            out.push(FluxActionSpec { id: "window.focus", label: "Focus Window", target_kind: .Window, mutates_source: false, requires_fresh: false })
+        }
+        .Collection => {
+            out.push(FluxActionSpec { id: "collection.batch_export", label: "Batch Export", target_kind: .Collection, mutates_source: false, requires_fresh: true })
+            out.push(FluxActionSpec { id: "collection.flatten", label: "Flatten Collection", target_kind: .Collection, mutates_source: false, requires_fresh: true })
+            out.push(FluxActionSpec { id: "stash.pin", label: "Pin Collection", target_kind: .Collection, mutates_source: false, requires_fresh: false })
+        }
+    }
+    out
+}
+
+priv fn find_action_spec(actions: [FluxActionSpec], action_id: str) -> Option<u64> {
+    for i in 0u64..actions.len {
+        if (actions[i].id == action_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Validates action compatibility, source freshness (stale-file check), and duplicate re-transforms.
+// Returns (status, idempotency_key).
+pub fn flux_validate_transform(
+    obj: FluxObject,
+    action_id: str,
+    live_rev: FluxSourceRevision,
+    seen_keys: [str],
+) -> (FluxTransformStatus, str) {
+    if (obj.object_id.is_empty()) {
+        return (.MissingObject, "")
+    }
+    let actions = flux_compatible_actions(obj)
+    let aidx = match (find_action_spec(actions.view_of(), action_id)) {
+        .Some(i) => i
+        .None => return (.IncompatibleAction, "")
+    }
+    if (actions[aidx].requires_fresh && !flux_revision_matches(obj.revision, live_rev)) {
+        return (.StaleSource, "")
+    }
+    let key = flux_dedup_key(obj.object_id, action_id, obj.revision)
+    for i in 0u64..seen_keys.len {
+        if (seen_keys[i] == key) {
+            return (.DuplicateSkipped, move key)
+        }
+    }
+    (.Ready, move key)
+}
+
+// Derives a new FluxObject from a parent while preserving the full provenance chain
+// and incrementing the revision generation.
+pub fn flux_derive_object(
+    parent: FluxObject,
+    new_object_id: str,
+    new_kind: FluxKind,
+    action_id: str,
+    new_uri: str,
+    new_content_hash: str,
+    new_mtime_sec: u64,
+    new_byte_size: u64,
+    timestamp_sec: u64,
+) -> FluxObject {
+    let prov: Vec<FluxProvenanceStep> = []
+    for i in 0u64..parent.provenance.len() {
+        prov.push(FluxProvenanceStep {
+            action_id: parent.provenance[i].action_id.clone()
+            input_object_id: parent.provenance[i].input_object_id.clone()
+            input_generation: parent.provenance[i].input_generation
+            timestamp_sec: parent.provenance[i].timestamp_sec
+        })
+    }
+    prov.push(FluxProvenanceStep {
+        action_id: action_id.clone()
+        input_object_id: parent.object_id.clone()
+        input_generation: parent.revision.generation
+        timestamp_sec: timestamp_sec
+    })
+    let children: Vec<str> = []
+    FluxObject {
+        schema_version: FLUX_SCHEMA_VERSION
+        object_id: new_object_id.clone()
+        kind: new_kind
+        title: parent.title.clone()
+        uri: new_uri.clone()
+        mime_type: parent.mime_type.clone()
+        revision: FluxSourceRevision {
+            content_hash: new_content_hash.clone()
+            mtime_sec: new_mtime_sec
+            byte_size: new_byte_size
+            generation: parent.revision.generation + 1
+        }
+        provenance: move prov
+        child_ids: move children
+    }
+}

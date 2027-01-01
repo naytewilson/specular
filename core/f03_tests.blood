@@ -1,0 +1,37 @@
+namespace specular_core
+
+test "f03_frame_telemetry_respects_actual_refresh_rate" {
+    let d120: [f64] = [8.1, 8.2, 8.3, 8.3, 8.4, 8.2, 8.3, 8.3, 9.5, 11.0]
+    let s120 = summarize_frame_deltas(d120, 120.0)
+    assert(s120.sample_count == 10)
+    assert(std.f64.abs(s120.budget_ms - 8.333333) < 0.01)
+    assert(s120.miss_count == 3) // 8.4, 9.5, 11.0 exceed 8.333+0.05 ms budget
+    assert(s120.p50_ms >= 8.2 && s120.p50_ms <= 8.4)
+    assert(s120.p99_ms >= 9.5)
+
+    // Same 11.0 ms worst frame passes cleanly on a 60 Hz display (16.67 ms budget).
+    let s60 = summarize_frame_deltas(d120, 60.0)
+    assert(std.f64.abs(s60.budget_ms - 16.666667) < 0.01)
+    assert(s60.miss_count == 0)
+}
+
+test "f03_reduce_motion_snaps_immediately_with_zero_steps" {
+    let o = oscillator_hud(0.0)
+    o.target = 250.0
+    let active = oscillator_step_accessible(mut o, 0.016, true)
+    assert(!active)
+    assert(o.x == 250.0 && o.v == 0.0)
+}
+
+test "f03_wcag_contrast_handles_arbitrary_backgrounds" {
+    let black_bg: u32 = 0x000000FFu32
+    let white_bg: u32 = 0xFFFFFFFFu32
+    let mid_gray: u32 = 0x777777FFu32
+    assert(wcag_contrast_ratio(white_bg, black_bg) > 20.0)
+    assert(accessible_ink_for_background(black_bg, false) == 0xF8FAFCFFu32)
+    assert(accessible_ink_for_background(white_bg, false) == 0x0F172AFFu32)
+    assert(accessible_ink_for_background(black_bg, true) == 0xFFFFFFFFu32)
+    assert(accessible_ink_for_background(white_bg, true) == 0x000000FFu32)
+    let ink = accessible_ink_for_background(mid_gray, true)
+    assert(wcag_contrast_ratio(ink, mid_gray) >= 4.5)
+}
