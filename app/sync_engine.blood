@@ -1,0 +1,788 @@
+namespace specular
+
+// S5-04: Zero-knowledge encrypted CRDT sync engine (.specsync) for Continuum & Echo.
+//
+// - Key derivation: crypto.argon2.hash (Argon2id, 16B salt) OR 0600 32-byte keyfile.
+// - Envelope cipher: crypto.aes_gcm.Key (12B random nonce, AAD = "specular-sync-v1|<device_id>|<epoch>").
+// - Privacy filter: strictly strips Sensitive, Excluded, and Credential records before sealing AND after merge.
+// - CRDT merge: deterministic (lamport_clock, device_id) ordering where tombstones strictly dominate upserts.
+// - Transports: folder/iCloud Drive (.specsync file) and loopback/LAN HTTP (pkg/http + tls.Disabled, ciphertext only).
+// - Zero std.crypto, zero crypto.Unaudited, zero tls.Unaudited, zero Python.
+
+pub const SPECSYNC_MAGIC: str = "SPECSYNC1"
+pub const SPECSYNC_FILE: str = "sync.specsync"
+
+@derive(Copy)
+pub enum SyncError {
+    BadMagic
+    BadAad
+    BadNonce
+    BadKey
+    AuthFailed
+    DecodeFailed
+    CryptoFailed
+    IoFailed
+    NetFailed
+}
+
+pub fn SyncError.label(e: SyncError) -> str {
+    match e {
+        .BadMagic => "bad_magic"
+        .BadAad => "bad_aad"
+        .BadNonce => "bad_nonce"
+        .BadKey => "bad_key"
+        .AuthFailed => "auth_failed"
+        .DecodeFailed => "decode_failed"
+        .CryptoFailed => "crypto_failed"
+        .IoFailed => "io_failed"
+        .NetFailed => "net_failed"
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SyncTombstone {
+    pub entity_id: str
+    pub kind: str
+    pub lamport: u64
+    pub device_id: str
+    pub deleted_ms: u64
+}
+
+@derive(std.Json)
+pub struct SyncPayload {
+    pub schema_version: u32
+    pub device_id: str
+    pub lamport_clock: u64
+    pub continuum: ContinuumStore
+    pub echo: EchoPersistedStore
+    pub tombstones: Vec<SyncTombstone>
+    pub revoked_sources: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SyncEnvelope {
+    pub magic: str
+    pub epoch: u64
+    pub device_id: str
+    pub nonce_hex: str
+    pub aad: str
+    pub kdf: str
+    pub salt_hex: str
+    pub ciphertext_b64: str
+}
+
+priv fn sync_hex_str(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0u64..bytes.len {
+        let b = bytes[i].to_u64()
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u64) & 0xfu64) & 127u8)
+        out.push_byte(std.enc.hex_digit_lower(b & 0xfu64) & 127u8)
+    }
+    out
+}
+
+priv fn sync_slice_32(buf: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = buf[i]
+    }
+    out
+}
+
+priv fn sync_slice_12(buf: [u8]) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0u64..12u64 {
+        out[i] = buf[i]
+    }
+    out
+}
+
+priv fn sync_decode_key_32(raw: [u8]) -> [u8; 32] fails { SyncError } {
+    if (raw.len == 32) {
+        return sync_slice_32(raw)
+    }
+    let text = std.text.from_utf8_lossy(raw).trim()
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.enc.hex_decode(text, mut out) catch {
+        _ => fail SyncError.BadKey
+    }
+    if (n != 32) {
+        fail SyncError.BadKey
+    }
+    out
+}
+
+priv fn sync_aad_for(device_id: str, epoch: u64) -> str {
+    "specular-sync-v1|$device_id|$epoch"
+}
+
+pub fn derive_sync_key_argon2(passphrase: [u8], salt: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { SyncError } {
+    if (salt.len < 16) {
+        fail SyncError.BadKey
+    }
+    let params = crypto.argon2.Params {
+        variant: .Argon2id
+        mem_kib: 16384
+        iterations: 2
+        parallelism: 1
+    }
+    let dk = crypto.argon2.hash(passphrase, salt, params, 32) catch {
+        _ => fail SyncError.CryptoFailed
+    }
+    sync_slice_32(dk.view_of())
+}
+
+priv fn sync_is_privacy_blocked(tier: specular_core.MemoryPrivacyTier) -> bool {
+    match tier {
+        .Sensitive => true
+        .Excluded => true
+        _ => false
+    }
+}
+
+priv fn sync_str_contains(list: [str], needle: str) -> bool {
+    for i in 0u64..list.len {
+        if (list[i] == needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sync_matches_revoked(revoked: [str], candidate: str) -> bool {
+    for i in 0u64..revoked.len {
+        if (!revoked[i].is_empty() && candidate.contains(revoked[i])) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sync_draft_has_credential(wf: specular_core.EchoDraftWorkflow) -> bool {
+    for i in 0u64..wf.steps.len() {
+        let ptag = wf.steps[i].permission_tag
+        let aid = wf.steps[i].action_id
+        if (ptag == "keychain" || specular_core.policy_is_credential_path(aid, 0o644)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn strip_sync_payload(p: SyncPayload) -> SyncPayload {
+    let clean_receipts: Vec<specular_core.EchoActionReceipt> = []
+    for i in 0u64..p.echo.receipts.len() {
+        let r = p.echo.receipts[i].clone()
+        let blocked = sync_is_privacy_blocked(r.privacy_class)
+            || r.permission_tag == "keychain"
+            || specular_core.policy_is_credential_path(r.target_path, 0o644)
+            || sync_matches_revoked(p.revoked_sources.view_of(), r.target_path)
+        if (!blocked) {
+            clean_receipts.push(move r)
+        }
+    }
+    let clean_drafts: Vec<specular_core.EchoDraftWorkflow> = []
+    for i in 0u64..p.echo.drafts.len() {
+        let d = p.echo.drafts[i].clone()
+        if (!sync_draft_has_credential(d)) {
+            clean_drafts.push(move d)
+        }
+    }
+    let clean_clips: Vec<specular_core.EchoClipItem> = []
+    for i in 0u64..p.echo.clipboard.items.len() {
+        let c = p.echo.clipboard.items[i].clone()
+        if (!sync_is_privacy_blocked(c.privacy_class)) {
+            clean_clips.push(move c)
+        }
+    }
+    let clean_clip_store = specular_core.EchoClipboardStore {
+        items: move clean_clips
+        cap: p.echo.clipboard.cap
+        denied_count: p.echo.clipboard.denied_count
+    }
+    let clean_echo = EchoPersistedStore {
+        schema_version: p.echo.schema_version
+        keystroke_recording: false
+        receipts: move clean_receipts
+        drafts: move clean_drafts
+        clipboard: move clean_clip_store
+        denied_retention_count: p.echo.denied_retention_count
+    }
+    SyncPayload {
+        schema_version: p.schema_version
+        device_id: p.device_id.clone()
+        lamport_clock: p.lamport_clock
+        continuum: p.continuum.clone()
+        echo: move clean_echo
+        tombstones: p.tombstones.clone()
+        revoked_sources: p.revoked_sources.clone()
+    }
+}
+
+pub fn seal_sync_envelope(
+    payload: SyncPayload,
+    key32: [u8; 32],
+    nonce12: [u8; 12],
+    epoch: u64,
+    kdf: str,
+    salt_hex: str,
+) -> SyncEnvelope needs { crypto.Crypto } fails { SyncError } {
+    let clean = strip_sync_payload(payload)
+    let aad_str = sync_aad_for(clean.device_id, epoch)
+    let plain = std.bytes.of_str(std.json.encode(clean))
+    let key = crypto.aes_gcm.Key.from_bytes(key32) catch {
+        _ => fail SyncError.BadKey
+    }
+    defer crypto.aes_gcm.Key.wipe(move key)
+    let nonce = crypto.aes_gcm.Nonce.new(nonce12)
+    let sealed = key.seal(nonce, std.bytes.of_str(aad_str).view_of(), plain.view_of()) catch {
+        _ => fail SyncError.CryptoFailed
+    }
+    SyncEnvelope {
+        magic: SPECSYNC_MAGIC
+        epoch: epoch
+        device_id: clean.device_id
+        nonce_hex: sync_hex_str(nonce12)
+        aad: aad_str
+        kdf: kdf.clone()
+        salt_hex: salt_hex.clone()
+        ciphertext_b64: std.enc.base64_str(sealed.view_of(), std.enc.Base64.Standard)
+    }
+}
+
+pub fn open_sync_envelope(env: SyncEnvelope, key32: [u8; 32]) -> SyncPayload needs { crypto.Crypto } fails { SyncError } {
+    if (env.magic != SPECSYNC_MAGIC) {
+        fail SyncError.BadMagic
+    }
+    let expected_aad = sync_aad_for(env.device_id, env.epoch)
+    if (env.aad != expected_aad) {
+        fail SyncError.BadAad
+    }
+    let nonce_buf: [u8; 12] = [0u8; 12]
+    let nlen = std.enc.hex_decode(env.nonce_hex, mut nonce_buf) catch {
+        _ => fail SyncError.BadNonce
+    }
+    if (nlen != 12) {
+        fail SyncError.BadNonce
+    }
+    let sealed = std.enc.base64_decode_vec(std.bytes.of_str(env.ciphertext_b64).view_of(), std.enc.Base64.Standard) catch {
+        _ => fail SyncError.DecodeFailed
+    }
+    let key = crypto.aes_gcm.Key.from_bytes(key32) catch {
+        _ => fail SyncError.BadKey
+    }
+    defer crypto.aes_gcm.Key.wipe(move key)
+    let nonce = crypto.aes_gcm.Nonce.new(nonce_buf)
+    let plain = key.open(nonce, std.bytes.of_str(env.aad).view_of(), sealed.view_of()) catch {
+        _ => fail SyncError.AuthFailed
+    }
+    let text = std.text.from_utf8_lossy(plain.view_of())
+    let decoded = std.json.decode<SyncPayload>(text) catch {
+        _ => fail SyncError.DecodeFailed
+    }
+    decoded
+}
+
+priv fn sync_has_tombstone(tombs: [SyncTombstone], kind: str, entity_id: str) -> bool {
+    for i in 0u64..tombs.len {
+        if (tombs[i].kind == kind && tombs[i].entity_id == entity_id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sync_clock_gt(la: u64, da: str, lb: u64, db: str) -> bool {
+    if (la != lb) {
+        return la > lb
+    }
+    da > db
+}
+
+priv fn sync_merge_tombstones(a: [SyncTombstone], b: [SyncTombstone]) -> Vec<SyncTombstone> {
+    let out: Vec<SyncTombstone> = []
+    for i in 0u64..a.len {
+        out.push(a[i].clone())
+    }
+    for i in 0u64..b.len {
+        let cand = b[i].clone()
+        let replaced = false
+        for j in 0u64..out.len() {
+            if (out[j].kind == cand.kind && out[j].entity_id == cand.entity_id) {
+                if (sync_clock_gt(cand.lamport, cand.device_id, out[j].lamport, out[j].device_id)) {
+                    out[j] = cand.clone()
+                }
+                replaced = true
+            }
+        }
+        if (!replaced) {
+            out.push(move cand)
+        }
+    }
+    out
+}
+
+priv fn sync_merge_revoked(a: [str], b: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..a.len {
+        if (!sync_str_contains(out.view_of(), a[i])) {
+            out.push(a[i].clone())
+        }
+    }
+    for i in 0u64..b.len {
+        if (!sync_str_contains(out.view_of(), b[i])) {
+            out.push(b[i].clone())
+        }
+    }
+    out
+}
+
+priv fn sync_merge_snapshots(
+    a: [specular_core.ContinuumSnapshot],
+    b: [specular_core.ContinuumSnapshot],
+    tombs: [SyncTombstone],
+    prefer_b: bool,
+) -> Vec<specular_core.ContinuumSnapshot> {
+    let out: Vec<specular_core.ContinuumSnapshot> = []
+    for i in 0u64..a.len {
+        if (!sync_has_tombstone(tombs, "snapshot", a[i].snapshot_id)) {
+            out.push(a[i].clone())
+        }
+    }
+    for i in 0u64..b.len {
+        let snap = b[i].clone()
+        if (sync_has_tombstone(tombs, "snapshot", snap.snapshot_id)) {
+            continue
+        }
+        let matched = false
+        for j in 0u64..out.len() {
+            if (out[j].snapshot_id == snap.snapshot_id) {
+                if (snap.created_ms > out[j].created_ms || (snap.created_ms == out[j].created_ms && prefer_b)) {
+                    out[j] = snap.clone()
+                }
+                matched = true
+            }
+        }
+        if (!matched) {
+            out.push(move snap)
+        }
+    }
+    out
+}
+
+priv fn sync_merge_receipts(
+    a: [specular_core.EchoActionReceipt],
+    b: [specular_core.EchoActionReceipt],
+    tombs: [SyncTombstone],
+    revoked: [str],
+) -> Vec<specular_core.EchoActionReceipt> {
+    let out: Vec<specular_core.EchoActionReceipt> = []
+    for i in 0u64..a.len {
+        let r = a[i].clone()
+        if (!sync_has_tombstone(tombs, "receipt", r.receipt_id) && !sync_matches_revoked(revoked, r.target_path)) {
+            out.push(move r)
+        }
+    }
+    for i in 0u64..b.len {
+        let r = b[i].clone()
+        if (sync_has_tombstone(tombs, "receipt", r.receipt_id) || sync_matches_revoked(revoked, r.target_path)) {
+            continue
+        }
+        let matched = false
+        for j in 0u64..out.len() {
+            if (out[j].receipt_id == r.receipt_id) {
+                matched = true
+            }
+        }
+        if (!matched) {
+            out.push(move r)
+        }
+    }
+    out
+}
+
+priv fn sync_merge_drafts(
+    a: [specular_core.EchoDraftWorkflow],
+    b: [specular_core.EchoDraftWorkflow],
+    tombs: [SyncTombstone],
+    prefer_b: bool,
+) -> Vec<specular_core.EchoDraftWorkflow> {
+    let out: Vec<specular_core.EchoDraftWorkflow> = []
+    for i in 0u64..a.len {
+        if (!sync_has_tombstone(tombs, "draft", a[i].workflow_id)) {
+            out.push(a[i].clone())
+        }
+    }
+    for i in 0u64..b.len {
+        let d = b[i].clone()
+        if (sync_has_tombstone(tombs, "draft", d.workflow_id)) {
+            continue
+        }
+        let matched = false
+        for j in 0u64..out.len() {
+            if (out[j].workflow_id == d.workflow_id) {
+                if (d.occurrences > out[j].occurrences || (d.occurrences == out[j].occurrences && prefer_b)) {
+                    out[j] = d.clone()
+                }
+                matched = true
+            }
+        }
+        if (!matched) {
+            out.push(move d)
+        }
+    }
+    out
+}
+
+priv fn sync_merge_clips(
+    a: [specular_core.EchoClipItem],
+    b: [specular_core.EchoClipItem],
+    tombs: [SyncTombstone],
+    prefer_b: bool,
+) -> Vec<specular_core.EchoClipItem> {
+    let out: Vec<specular_core.EchoClipItem> = []
+    for i in 0u64..a.len {
+        if (!sync_has_tombstone(tombs, "clip", a[i].clip_id)) {
+            out.push(a[i].clone())
+        }
+    }
+    for i in 0u64..b.len {
+        let c = b[i].clone()
+        if (sync_has_tombstone(tombs, "clip", c.clip_id)) {
+            continue
+        }
+        let matched = false
+        for j in 0u64..out.len() {
+            if (out[j].clip_id == c.clip_id) {
+                if (c.created_ms > out[j].created_ms || (c.created_ms == out[j].created_ms && prefer_b)) {
+                    out[j] = c.clone()
+                }
+                matched = true
+            }
+        }
+        if (!matched) {
+            out.push(move c)
+        }
+    }
+    out
+}
+
+pub fn merge_sync_payloads(local: SyncPayload, remote: SyncPayload) -> SyncPayload {
+    let tombs = sync_merge_tombstones(local.tombstones.view_of(), remote.tombstones.view_of())
+    let revoked = sync_merge_revoked(local.revoked_sources.view_of(), remote.revoked_sources.view_of())
+    let prefer_remote = sync_clock_gt(remote.lamport_clock, remote.device_id, local.lamport_clock, local.device_id)
+    let snaps = sync_merge_snapshots(local.continuum.snapshots.view_of(), remote.continuum.snapshots.view_of(), tombs.view_of(), prefer_remote)
+    let recs = sync_merge_receipts(local.echo.receipts.view_of(), remote.echo.receipts.view_of(), tombs.view_of(), revoked.view_of())
+    let drafts = sync_merge_drafts(local.echo.drafts.view_of(), remote.echo.drafts.view_of(), tombs.view_of(), prefer_remote)
+    let clips = sync_merge_clips(local.echo.clipboard.items.view_of(), remote.echo.clipboard.items.view_of(), tombs.view_of(), prefer_remote)
+    let cont = ContinuumStore {
+        schema_version: specular_core.CONTINUUM_SCHEMA_V2
+        snapshots: move snaps
+        legacy_v1: local.continuum.legacy_v1.clone()
+    }
+    let clip_store = specular_core.EchoClipboardStore {
+        items: move clips
+        cap: std.num.max(local.echo.clipboard.cap, remote.echo.clipboard.cap)
+        denied_count: std.num.max(local.echo.clipboard.denied_count, remote.echo.clipboard.denied_count)
+    }
+    let echo = EchoPersistedStore {
+        schema_version: 1
+        keystroke_recording: false
+        receipts: move recs
+        drafts: move drafts
+        clipboard: move clip_store
+        denied_retention_count: std.num.max(local.echo.denied_retention_count, remote.echo.denied_retention_count)
+    }
+    let next_clock = std.num.max(local.lamport_clock, remote.lamport_clock) + 1
+    strip_sync_payload(SyncPayload {
+        schema_version: 1
+        device_id: local.device_id.clone()
+        lamport_clock: next_clock
+        continuum: move cont
+        echo: move echo
+        tombstones: move tombs
+        revoked_sources: move revoked
+    })
+}
+
+priv fn sync_find_flag(av: [str], flag: str) -> Option<str> {
+    for i in 0u64..av.len {
+        if (av[i] == flag && i + 1 < av.len) {
+            return .Some(av[i + 1].clone())
+        }
+    }
+    .None
+}
+
+priv fn sync_has_flag(av: [str], flag: str) -> bool {
+    for i in 0u64..av.len {
+        if (av[i] == flag) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sync_resolve_dir(av: [str], idx: u64) -> str needs { std.sys.Env } {
+    if (sync_has_flag(av, "--icloud")) {
+        let home = std.sys.Env.var("HOME") ?? "."
+        return std.path.join(home, "Library/Mobile Documents/com~apple~CloudDocs/SpecularSync")
+    }
+    if (av.len > idx) {
+        return av[idx].clone()
+    }
+    "."
+}
+
+priv fn sync_load_local_payload(data_dir: str) -> SyncPayload needs { std.sys.Fs } {
+    let pol = load_policy_state(data_dir)
+    let tombs: Vec<SyncTombstone> = []
+    SyncPayload {
+        schema_version: 1
+        device_id: "local-neo"
+        lamport_clock: 1
+        continuum: load_continuum_store(data_dir)
+        echo: load_echo_store(data_dir)
+        tombstones: move tombs
+        revoked_sources: pol.revoked_sources
+    }
+}
+
+priv fn sync_save_local_payload(data_dir: str, mut p: SyncPayload) -> bool needs { std.sys.Fs } {
+    save_continuum_store(data_dir, p.continuum) && save_echo_store(data_dir, mut p.echo)
+}
+
+priv fn sync_cmd_keygen(keyfile: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let raw = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => { println_out("{\"ok\":false,\"error\":\"rng_failed\"}"); return 1 }
+    }
+    let hex = sync_hex_str(raw.view_of())
+    std.sys.Fs.write_atomic(keyfile, std.bytes.of_str("$hex\n").view_of()) catch {
+        std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"write_failed\"}"); return 1 }
+    }
+    println_out("{\"ok\":true,\"op\":\"sync\",\"sub\":\"keygen\",\"keyfile\":\"$keyfile\"}")
+    0
+}
+
+priv fn sync_cmd_folder_push(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, crypto.Crypto } {
+    let sync_dir = sync_resolve_dir(av, 2)
+    let key_path = sync_find_flag(av, "--key-file") ?? ""
+    if (key_path.is_empty()) {
+        println_out("{\"ok\":false,\"error\":\"missing_key_file\"}")
+        return 2
+    }
+    let key_raw = std.sys.Fs.read(key_path) catch {
+        std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"key_read_failed\"}"); return 1 }
+    }
+    let key32 = sync_decode_key_32(key_raw.view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let nonce_vec = std.sys.Random.bytes(12) catch {
+        std.os.Errno { .. } => { println_out("{\"ok\":false,\"error\":\"rng_failed\"}"); return 1 }
+    }
+    let payload = sync_load_local_payload(data_dir)
+    let env = seal_sync_envelope(payload, key32, sync_slice_12(nonce_vec.view_of()), 1, "keyfile-raw-32", "") catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    std.sys.Fs.make_dir_all(sync_dir) catch {
+        std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"mkdir_failed\"}"); return 1 }
+    }
+    let dst = std.path.join(sync_dir, SPECSYNC_FILE)
+    let env_json = std.json.encode(env)
+    std.sys.Fs.write_atomic(dst, std.bytes.of_str(env_json).view_of()) catch {
+        std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"write_failed\"}"); return 1 }
+    }
+    println_out("{\"ok\":true,\"op\":\"sync\",\"sub\":\"folder-push\",\"path\":\"$dst\",\"bytes\":${env_json.len()}}")
+    0
+}
+
+priv fn sync_cmd_folder_pull(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, crypto.Crypto } {
+    let sync_dir = sync_resolve_dir(av, 2)
+    let key_path = sync_find_flag(av, "--key-file") ?? ""
+    if (key_path.is_empty()) {
+        println_out("{\"ok\":false,\"error\":\"missing_key_file\"}")
+        return 2
+    }
+    let key_raw = std.sys.Fs.read(key_path) catch {
+        std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"key_read_failed\"}"); return 1 }
+    }
+    let key32 = sync_decode_key_32(key_raw.view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let src = std.path.join(sync_dir, SPECSYNC_FILE)
+    let env_text = std.sys.Fs.read_text(src) catch {
+        std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"envelope_read_failed\"}"); return 1 }
+        std.Malformed { .. } => { println_out("{\"ok\":false,\"error\":\"envelope_utf8_invalid\"}"); return 1 }
+    }
+    let env = std.json.decode<SyncEnvelope>(env_text) catch {
+        std.json.Bad { .. } => { println_out("{\"ok\":false,\"error\":\"envelope_decode_failed\"}"); return 1 }
+    }
+    let remote = open_sync_envelope(env, key32) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let local = sync_load_local_payload(data_dir)
+    let merged = merge_sync_payloads(local, remote)
+    if (!sync_save_local_payload(data_dir, mut merged)) {
+        println_out("{\"ok\":false,\"error\":\"save_failed\"}")
+        return 1
+    }
+    println_out("{\"ok\":true,\"op\":\"sync\",\"sub\":\"folder-pull\",\"source\":\"$src\",\"merged\":true}")
+    0
+}
+
+priv struct SyncHttpHandler {
+    body: Vec<u8>
+    served: u64
+}
+
+impl http.Handler for SyncHttpHandler {
+    fn check_head(mut _h: SyncHttpHandler, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+    fn handle(mut h: SyncHttpHandler, _req: http.WireRequest, _rx: [u8], _date: [u8], _close: bool, mut tx: std.bytes.Bytes) {
+        let len = h.body.len()
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: $len\r\nConnection: close\r\n\r\n"
+        tx.push_bytes(std.bytes.of_str(hdr).view_of())
+        tx.push_bytes(h.body.view_of())
+        h.served = h.served + 1
+    }
+}
+
+priv fn sync_cmd_lan_serve(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let port_str = sync_find_flag(av, "--port") ?? "19742"
+    let port_opt: Option<u64> = try std.num.parse_u64(port_str)
+    let port = (port_opt ?? 19742u64).to_u16()
+    let stage = sync_find_flag(av, "--dir") ?? "."
+    let once = sync_has_flag(av, "--once")
+    let file_path = std.path.join(stage, SPECSYNC_FILE)
+    let body = std.sys.Fs.read(file_path) catch {
+        std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"missing_specsync_stage\"}"); return 1 }
+    }
+    let listener = http.listen(port) catch {
+        std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"bind_failed\"}"); return 1 }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"nonblock_failed\"}"); return 1 }
+    }
+    let lfd = listener.borrow()
+    let sockets = http.SocketTransport { listener: lfd }
+    let reactor = http.Reactor.open(http.Config {}, lfd.raw_fd(), 8) catch {
+        std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"reactor_failed\"}"); return 1 }
+    }
+    defer reactor.close_sockets(sockets)
+    let handler = SyncHttpHandler { body: move body, served: 0 }
+    let date = http.DateCache.new()
+    let ms = std.sys.Clock.now() / 1_000_000
+    while (!once || handler.served == 0) {
+        reactor.wait(ms) catch {
+            std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"wait_failed\"}"); return 1 }
+        }
+        let now = date.now()
+        reactor.dispatch_with_sockets(sockets, mut handler, now) catch {
+            std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"dispatch_failed\"}"); return 1 }
+        }
+        ms = now.ms
+    }
+    println_out("{\"ok\":true,\"op\":\"sync\",\"sub\":\"lan-serve\",\"port\":$port,\"once\":$once}")
+    0
+}
+
+priv fn sync_cmd_lan_pull(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, crypto.Crypto, http.Client } {
+    if (av.len < 3) {
+        println_out("{\"ok\":false,\"error\":\"usage_lan_pull\"}")
+        return 2
+    }
+    let host_port = av[2]
+    let key_path = sync_find_flag(av, "--key-file") ?? ""
+    if (key_path.is_empty()) {
+        println_out("{\"ok\":false,\"error\":\"missing_key_file\"}")
+        return 2
+    }
+    let key_raw = std.sys.Fs.read(key_path) catch {
+        std.sys.IoError { .. } => { println_out("{\"ok\":false,\"error\":\"key_read_failed\"}"); return 1 }
+    }
+    let key32 = sync_decode_key_32(key_raw.view_of()) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let url = "http://$host_port/$SPECSYNC_FILE"
+    let resp = http.Client.get(url) catch {
+        err => { println_out("{\"ok\":false,\"error\":\"lan_fetch_failed\",\"detail\":\"${err.describe()}\"}"); return 1 }
+    }
+    if (resp.status != 200) {
+        println_out("{\"ok\":false,\"error\":\"lan_http_status\",\"status\":${resp.status}}")
+        return 1
+    }
+    let env_text = std.text.from_utf8_lossy(resp.body.view_of())
+    let env = std.json.decode<SyncEnvelope>(env_text) catch {
+        std.json.Bad { .. } => { println_out("{\"ok\":false,\"error\":\"envelope_decode_failed\"}"); return 1 }
+    }
+    let remote = open_sync_envelope(env, key32) catch {
+        e => { println_out("{\"ok\":false,\"error\":\"${e.label()}\"}"); return 1 }
+    }
+    let local = sync_load_local_payload(data_dir)
+    let merged = merge_sync_payloads(local, remote)
+    if (!sync_save_local_payload(data_dir, mut merged)) {
+        println_out("{\"ok\":false,\"error\":\"save_failed\"}")
+        return 1
+    }
+    println_out("{\"ok\":true,\"op\":\"sync\",\"sub\":\"lan-pull\",\"url\":\"$url\",\"merged\":true}")
+    0
+}
+
+pub fn dispatch_sync_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, http.Client } {
+    if (av.len < 2) {
+        println_out("{\"ok\":false,\"error\":\"missing_sync_subcommand\"}")
+        return 2
+    }
+    let sub = av[1]
+    if (sub == "keygen" && av.len >= 3) {
+        return sync_cmd_keygen(av[2])
+    }
+    if (sub == "folder-push") {
+        return sync_cmd_folder_push(av, data_dir)
+    }
+    if (sub == "folder-pull") {
+        return sync_cmd_folder_pull(av, data_dir)
+    }
+    if (sub == "lan-serve") {
+        return sync_cmd_lan_serve(av)
+    }
+    if (sub == "lan-pull") {
+        return sync_cmd_lan_pull(av, data_dir)
+    }
+    println_out("{\"ok\":false,\"error\":\"unknown_sync_subcommand:$sub\"}")
+    1
+}
+
+pub fn sync_self_test_json(_scratch_dir: str) -> (bool, str) needs { crypto.Crypto } {
+    let key32: [u8; 32] = [0x55u8; 32]
+    let nonce12: [u8; 12] = [0x11u8; 12]
+    let snaps: Vec<specular_core.ContinuumSnapshot> = []
+    let v1s: Vec<specular_core.ContinuumSnapshotV1> = []
+    let recs: Vec<specular_core.EchoActionReceipt> = []
+    let drafts: Vec<specular_core.EchoDraftWorkflow> = []
+    let tombs: Vec<SyncTombstone> = []
+    let revoked: Vec<str> = []
+    let payload = SyncPayload {
+        schema_version: 1
+        device_id: "self-test-dev"
+        lamport_clock: 1
+        continuum: ContinuumStore { schema_version: specular_core.CONTINUUM_SCHEMA_V2, snapshots: move snaps, legacy_v1: move v1s }
+        echo: EchoPersistedStore { schema_version: 1, keystroke_recording: false, receipts: move recs, drafts: move drafts, clipboard: specular_core.echo_clipboard_new(), denied_retention_count: 0 }
+        tombstones: move tombs
+        revoked_sources: move revoked
+    }
+    let env = seal_sync_envelope(payload, key32, nonce12, 1, "keyfile-raw-32", "") catch {
+        e => return (false, "{\"ok\":false,\"stage\":\"sync_seal\",\"error\":\"${e.label()}\"}")
+    }
+    let _opened = open_sync_envelope(env, key32) catch {
+        e => return (false, "{\"ok\":false,\"stage\":\"sync_open\",\"error\":\"${e.label()}\"}")
+    }
+    env.aad = "specular-sync-v1|tampered|1"
+    let rej = try open_sync_envelope(env, key32)
+    if (rej.is_ok()) {
+        return (false, "{\"ok\":false,\"stage\":\"sync_aad_tamper_accepted\"}")
+    }
+    (true, "{\"ok\":true,\"stage\":\"sync\",\"cipher\":\"aes-256-gcm\",\"aad_tamper_rejected\":true}")
+}

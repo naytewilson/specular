@@ -1,0 +1,254 @@
+namespace specular
+
+// S5-01 & S5-04 native Blood unit/integration tests covering:
+// - Ed25519 .sdelta creation, verification, and reconstruction roundtrip
+// - 1-byte delta tamper rejection
+// - Wrong-base digest rejection
+// - AES-256-GCM .specsync seal/open roundtrip
+// - 1-bit ciphertext and AAD tamper rejection
+// - Sensitive / Excluded / Credential privacy stripping
+// - Tombstone-wins CRDT merge
+
+priv fn ust_make_empty_payload(device_id: str, clock: u64) -> SyncPayload {
+    let snaps: Vec<specular_core.ContinuumSnapshot> = []
+    let v1s: Vec<specular_core.ContinuumSnapshotV1> = []
+    let recs: Vec<specular_core.EchoActionReceipt> = []
+    let drafts: Vec<specular_core.EchoDraftWorkflow> = []
+    let tombs: Vec<SyncTombstone> = []
+    let revoked: Vec<str> = []
+    SyncPayload {
+        schema_version: 1
+        device_id: device_id.clone()
+        lamport_clock: clock
+        continuum: ContinuumStore {
+            schema_version: specular_core.CONTINUUM_SCHEMA_V2
+            snapshots: move snaps
+            legacy_v1: move v1s
+        }
+        echo: EchoPersistedStore {
+            schema_version: 1
+            keystroke_recording: false
+            receipts: move recs
+            drafts: move drafts
+            clipboard: specular_core.echo_clipboard_new()
+            denied_retention_count: 0
+        }
+        tombstones: move tombs
+        revoked_sources: move revoked
+    }
+}
+
+priv fn ust_make_snapshot(id: str, title: str, created_ms: u64) -> specular_core.ContinuumSnapshot {
+    let apps: Vec<specular_core.ContinuumAppRef> = []
+    let files: Vec<specular_core.ContinuumFileRef> = []
+    let shelf: Vec<str> = []
+    let displays: Vec<specular_core.ContinuumDisplayInfo> = []
+    let slots: Vec<specular_core.ContinuumWindowSlot> = []
+    specular_core.ContinuumSnapshot {
+        schema_version: specular_core.CONTINUUM_SCHEMA_V2
+        snapshot_id: id.clone()
+        title: title.clone()
+        created_ms: created_ms
+        apps: move apps
+        files: move files
+        shelf_collection_ids: move shelf
+        activity_note: ""
+        displays: move displays
+        window_slots: move slots
+    }
+}
+
+test "s501_ed25519_delta_roundtrip_tamper_and_wrong_base" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let seed: [u8; 32] = [0x24u8; 32]
+        let sk = crypto.ed25519.SecretKey.new(seed)
+        defer crypto.ed25519.SecretKey.wipe(move sk)
+        let pk_res = try sk.public_key()
+        let pk = match pk_res {
+            .Ok(v) => v
+            .Err(_) => { assert(false); return }
+        }
+        let pub_b = pk.to_bytes()
+        let old_bin: Vec<u8> = Vec.filled(12288, 0x31u8)
+        let new_bin = old_bin.clone()
+        new_bin[4097] = 0x7Au8
+        new_bin[8193] = 0x55u8
+        new_bin.push(0xABu8)
+
+        let sd_res = try updater_create_delta_bytes(old_bin.view_of(), new_bin.view_of(), "3.0.0", "3.1.0", seed)
+        let sdelta = match sd_res {
+            .Ok(v) => v
+            .Err(_) => { assert(false); return }
+        }
+        let info_res = try updater_verify_delta_bytes(sdelta.view_of(), pub_b)
+        let info = match info_res {
+            .Ok(v) => v
+            .Err(_) => { assert(false); return }
+        }
+        assert(info.signature_valid)
+        assert(info.from_version == "3.0.0")
+        assert(info.to_version == "3.1.0")
+        assert(info.new_size == new_bin.len())
+
+        let rebuilt_res = try updater_apply_delta_bytes(old_bin.view_of(), sdelta.view_of(), pub_b)
+        let rebuilt = match rebuilt_res {
+            .Ok(v) => v
+            .Err(_) => { assert(false); return }
+        }
+        assert(rebuilt.view_of() == new_bin.view_of())
+
+        let tampered = sdelta.clone()
+        let mid = tampered.len() / 2
+        tampered[mid] = tampered[mid] ^ 0x01u8
+        assert((try updater_verify_delta_bytes(tampered.view_of(), pub_b)).is_err())
+
+        let tampered_sig = sdelta.clone()
+        let last = tampered_sig.len() - 1
+        tampered_sig[last] = tampered_sig[last] ^ 0x01u8
+        assert((try updater_apply_delta_bytes(old_bin.view_of(), tampered_sig.view_of(), pub_b)).is_err())
+
+        let wrong_base = old_bin.clone()
+        wrong_base[0] = 0xFFu8
+        assert((try updater_apply_delta_bytes(wrong_base.view_of(), sdelta.view_of(), pub_b)).is_err())
+    }
+}
+
+test "s504_aes_gcm_sync_roundtrip_and_tamper_rejection" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let key32: [u8; 32] = [0x77u8; 32]
+        let nonce12: [u8; 12] = [0x13u8; 12]
+        let payload = ust_make_empty_payload("neo-alpha", 4)
+        payload.continuum.snapshots.push(ust_make_snapshot("snap-1", "Morning Lab", 1000))
+
+        let env_res = try seal_sync_envelope(payload, key32, nonce12, 7, "keyfile-raw-32", "")
+        let env = match env_res {
+            .Ok(v) => v
+            .Err(_) => { assert(false); return }
+        }
+        assert(env.magic == "SPECSYNC1")
+        assert(env.aad == "specular-sync-v1|neo-alpha|7")
+
+        let opened_res = try open_sync_envelope(env, key32)
+        let opened = match opened_res {
+            .Ok(v) => v
+            .Err(_) => { assert(false); return }
+        }
+        assert(opened.device_id == "neo-alpha")
+        assert(opened.continuum.snapshots.len() == 1)
+        assert(opened.continuum.snapshots[0].snapshot_id == "snap-1")
+
+        let bad_key: [u8; 32] = [0x78u8; 32]
+        assert((try open_sync_envelope(env, bad_key)).is_err())
+
+        let bad_aad = env.clone()
+        bad_aad.epoch = 8
+        assert((try open_sync_envelope(bad_aad, key32)).is_err())
+
+        let ct_res = try std.enc.base64_decode_vec(std.bytes.of_str(env.ciphertext_b64).view_of(), std.enc.Base64.Standard)
+        let ct_bytes = match ct_res {
+            .Ok(v) => v
+            .Err(_) => { assert(false); return }
+        }
+        ct_bytes[0] = ct_bytes[0] ^ 0x01u8
+        let bad_ct = env.clone()
+        bad_ct.ciphertext_b64 = std.enc.base64_str(ct_bytes.view_of(), std.enc.Base64.Standard)
+        assert((try open_sync_envelope(bad_ct, key32)).is_err())
+    }
+}
+
+test "s504_privacy_stripping_removes_sensitive_excluded_and_credentials" {
+    let payload = ust_make_empty_payload("neo-priv", 2)
+    payload.echo.receipts.push(specular_core.EchoActionReceipt {
+        receipt_id: "r-ok"
+        action_id: "docs.format-json"
+        target_path: "/Users/test/notes.json"
+        target_ext: "json"
+        privacy_class: .Standard
+        permission_tag: "files"
+        timestamp_ms: 10
+    })
+    payload.echo.receipts.push(specular_core.EchoActionReceipt {
+        receipt_id: "r-sens"
+        action_id: "docs.read"
+        target_path: "/Users/test/medical.pdf"
+        target_ext: "pdf"
+        privacy_class: .Sensitive
+        permission_tag: "files"
+        timestamp_ms: 11
+    })
+    payload.echo.receipts.push(specular_core.EchoActionReceipt {
+        receipt_id: "r-excl"
+        action_id: "docs.read"
+        target_path: "/Users/test/private.txt"
+        target_ext: "txt"
+        privacy_class: .Excluded
+        permission_tag: "files"
+        timestamp_ms: 12
+    })
+    payload.echo.receipts.push(specular_core.EchoActionReceipt {
+        receipt_id: "r-cred"
+        action_id: "files.read"
+        target_path: "/Users/test/.ssh/id_ed25519"
+        target_ext: ""
+        privacy_class: .Standard
+        permission_tag: "keychain"
+        timestamp_ms: 13
+    })
+    payload.echo.clipboard.items.push(specular_core.EchoClipItem {
+        clip_id: "c-ok"
+        clean_text: "hello"
+        pinned: true
+        created_ms: 20
+        privacy_class: .Public
+    })
+    payload.echo.clipboard.items.push(specular_core.EchoClipItem {
+        clip_id: "c-sens"
+        clean_text: "secret"
+        pinned: false
+        created_ms: 21
+        privacy_class: .Sensitive
+    })
+
+    let stripped = strip_sync_payload(payload)
+    assert(stripped.echo.receipts.len() == 1)
+    assert(stripped.echo.receipts[0].receipt_id == "r-ok")
+    assert(stripped.echo.clipboard.items.len() == 1)
+    assert(stripped.echo.clipboard.items[0].clip_id == "c-ok")
+    assert(!stripped.echo.keystroke_recording)
+}
+
+test "s504_tombstone_wins_crdt_merge" {
+    let local = ust_make_empty_payload("dev-a", 10)
+    local.continuum.snapshots.push(ust_make_snapshot("snap-keep", "Keep", 100))
+    local.continuum.snapshots.push(ust_make_snapshot("snap-del", "Should Delete", 200))
+    local.revoked_sources.push("revoked-app")
+
+    let remote = ust_make_empty_payload("dev-b", 12)
+    remote.continuum.snapshots.push(ust_make_snapshot("snap-del", "Stale Upsert", 999))
+    remote.continuum.snapshots.push(ust_make_snapshot("snap-new", "New Remote", 300))
+    remote.tombstones.push(SyncTombstone {
+        entity_id: "snap-del"
+        kind: "snapshot"
+        lamport: 11
+        device_id: "dev-b"
+        deleted_ms: 250
+    })
+    remote.echo.receipts.push(specular_core.EchoActionReceipt {
+        receipt_id: "r-revoked"
+        action_id: "app.open"
+        target_path: "/Applications/revoked-app.app"
+        target_ext: "app"
+        privacy_class: .Standard
+        permission_tag: "apps"
+        timestamp_ms: 500
+    })
+
+    let merged = merge_sync_payloads(local, remote)
+    assert(merged.continuum.snapshots.len() == 2)
+    assert(merged.echo.receipts.len() == 0)
+    assert(merged.tombstones.len() == 1)
+    assert(merged.lamport_clock == 13)
+    for i in 0u64..merged.continuum.snapshots.len() {
+        assert(merged.continuum.snapshots[i].snapshot_id != "snap-del")
+    }
+}
