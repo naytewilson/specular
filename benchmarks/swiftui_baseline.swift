@@ -75,9 +75,23 @@ final class SwiftUIBaselineCoordinator: NSObject, NSApplicationDelegate {
 
         let args = CommandLine.arguments
         let markerPath = cliValue(after: "--completion-marker")
+        let workerMode = cliValue(after: "--worker-mode") ?? "in-process"
+        if let childKind = cliValue(after: "--worker-child") {
+            let outDirPath = cliValue(after: "--out-dir") ?? NSTemporaryDirectory()
+            if childKind == "ocr" {
+                runOCRChild(outDirPath: outDirPath)
+            } else if childKind == "pdf" {
+                runPDFChild(outDirPath: outDirPath)
+            } else {
+                failWithError("unknown --worker-child: \(childKind)")
+            }
+            exit(0)
+        }
         let isHUD = args.contains("--open-hud")
         let isWorkflow = args.contains("--after-workflow")
         let mode: String
+        var peakChildFootprintBytes: UInt64 = 0
+        var childrenOk = true
 
         if isHUD {
             mode = "hud-open"
@@ -93,8 +107,14 @@ final class SwiftUIBaselineCoordinator: NSObject, NSApplicationDelegate {
             p.orderFrontRegardless()
             panel = p
         } else if isWorkflow {
-            mode = "post-workflow"
-            runInProcessOCRAndPDFPass()
+            mode = "post-workflow-\(workerMode)"
+            if workerMode == "isolated" {
+                let res = runIsolatedWorkflowSubprocesses()
+                peakChildFootprintBytes = res.peakChildBytes
+                childrenOk = res.ok
+            } else {
+                runInProcessOCRAndPDFPass()
+            }
         } else {
             mode = "cold-idle"
         }
@@ -102,8 +122,92 @@ final class SwiftUIBaselineCoordinator: NSObject, NSApplicationDelegate {
         malloc_zone_pressure_relief(nil, 0)
 
         if let markerPath {
-            writeAtomicMarker(path: markerPath, contents: "ok=true\nmode=\(mode)\npid=\(getpid())\n")
+            writeAtomicMarker(
+                path: markerPath,
+                contents: "ok=\(childrenOk ? "true" : "false")\nmode=\(mode)\npid=\(getpid())\npeak_child_footprint_bytes=\(peakChildFootprintBytes)\nchildren_ok=\(childrenOk ? "true" : "false")\n"
+            )
         }
+    }
+
+    private func runOCRChild(outDirPath: String) {
+        let pngURL = URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("bench.png"))
+        let cgImage = FileManager.default.fileExists(atPath: pngURL.path) ? loadCGImage(from: pngURL) : createNeutralPNGFixture(at: pngURL)
+        let ocrReq = VNRecognizeTextRequest()
+        ocrReq.recognitionLevel = .accurate
+        do {
+            try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([ocrReq])
+        } catch {
+            failWithError("child Vision OCR failed: \(error.localizedDescription)")
+        }
+        let ocrText = (ocrReq.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+        try? ocrText.write(to: URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("ocr.txt")), atomically: true, encoding: .utf8)
+    }
+
+    private func runPDFChild(outDirPath: String) {
+        let pdfURL = URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("bench.pdf"))
+        if !FileManager.default.fileExists(atPath: pdfURL.path) {
+            createNeutralPDFFixture(at: pdfURL)
+        }
+        guard let doc = PDFDocument(url: pdfURL), let page = doc.page(at: 0) else {
+            failWithError("child failed to open PDF")
+        }
+        let mediaBox = page.bounds(for: .mediaBox)
+        let scale: CGFloat = 300.0 / 72.0
+        let wPx = max(Int(ceil(mediaBox.width * scale)), 1)
+        let hPx = max(Int(ceil(mediaBox.height * scale)), 1)
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let bmp = CGContext(data: nil, width: wPx, height: hPx, bitsPerComponent: 8, bytesPerRow: wPx * 4,
+                                  space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            failWithError("child failed to allocate PDF bitmap")
+        }
+        bmp.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        bmp.fill(CGRect(x: 0, y: 0, width: wPx, height: hPx))
+        bmp.scaleBy(x: scale, y: scale)
+        page.draw(with: .mediaBox, to: bmp)
+        let outPDFURL = URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("bench-redacted.pdf"))
+        var outBox = mediaBox
+        guard let img = bmp.makeImage(), let outCtx = CGContext(outPDFURL as CFURL, mediaBox: &outBox, nil) else {
+            failWithError("child failed to write redacted PDF")
+        }
+        outCtx.beginPDFPage(nil)
+        outCtx.draw(img, in: outBox)
+        outCtx.endPDFPage()
+        outCtx.closePDF()
+    }
+
+    private func runIsolatedWorkflowSubprocesses() -> (ok: Bool, peakChildBytes: UInt64) {
+        let exe = CommandLine.arguments[0]
+        let outDir = cliValue(after: "--out-dir") ?? (NSTemporaryDirectory() as NSString).appendingPathComponent("swiftui-iso-\(getpid())")
+        try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        var peakBytes: UInt64 = 0
+        for kind in ["ocr", "pdf"] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: exe)
+            p.arguments = ["--worker-child", kind, "--out-dir", outDir]
+            do {
+                try p.run()
+            } catch {
+                return (false, peakBytes)
+            }
+            while p.isRunning {
+                var ru = rusage_info_v4()
+                let rc = withUnsafeMutablePointer(to: &ru) { ptr -> Int32 in
+                    ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rptr in
+                        proc_pid_rusage(p.processIdentifier, RUSAGE_INFO_V4, rptr)
+                    }
+                }
+                if rc == 0 {
+                    let cur = max(ru.ri_phys_footprint, ru.ri_lifetime_max_phys_footprint)
+                    if cur > peakBytes { peakBytes = cur }
+                }
+                usleep(5000)
+            }
+            p.waitUntilExit()
+            if p.terminationStatus != 0 {
+                return (false, peakBytes)
+            }
+        }
+        return (true, peakBytes)
     }
 
     private func loadCGImage(from url: URL) -> CGImage {
