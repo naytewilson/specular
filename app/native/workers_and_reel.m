@@ -2313,6 +2313,68 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
                 (unsigned long)pages, SpecularEscapeJson(s)];
     }
 
+    if ([mode isEqualToString:@"verify-pii"]) {
+        CGPDFDocumentRef vCg = CGPDFDocumentCreateWithURL((__bridge CFURLRef)inURL);
+        if (!vCg) {
+            return @"{\"ok\":false,\"status\":\"unreadable\",\"verified_zero_pii\":false,\"error\":\"open_failed\"}";
+        }
+        NSString *vTxt = ((NSString *(*)(id, SEL))objc_msgSend)(doc, NSSelectorFromString(@"string")) ?: @"";
+        NSData *vU8 = [vTxt dataUsingEncoding:NSUTF8StringEncoding];
+        uint64_t *vTriples = NULL;
+        uint32_t textRem = SpecularCollectPIISpans(vU8, &vTriples);
+        free(vTriples);
+
+        BOOL ocrOkAll = YES;
+        NSUInteger ocrRem = 0;
+        NSUInteger ocrTextLen = 0;
+        size_t vPages = CGPDFDocumentGetNumberOfPages(vCg);
+        for (size_t pi = 1; pi <= vPages; pi++) {
+            CGPDFPageRef pg = CGPDFDocumentGetPage(vCg, pi);
+            if (!pg) {
+                ocrOkAll = NO;
+                continue;
+            }
+            CGRect obox = CGRectZero;
+            CGImageRef oimg = SpecularRenderPDFPageToImage(pg, 300.0, &obox);
+            if (!oimg) {
+                ocrOkAll = NO;
+                continue;
+            }
+            BOOL pageOk = NO;
+            NSUInteger pagePii = 0;
+            NSString *pageTxt = SpecularOCRCGImage(oimg, obox, nil, &pagePii, &pageOk);
+            CGImageRelease(oimg);
+            if (!pageOk) {
+                ocrOkAll = NO;
+            }
+            ocrRem += pagePii;
+            ocrTextLen += pageTxt.length;
+        }
+        CGPDFDocumentRelease(vCg);
+
+        NSUInteger totalRem = (NSUInteger)textRem + ocrRem;
+        NSString *status = @"review_required";
+        if (totalRem > 0) {
+            status = @"residual_detected";
+        } else if (!ocrOkAll || (ocrTextLen == 0 && vTxt.length == 0)) {
+            status = @"review_required";
+        } else {
+            status = @"verified_clean";
+        }
+        BOOL verifiedClean = [status isEqualToString:@"verified_clean"];
+        *okOut = verifiedClean;
+        return [NSString stringWithFormat:
+                @"{\"ok\":%@,\"op\":\"verify-pii\",\"status\":\"%@\",\"surviving_pii\":%lu,\"surviving_text_pii\":%u,\"surviving_ocr_pii\":%lu,\"ocr_verified\":%@,\"verified_zero_pii\":%@,\"input\":\"%@\"}",
+                verifiedClean ? @"true" : @"false",
+                status,
+                (unsigned long)totalRem,
+                textRem,
+                (unsigned long)ocrRem,
+                ocrOkAll ? @"true" : @"false",
+                verifiedClean ? @"true" : @"false",
+                SpecularEscapeJson(inPath)];
+    }
+
     if ([mode isEqualToString:@"encrypt-aes"]) {
         NSString *pw = SpecularResolveVaultPassword();
         if (pw.length == 0) {
@@ -2526,8 +2588,15 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
                 CGContextSetLineWidth(outPdf, 2.2);
 
                 BOOL drewCustom = NO;
-                if (polylineArg.length > 0) {
-                    NSArray<NSString *> *pairs = [polylineArg componentsSeparatedByString:@";"];
+                NSString *effectivePoly = polylineArg;
+                if (effectivePoly.length == 0) {
+                    const char *polyEnv = getenv("SPECULAR_SIGNATURE_POLYLINE");
+                    if (polyEnv && polyEnv[0] != '\0') {
+                        effectivePoly = [NSString stringWithUTF8String:polyEnv];
+                    }
+                }
+                if (effectivePoly.length > 0) {
+                    NSArray<NSString *> *pairs = [effectivePoly componentsSeparatedByString:@";"];
                     NSMutableArray<NSValue *> *pts = [NSMutableArray array];
                     for (NSString *pair in pairs) {
                         NSArray<NSString *> *xy = [pair componentsSeparatedByString:@","];
