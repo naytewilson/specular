@@ -1,4 +1,5 @@
 #import "specular_shared.h"
+#import "interaction_a11y.h"
 
 #include <fcntl.h>
 
@@ -551,6 +552,16 @@ static void SpecularQueryStashAsync(NSString *query) {
 }
 
 static void SpecularRefreshEdgeShelfContents(void) {
+    if (!g_edgeDelegate) {
+        return;
+    }
+    if (g_edgeDelegate.edgePanel.contentView) {
+        SpecularApplyA11yMetadata(g_edgeDelegate.edgePanel.contentView,
+                                  NSAccessibilityGroupRole,
+                                  @"Spatial Edge Shelf",
+                                  [NSString stringWithFormat:@"%lu items", (unsigned long)g_stashItems.count],
+                                  @"Use Tab and Arrow keys to browse drop stacks and collections, Escape to dismiss.");
+    }
     SpecularDaemonDelegate *del = g_edgeDelegate;
     NSView *container = SpecularSharedUIController().shelfContainer;
     if (!del || !container || !g_edgeVisible) {
@@ -1163,6 +1174,11 @@ static void SpecularShowLiquidPourRouter(SpecularDaemonDelegate *delegate, NSPoi
     } else {
         [g_pourPanel setFrame:r display:NO];
     }
+    SpecularApplyA11yMetadata(g_pourPanel.contentView,
+                              NSAccessibilityGroupRole,
+                              @"Deep Folder Pour Router",
+                              @"Active",
+                              @"Use Tab and Arrow keys to pick destination folder, Return to transfer, Escape to cancel.");
     SpecularRefreshLiquidPourUI();
 }
 

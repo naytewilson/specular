@@ -111,3 +111,198 @@ pub fn stash_query(catalog: StashCatalog, query: str) -> Vec<u64> {
     }
     out
 }
+
+// ---------- G03: Named Persistent Collections, Transfer Preview & Undo Version Guard ----------
+
+@derive(std.Json)
+pub struct StashCollection {
+    pub id: str
+    pub name: str
+    pub pinned: bool
+    pub target_dir: str
+    pub entry_ids: Vec<str>
+    pub created_sec: u64
+}
+
+@derive(std.Json)
+pub struct TransferPreviewItem {
+    pub src_path: str
+    pub dest_path: str
+    pub size_bytes: u64
+    pub collision: bool
+    pub suggested_name: str
+}
+
+@derive(std.Json)
+pub struct TransferTargetState {
+    pub target_dir: str
+    pub volume_mounted: bool
+    pub volume_writable: bool
+    pub free_bytes: u64
+}
+
+@derive(std.Json)
+pub struct TransferItemReceipt {
+    pub src_path: str
+    pub dest_path: str
+    pub status: str
+    pub reason: str
+    pub undo_token: str
+}
+
+@derive(std.Json)
+pub struct BatchTransferReceipt {
+    pub target_dir: str
+    pub volume_mounted: bool
+    pub volume_writable: bool
+    pub free_bytes: u64
+    pub required_bytes: u64
+    pub ok_count: u64
+    pub skipped_count: u64
+    pub failed_count: u64
+    pub items: Vec<TransferItemReceipt>
+}
+
+@derive(std.Json)
+pub struct UndoTargetRecord {
+    pub token: str
+    pub src_path: str
+    pub dest_path: str
+    pub content_hash: str
+    pub created_sec: u64
+    pub undone: bool
+}
+
+pub fn stash_collection_new(id: str, name: str, target_dir: str, created_sec: u64) -> StashCollection {
+    let ids: Vec<str> = []
+    StashCollection {
+        id: id.clone()
+        name: name.clone()
+        pinned: true
+        target_dir: target_dir.clone()
+        entry_ids: move ids
+        created_sec: created_sec
+    }
+}
+
+pub fn stash_collection_add(mut col: StashCollection, entry_id: str) -> bool {
+    if (entry_id.is_empty()) {
+        return false
+    }
+    for i in 0u64..col.entry_ids.len() {
+        if (col.entry_ids[i] == entry_id) {
+            return false
+        }
+    }
+    col.entry_ids.push(entry_id.clone())
+    true
+}
+
+pub fn stash_collection_remove(mut col: StashCollection, entry_id: str) -> bool {
+    let next: Vec<str> = []
+    let removed = false
+    for i in 0u64..col.entry_ids.len() {
+        if (col.entry_ids[i] == entry_id) {
+            removed = true
+        } else {
+            next.push(col.entry_ids[i].clone())
+        }
+    }
+    col.entry_ids = move next
+    removed
+}
+
+priv fn path_basename(path: str) -> str {
+    let parts = path.split("/")
+    if (parts.len() == 0) {
+        return path.clone()
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn name_exists(names: [str], candidate: str) -> bool {
+    for i in 0u64..names.len {
+        if (names[i] == candidate) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn disambiguate_filename(base: str, existing: [str], planned: [str]) -> str {
+    if (!name_exists(existing, base) && !name_exists(planned, base)) {
+        return base.clone()
+    }
+    for n in 1u32..500u32 {
+        let cand = "${base}.copy-${n}"
+        if (!name_exists(existing, cand) && !name_exists(planned, cand)) {
+            return cand
+        }
+    }
+    "${base}.copy"
+}
+
+// Previews a batch drop transfer: checks volume mount/writability, free space, and collisions.
+// Returns (can_proceed, preview_items, total_required_bytes).
+pub fn stash_preview_transfer(
+    src_paths: [str],
+    sizes: [u64],
+    existing_names: [str],
+    target: TransferTargetState,
+) -> (bool, Vec<TransferPreviewItem>, u64) {
+    let out: Vec<TransferPreviewItem> = []
+    let planned: Vec<str> = []
+    let required: u64 = 0
+    for i in 0u64..src_paths.len {
+        let src = src_paths[i]
+        let sz = if (i < sizes.len) { sizes[i] } else { 0u64 }
+        required += sz
+        let base = path_basename(src)
+        let collided = name_exists(existing_names, base) || name_exists(planned.view_of(), base)
+        let suggested = disambiguate_filename(base, existing_names, planned.view_of())
+        let dest = "${target.target_dir}/${suggested}"
+        planned.push(suggested.clone())
+        out.push(TransferPreviewItem {
+            src_path: src.clone()
+            dest_path: dest
+            size_bytes: sz
+            collision: collided
+            suggested_name: suggested
+        })
+    }
+    let can_proceed = target.volume_mounted && target.volume_writable && (required <= target.free_bytes)
+    (can_proceed, move out, required)
+}
+
+pub fn stash_undo_matches_version(rec: UndoTargetRecord, live_hash: str) -> bool {
+    !rec.undone && !rec.content_hash.is_empty() && rec.content_hash == live_hash
+}
+
+pub fn stash_batch_receipt_new(target: TransferTargetState, required_bytes: u64) -> BatchTransferReceipt {
+    let items: Vec<TransferItemReceipt> = []
+    BatchTransferReceipt {
+        target_dir: target.target_dir.clone()
+        volume_mounted: target.volume_mounted
+        volume_writable: target.volume_writable
+        free_bytes: target.free_bytes
+        required_bytes: required_bytes
+        ok_count: 0
+        skipped_count: 0
+        failed_count: 0
+        items: move items
+    }
+}
+
+pub fn stash_batch_receipt_record(
+    mut receipt: BatchTransferReceipt,
+    move item: TransferItemReceipt,
+) {
+    if (item.status == "ok") {
+        receipt.ok_count += 1
+    } else if (item.status == "skipped") {
+        receipt.skipped_count += 1
+    } else {
+        receipt.failed_count += 1
+    }
+    receipt.items.push(move item)
+}

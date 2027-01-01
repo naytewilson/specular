@@ -1,0 +1,96 @@
+namespace specular_core
+
+test "g03_collections_crud_and_dedup" {
+    let col = stash_collection_new("col-tax", "Tax 2026", "/tmp/Taxes", 1700000000)
+    assert(stash_collection_add(mut col, "e1"))
+    assert(!stash_collection_add(mut col, "e1")) // duplicate ignored
+    assert(stash_collection_add(mut col, "e2"))
+    assert(col.entry_ids.len() == 2)
+    assert(stash_collection_remove(mut col, "e1"))
+    assert(!stash_collection_remove(mut col, "e1"))
+    assert(col.entry_ids.len() == 1 && col.entry_ids[0] == "e2")
+}
+
+test "g03_transfer_preview_handles_collisions_and_unmounted_volumes" {
+    let srcs: [str] = ["/Users/test/a.pdf", "/Users/test/b.pdf", "/other/a.pdf"]
+    let sizes: [u64] = [1000, 2000, 3000]
+    let existing: [str] = ["a.pdf"]
+
+    let ok_target = TransferTargetState {
+        target_dir: "/Volumes/Work/Drop"
+        volume_mounted: true
+        volume_writable: true
+        free_bytes: 10000
+    }
+    let (ok, items, req) = stash_preview_transfer(srcs, sizes, existing, ok_target)
+    assert(ok && req == 6000 && items.len() == 3)
+    assert(items[0].collision && items[0].suggested_name == "a.pdf.copy-1")
+    assert(!items[1].collision && items[1].suggested_name == "b.pdf")
+    assert(items[2].collision && items[2].suggested_name == "a.pdf.copy-2")
+
+    // Unmounted volume fails preview cleanly.
+    let unmounted = TransferTargetState {
+        target_dir: "/Volumes/Offline/Drop"
+        volume_mounted: false
+        volume_writable: true
+        free_bytes: 10000
+    }
+    let (ok_unm, _, _) = stash_preview_transfer(srcs, sizes, existing, unmounted)
+    assert(!ok_unm)
+
+    // Read-only volume fails preview cleanly.
+    let ro = TransferTargetState {
+        target_dir: "/Volumes/RO/Drop"
+        volume_mounted: true
+        volume_writable: false
+        free_bytes: 10000
+    }
+    let (ok_ro, _, _) = stash_preview_transfer(srcs, sizes, existing, ro)
+    assert(!ok_ro)
+
+    // Insufficient free space fails preview cleanly.
+    let full = TransferTargetState {
+        target_dir: "/Volumes/Full/Drop"
+        volume_mounted: true
+        volume_writable: true
+        free_bytes: 500
+    }
+    let (ok_full, _, _) = stash_preview_transfer(srcs, sizes, existing, full)
+    assert(!ok_full)
+}
+
+test "g03_batch_receipt_and_undo_version_guard" {
+    let target = TransferTargetState {
+        target_dir: "/tmp/out"
+        volume_mounted: true
+        volume_writable: true
+        free_bytes: 50000
+    }
+    let r = stash_batch_receipt_new(target, 1200)
+    stash_batch_receipt_record(mut r, TransferItemReceipt {
+        src_path: "/tmp/in1.png"
+        dest_path: "/tmp/out/in1.png"
+        status: "ok"
+        reason: ""
+        undo_token: "u-1"
+    })
+    stash_batch_receipt_record(mut r, TransferItemReceipt {
+        src_path: "/tmp/in2.pdf"
+        dest_path: "/tmp/out/in2.pdf"
+        status: "failed"
+        reason: "read_only_volume"
+        undo_token: ""
+    })
+    assert(r.ok_count == 1 && r.failed_count == 1 && r.items.len() == 2)
+
+    let undo = UndoTargetRecord {
+        token: "u-1"
+        src_path: "/tmp/in1.png"
+        dest_path: "/tmp/out/in1.png"
+        content_hash: "sha256:v1"
+        created_sec: 1700000000
+        undone: false
+    }
+    assert(stash_undo_matches_version(undo, "sha256:v1"))
+    assert(!stash_undo_matches_version(undo, "sha256:v2-modified"))
+}

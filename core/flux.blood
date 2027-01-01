@@ -50,6 +50,13 @@ pub struct FluxActionSpec {
 }
 
 @derive(std.Json)
+pub struct FluxObjectMeta {
+    pub title: str
+    pub uri: str
+    pub mime_type: str
+}
+
+@derive(std.Json)
 pub struct FluxObject {
     pub schema_version: u32
     pub object_id: str
@@ -101,9 +108,7 @@ pub fn flux_kind_label(kind: FluxKind) -> str {
 pub fn flux_object_new(
     object_id: str,
     kind: FluxKind,
-    title: str,
-    uri: str,
-    mime_type: str,
+    meta: FluxObjectMeta,
     content_hash: str,
     mtime_sec: u64,
     byte_size: u64,
@@ -114,9 +119,9 @@ pub fn flux_object_new(
         schema_version: FLUX_SCHEMA_VERSION
         object_id: object_id.clone()
         kind: kind
-        title: title.clone()
-        uri: uri.clone()
-        mime_type: mime_type.clone()
+        title: meta.title.clone()
+        uri: meta.uri.clone()
+        mime_type: meta.mime_type.clone()
         revision: FluxSourceRevision {
             content_hash: content_hash.clone()
             mtime_sec: mtime_sec

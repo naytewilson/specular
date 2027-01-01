@@ -9,9 +9,11 @@ test "g01_all_seven_flux_kinds_and_compatible_actions" {
         let obj = flux_object_new(
             "obj-${id}",
             kind,
-            "Sample",
-            "file:///tmp/sample",
-            "application/octet-stream",
+            FluxObjectMeta {
+                title: "Sample"
+                uri: "file:///tmp/sample"
+                mime_type: "application/octet-stream"
+            },
             "sha256:aaa",
             1000,
             2048,
@@ -30,9 +32,11 @@ test "g01_stale_source_and_duplicate_transform_guards" {
     let doc = flux_object_new(
         "doc-42",
         .Document,
-        "Tax Form",
-        "file:///Users/test/tax.pdf",
-        "application/pdf",
+        FluxObjectMeta {
+            title: "Tax Form"
+            uri: "file:///Users/test/tax.pdf"
+            mime_type: "application/pdf"
+        },
         "sha256:1111",
         1700000000,
         4096,
@@ -61,18 +65,15 @@ test "g01_stale_source_and_duplicate_transform_guards" {
     assert(r1.0 == .Ready)
     assert(!r1.1.is_empty())
 
-    // Stale hash or mtime blocks execution until revalidated.
     let r_hash = flux_validate_transform(doc, "pdf.burn_pii", live_stale_hash, empty_seen)
     assert(r_hash.0 == .StaleSource)
     let r_mtime = flux_validate_transform(doc, "pdf.burn_pii", live_stale_mtime, empty_seen)
     assert(r_mtime.0 == .StaleSource)
 
-    // Duplicate idempotency key prevents duplicate re-transform.
     let seen: [str] = [r1.1]
     let r_dup = flux_validate_transform(doc, "pdf.burn_pii", live_same, seen)
     assert(r_dup.0 == .DuplicateSkipped)
 
-    // Incompatible action for Document is rejected cleanly.
     let r_bad = flux_validate_transform(doc, "img.strip_exif", live_same, empty_seen)
     assert(r_bad.0 == .IncompatibleAction)
 }
@@ -81,9 +82,11 @@ test "g01_provenance_chain_preserved_across_derivation" {
     let root = flux_object_new(
         "src-1",
         .Image,
-        "Scan",
-        "file:///Users/test/scan.png",
-        "image/png",
+        FluxObjectMeta {
+            title: "Scan"
+            uri: "file:///Users/test/scan.png"
+            mime_type: "image/png"
+        },
         "sha256:a0",
         100,
         5000,
