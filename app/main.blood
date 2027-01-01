@@ -523,9 +523,14 @@ pub fn main() -> u8 {
             }
             if (flag == "--open-hud") {
                 open_hud = 1
-            }
-            if (flag == "--after-workflow") {
+            } else if (flag == "--after-workflow") {
                 open_hud = 2
+            } else if (flag == "--daemon" || flag.starts_with("-psn_")) {
+                // Allowed daemon / LaunchServices entry flags
+            } else {
+                let cmd_json = std.json.encode(flag)
+                println_out("{\"ok\":false,\"executed\":false,\"error\":\"unknown_command\",\"command\":$cmd_json}")
+                return 1
             }
         }
         let cfg = load_settings(data_dir)

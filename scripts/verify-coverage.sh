@@ -144,18 +144,23 @@ startxref
 %%EOF
 PDFEOF
 
-    # Real valid MP4/M4A fixtures via ffmpeg if available, else repo motion reel / minimal fallback
-    if command -v ffmpeg >/dev/null 2>&1; then
-        ffmpeg -loglevel error -y -f lavfi -i color=c=0x1e293b:s=320x240:d=0.5 -f lavfi -i anullsrc=r=44100:cl=mono -shortest -c:v libx264 -pix_fmt yuv420p -c:a aac "$VID_IN" >/dev/null 2>&1 || true
-        ffmpeg -loglevel error -y -f lavfi -i anullsrc=r=44100:cl=mono -t 0.5 -c:a aac "$AUDIO_IN" >/dev/null 2>&1 || true
+    # Real valid MP4/M4A fixtures via ffmpeg (check standard Homebrew paths too)
+    FFMPEG_BIN="$(command -v ffmpeg 2>/dev/null || true)"
+    if [ -z "$FFMPEG_BIN" ] && [ -x /opt/homebrew/bin/ffmpeg ]; then
+        FFMPEG_BIN="/opt/homebrew/bin/ffmpeg"
+    fi
+    if [ -z "$FFMPEG_BIN" ] && [ -x /usr/local/bin/ffmpeg ]; then
+        FFMPEG_BIN="/usr/local/bin/ffmpeg"
+    fi
+    if [ -n "$FFMPEG_BIN" ]; then
+        "$FFMPEG_BIN" -loglevel error -y -f lavfi -i color=c=0x1e293b:s=320x240:d=0.5 -f lavfi -i anullsrc=r=44100:cl=mono -shortest -c:v libx264 -pix_fmt yuv420p -c:a aac "$VID_IN" >/dev/null 2>&1 || true
+        "$FFMPEG_BIN" -loglevel error -y -f lavfi -i anullsrc=r=44100:cl=mono -t 0.5 -c:a aac "$AUDIO_IN" >/dev/null 2>&1 || true
     elif [ -f "$ROOT/build/release-candidate/specular-v3.0.0-motion-reel.mp4" ]; then
         cp "$ROOT/build/release-candidate/specular-v3.0.0-motion-reel.mp4" "$VID_IN"
     fi
-    if [ ! -s "$VID_IN" ]; then
-        printf '0000ftypmp42' > "$VID_IN"
-    fi
-    if [ ! -s "$AUDIO_IN" ]; then
-        printf '0000ftypM4A ' > "$AUDIO_IN"
+    if [ ! -s "$VID_IN" ] || [ ! -s "$AUDIO_IN" ]; then
+        echo "FAIL: unable to create valid MP4/M4A fixtures (install ffmpeg or ensure audio fixture exists)" >&2
+        exit 1
     fi
 
     # Dedicated movable file for flux.route-drop so sample.json remains intact for later actions

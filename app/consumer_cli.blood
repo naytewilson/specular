@@ -571,15 +571,27 @@ pub fn dispatch_automation_cli(av: [str], data_dir: str) -> u8 needs { std.sys.F
         }
         let run_id = "auto-${rule_id}-${inode}"
         let pipe_res = run_pipeline_with_options(data_dir, run_id, path, out_dir, 0, 0, false)
-        // Stamp emitted outputs as self-writes so watching out_dir never triggers a loop.
+        // Stamp emitted outputs using their actual content digest so watching out_dir never triggers a loop.
         let loaded = load_pipeline_run(data_dir, run_id)
         if (loaded is .Some(pst)) {
             for ai in 0u64..pst.artifacts.len() {
+                let out_path = pst.artifacts[ai].output_path.clone()
+                let out_digest = digest.clone()
+                let hash_res = cc_run_worker("sha256", out_path, "", "")
+                if (hash_res.0 && hash_res.1.contains("\"sha256\":\"")) {
+                    let parts = hash_res.1.split("\"sha256\":\"")
+                    if (parts.len() >= 2) {
+                        let tail = parts[1].split("\"")
+                        if (tail.len() >= 1 && !tail[0].is_empty()) {
+                            out_digest = tail[0].clone()
+                        }
+                    }
+                }
                 specular_core.trigger_ledger_record_self_write(
                     mut store.ledger,
-                    pst.artifacts[ai].output_path,
+                    out_path,
                     0,
-                    digest,
+                    out_digest,
                 )
             }
         }

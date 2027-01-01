@@ -37,7 +37,9 @@ typedef void (^SpecularSupervisorProgressBlock)(NSString *stream, uint64_t total
 @property (nonatomic, assign) uint64_t stdoutTotalBytes;
 @property (nonatomic, assign) uint64_t stderrTotalBytes;
 @property (nonatomic, assign) uint64_t wallMs;
+@property (nonatomic, assign) uint64_t spawnMs;
 @property (nonatomic, assign) uint64_t peakFootprintBytes;
+@property (nonatomic, assign) uint64_t peakSimultaneousBytes;
 @property (nonatomic, assign) pid_t childPid;
 @property (nonatomic, copy) NSString *stdoutString;
 @property (nonatomic, copy) NSString *stderrString;

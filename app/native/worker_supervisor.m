@@ -296,6 +296,7 @@ SpecularSupervisorResult *SpecularSupervisorRun(
         return res;
     }
     res.childPid = pid;
+    uint64_t spawnMs = SpecularMonotonicMs() - startMs;
 
     dispatch_queue_t drainQ = dispatch_queue_create("com.specular.worker.supervisor.drain", DISPATCH_QUEUE_SERIAL);
     dispatch_group_t drainGroup = dispatch_group_create();
@@ -315,6 +316,7 @@ SpecularSupervisorResult *SpecularSupervisorRun(
 
     uint64_t deadlineMs = startMs + (uint64_t)(timeoutSec * 1000.0);
     uint64_t peakFootprint = 0;
+    uint64_t peakSimultaneous = 0;
     int status = 0;
     BOOL reaped = NO;
     BOOL timedOut = NO;
@@ -322,8 +324,12 @@ SpecularSupervisorResult *SpecularSupervisorRun(
 
     for (;;) {
         uint64_t fp = SpecularSamplePeakFootprint(pid);
+        uint64_t pfp = SpecularSamplePeakFootprint(getpid());
         if (fp > peakFootprint) {
             peakFootprint = fp;
+        }
+        if (pfp + fp > peakSimultaneous) {
+            peakSimultaneous = pfp + fp;
         }
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) {
@@ -343,7 +349,7 @@ SpecularSupervisorResult *SpecularSupervisorRun(
             SpecularKillProcessGroup(pid);
             break;
         }
-        usleep(15000);
+        usleep(5000);
     }
 
     if (!reaped) {
@@ -367,7 +373,9 @@ SpecularSupervisorResult *SpecularSupervisorRun(
     (void)errSrc;
 
     res.wallMs = SpecularMonotonicMs() - startMs;
+    res.spawnMs = spawnMs;
     res.peakFootprintBytes = peakFootprint;
+    res.peakSimultaneousBytes = peakSimultaneous;
     res.timedOut = timedOut;
     res.cancelled = cancelled;
     res.stdoutTotalBytes = outTotal;

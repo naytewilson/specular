@@ -1260,7 +1260,7 @@ static BOOL SpecularRecordMotionReel(NSString *outPath) {
     )];
     [studio addSubview:SpecularText(
         NSMakeRect(winW - 320.0, winH - 25.0, 300, 18),
-        @"120 Hz Liquid Glass · macOS 27",
+        @"60 Hz Liquid Glass · macOS 27",
         [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium],
         [NSColor colorWithWhite:1.0 alpha:0.90],
         NSTextAlignmentRight
@@ -2465,6 +2465,15 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
     NSUInteger pages = ((NSUInteger (*)(id, SEL))objc_msgSend)(doc, NSSelectorFromString(@"pageCount"));
 
     if ([mode isEqualToString:@"extract-text"]) {
+        BOOL locked = ((BOOL (*)(id, SEL))objc_msgSend)(doc, NSSelectorFromString(@"isLocked"));
+        if (locked) {
+            NSString *pw = SpecularResolveVaultPassword();
+            BOOL unlocked = (pw.length > 0) &&
+                ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(doc, NSSelectorFromString(@"unlockWithPassword:"), pw);
+            if (!unlocked) {
+                return @"{\"ok\":false,\"op\":\"extract-text\",\"error\":\"pdf_locked\"}";
+            }
+        }
         NSString *s = ((NSString *(*)(id, SEL))objc_msgSend)(doc, NSSelectorFromString(@"string")) ?: @"";
         *okOut = YES;
         return [NSString stringWithFormat:@"{\"ok\":true,\"op\":\"extract-text\",\"pages\":%lu,\"text\":\"%@\"}",

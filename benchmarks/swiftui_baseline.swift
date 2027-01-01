@@ -356,12 +356,10 @@ final class SwiftUIBaselineCoordinator: NSObject, NSApplicationDelegate {
             }
             p.waitUntilExit()
             let wall = nowMs() - t0
-            let estSpawn = min(wall, max(tSpawn, 0.5))
-            let estInit = min(max(wall - estSpawn, 0), 18.0)
-            let estCompute = max(wall - estSpawn - estInit, 0)
-            spawnTotal += estSpawn
-            initTotal += estInit
-            computeTotal += estCompute
+            let measSpawn = min(wall, tSpawn)
+            let measCompute = max(wall - measSpawn, 0)
+            spawnTotal += measSpawn
+            computeTotal += measCompute
 
             if p.terminationStatus == 0 {
                 if kind == "ocr" { ocrOk = true }

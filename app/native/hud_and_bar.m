@@ -1074,6 +1074,7 @@ static const CGFloat kHUDHeight = 428.0;
     BOOL pdfOk = NO;
     int childrenOk = 0;
     uint64_t peakChildFootprint = 0;
+    uint64_t peakSimultaneousFootprint = 0;
     uint64_t totalWorkerWallMs = 0;
     uint64_t spawnMsTotal = 0;
     uint64_t initMsTotal = 0;
@@ -1093,16 +1094,16 @@ static const CGFloat kHUDHeight = 428.0;
             uint64_t t1 = SpecularUptimeMs();
             uint64_t stepWall = (res.wallMs > 0) ? res.wallMs : (t1 >= t0 ? (t1 - t0) : 0);
             totalWorkerWallMs += stepWall;
-            // Estimate phase split when child does not report internal counters
-            uint64_t estSpawn = MIN(stepWall, 12ULL);
-            uint64_t estInit = MIN(stepWall > estSpawn ? (stepWall - estSpawn) : 0ULL, 18ULL);
-            uint64_t estCompute = stepWall > (estSpawn + estInit) ? (stepWall - estSpawn - estInit) : 0ULL;
-            spawnMsTotal += estSpawn;
-            initMsTotal += estInit;
-            computeMsTotal += estCompute;
+            uint64_t measSpawn = MIN(res.spawnMs, stepWall);
+            uint64_t measCompute = stepWall > measSpawn ? (stepWall - measSpawn) : 0ULL;
+            spawnMsTotal += measSpawn;
+            computeMsTotal += measCompute;
 
             if (res.peakFootprintBytes > peakChildFootprint) {
                 peakChildFootprint = res.peakFootprintBytes;
+            }
+            if (res.peakSimultaneousBytes > peakSimultaneousFootprint) {
+                peakSimultaneousFootprint = res.peakSimultaneousBytes;
             }
             if (res.ok && res.exitCode == 0) {
                 childrenOk++;
@@ -1142,7 +1143,7 @@ static const CGFloat kHUDHeight = 428.0;
             cutoutOk ? @"true" : @"false",
             pdfOk ? @"true" : @"false",
             (unsigned long long)peakChildFootprint,
-            (unsigned long long)peakChildFootprint,
+            (unsigned long long)peakSimultaneousFootprint,
             (unsigned long long)spawnMsTotal,
             (unsigned long long)initMsTotal,
             (unsigned long long)computeMsTotal,
