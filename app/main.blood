@@ -578,7 +578,7 @@ pub fn main() -> u8 {
             }
             if (flag == "--help" || flag == "-h") {
                 println_out("Specular ${specular_core.version()} — Native Blood 0.0.28 + macOS 27 Liquid Glass workspace engine")
-                println_out("Usage: Specular [--daemon | --open-hud | --after-workflow | --worker <op> ... | --state <cmd> ... | --self-test | --version]")
+                println_out("Usage: Specular [--daemon | --open-hud | --after-workflow | --worker <op> ... | --state <cmd> ... | --self-test | --version | action | ext | shortcut-bridge | pipeline | memory | intent | docs | media | continuum | echo | retrieval-eval | policy | context | journal | automation]")
                 return 0
             }
             if (flag == "--worker") {

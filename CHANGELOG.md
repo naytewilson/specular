@@ -8,7 +8,7 @@ All notable changes to **Specular** are documented in this file.
 - **Modular 5-Unit Native Host:** Split the Objective-C native host into five focused compilation units to isolate windowing, fluid rendering, input/watchers, forge/model inspection, and preferences/packaging concerns.
 - **Floating Hover-Pausing Undo Droplet & Collision-Safe Sibling Naming:** Added a floating Undo droplet that pauses its auto-dismiss timer while hovered, paired with collision-safe sibling naming on restore and batch outputs.
 - **Zero-Polling AirDrop & OCR Watcher:** Replaced periodic directory scanning with event-driven `sharingd` AirDrop quarantine and Vision OCR stash indexing.
-- **19-Op Capillary Forge Fan:** Expanded the contextual file action surface into a 19-operation capillary fan covering image, PDF, video, clipboard, and model-weight workflows.
+- **Unified Capillary Forge Fan (`17` HUD / `18` Core Forge / `47` `ActionRegistry`):** Contextual file action surface covering image, PDF, video, clipboard, and model-weight workflows.
 - **Magnetic Drag-Join & 16 pt Seam Grip:** Added magnetic drag-join window snapping with an interactive `16 pt` liquid seam grip for direct paired resizing on the Apple 8-point grid.
 - **Mid-Drag Deep-Folder Pour Router:** Enabled mid-drag hovering to route files directly into deep destination folders without releasing the drag session.
 - **Dock Window Fan & WinDrop:** Added a Dock-aligned window fan and WinDrop surface for quick window switching and direct drag-to-window drop actions.
@@ -58,6 +58,6 @@ All notable changes to **Specular** are documented in this file.
 - **Direct macOS 27 Liquid Glass Host & Ephemeral Worker Architecture (`specular`):**
   - Direct Objective-C `NSGlassEffectContainerView` + interactive `NSGlassEffectView` command HUD with zero SwiftUI runtime overhead and zero network sockets.
   - `< 250 µs` IOKit `AppleSmartBattery` wattage/cycle telemetry, `proc_pid_rusage` (`ri_energy_nj`) peak-energy process sensor, and `CoreAudio` active output route probe.
-  - Ephemeral `dlopen`-isolated `--worker` subprocess execution for Vision OCR, foreground subject isolation, `1/8th` face privacy mosaic + EXIF stripping, `300 DPI` destructive Quartz PDF PII redaction (post-verified to zero surviving PII bytes), AES-GCM PDF encryption, and `15 fps` GIF / `AVFoundation` video transforms — returning 100% of framework dirty pages to macOS on worker exit.
+  - Ephemeral `dlopen`-isolated `--worker` subprocess execution for Vision OCR, foreground subject isolation, `1/8th` face privacy mosaic + EXIF stripping, `300 DPI` destructive Quartz PDF PII redaction (post-verified across text, OCR, annotations, metadata, and raw bytes), `PDF Standard Security 128-bit AES (V4/AESV2)` PDF encryption, and `15 fps` GIF / `AVFoundation` video transforms — returning 100% of framework dirty pages to macOS on worker exit.
 - **Reproducible Open-Source Benchmark Suite (`benchmarks/`):**
   - Self-contained `benchmarks/swiftui_baseline.swift` and `benchmarks/run-benchmark.sh` comparing `Specular` against a monolithic SwiftUI `MenuBarExtra` + in-process Vision/PDFKit/AVFoundation baseline across Cold Idle, Active HUD, and Post-Workflow steady states via `vmmap --summary`.

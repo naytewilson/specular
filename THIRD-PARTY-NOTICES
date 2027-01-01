@@ -1,0 +1,18 @@
+# Third-Party Notices
+
+Specular v3.0.0 includes and depends on the following open-source packages from the Blood language standard package ecosystem:
+
+## `bsqlite` 0.1.0
+- Source: `https://github.com/anomalyco/blood` (rev `c3b7430d145e`)
+- License: MIT
+- Usage: Local on-disk SQLite 3 / FTS5 memory store (`app/memory_store.blood`).
+
+## `yaml` 0.1.0
+- Source: `https://github.com/anomalyco/blood` (rev `c3b7430d145e`)
+- License: MIT
+- Usage: Pure-Blood YAML 1.2.2 parsing and YAML-to-JSON conversion (`core/forge_docs.blood`).
+
+## `zip` 0.1.0
+- Source: `https://github.com/anomalyco/blood` (rev `c3b7430d145e`)
+- License: MIT
+- Usage: Pure-Blood ZIP archive inspection with path-traversal and zip-bomb guards (`core/forge_docs.blood`).

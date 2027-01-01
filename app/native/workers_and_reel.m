@@ -693,9 +693,9 @@ static void SpecularPopulateShowcase(NSView *canvas) {
         [stashDrop.bodyView addSubview:sc];
     }
 
-    // 5. v2.0.0 CAPABILITY BADGE STRIP (19-Op Forge, Undo Droplet, Deep AI X-Ray, Seam Grip, Edge Catcher)
+    // 5. v3.0.0 CAPABILITY BADGE STRIP (47-Action Forge, Undo Droplet, Deep AI X-Ray, Seam Grip, Edge Catcher)
     NSArray<NSString *> *v2Badges = @[
-        @"19-Op Forge",
+        @"47-Action Forge",
         @"Undo Droplet",
         @"Deep AI X-Ray",
         @"Seam Grip",
@@ -1480,8 +1480,8 @@ static BOOL SpecularRecordMotionReel(NSString *outPath) {
                 edgeLensLabel.alphaValue = expand;
                 [edgeCluster setStaticBoxes:boxes count:bc links:links linkCount:lc];
             } else if (t < 4.6) {
-                // ACT 3 (3.1s–4.6s): Edge AirDrop/OCR Stash & 19-Op Forge + Undo Droplet
-                overlay.actBadge = @"3 · Edge AirDrop/OCR Stash & 19-Op Forge + Undo Droplet";
+                // ACT 3 (3.1s–4.6s): Edge AirDrop/OCR Stash & 47-Action Forge + Undo Droplet
+                overlay.actBadge = @"3 · Edge AirDrop/OCR Stash & 47-Action Forge + Undo Droplet";
                 hudCluster.hidden = YES;
                 edgeCluster.hidden = NO;
                 winCluster.hidden = YES;
@@ -1765,19 +1765,100 @@ static BOOL SpecularWriteCleanPNG(CGImageRef cg, NSString *outPath) {
     return ok;
 }
 
+static NSString *SpecularRecognizeTextInCGImage(CGImageRef cg) {
+    if (!cg) {
+        return @"";
+    }
+    SpecularLoadFramework(@"Vision");
+    Class reqCls = NSClassFromString(@"VNRecognizeTextRequest");
+    Class hdlCls = NSClassFromString(@"VNImageRequestHandler");
+    if (!reqCls || !hdlCls) {
+        return @"";
+    }
+    id req = [[reqCls alloc] init];
+    id hdl = ((id (*)(id, SEL, CGImageRef, NSDictionary *))objc_msgSend)(
+        [hdlCls alloc], NSSelectorFromString(@"initWithCGImage:options:"), cg, @{});
+    NSError *err = nil;
+    BOOL ran = ((BOOL (*)(id, SEL, NSArray *, NSError **))objc_msgSend)(
+        hdl, NSSelectorFromString(@"performRequests:error:"), @[req], &err);
+    if (!ran) {
+        return @"";
+    }
+    NSArray *results = ((NSArray *(*)(id, SEL))objc_msgSend)(req, NSSelectorFromString(@"results"));
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (id obs in results) {
+        NSArray *cands = ((NSArray *(*)(id, SEL, NSUInteger))objc_msgSend)(
+            obs, NSSelectorFromString(@"topCandidates:"), 1);
+        if (cands.count > 0) {
+            NSString *str = ((NSString *(*)(id, SEL))objc_msgSend)(cands[0], NSSelectorFromString(@"string"));
+            if (str.length > 0) {
+                [lines addObject:str];
+            }
+        }
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
 static NSString *SpecularWorkerOCR(NSString *inPath, BOOL *okOut) {
     *okOut = NO;
+    if (inPath.length == 0) {
+        return @"";
+    }
+    BOOL isDir = NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:inPath isDirectory:&isDir] || isDir) {
+        return @"";
+    }
     if ([inPath.lowercaseString hasSuffix:@".pdf"]) {
         SpecularLoadFramework(@"PDFKit");
         Class cls = NSClassFromString(@"PDFDocument");
-        if (cls) {
-            id doc = ((id (*)(id, SEL, NSURL *))objc_msgSend)(
-                [cls alloc], NSSelectorFromString(@"initWithURL:"), [NSURL fileURLWithPath:inPath]);
-            if (doc) {
-                *okOut = YES;
-                return ((NSString *(*)(id, SEL))objc_msgSend)(doc, NSSelectorFromString(@"string")) ?: @"";
+        NSURL *inURL = [NSURL fileURLWithPath:inPath];
+        id doc = cls ? ((id (*)(id, SEL, NSURL *))objc_msgSend)(
+            [cls alloc], NSSelectorFromString(@"initWithURL:"), inURL) : nil;
+        CGPDFDocumentRef cgDoc = CGPDFDocumentCreateWithURL((__bridge CFURLRef)inURL);
+        if (!doc && !cgDoc) {
+            return @"";
+        }
+        NSMutableArray<NSString *> *chunks = [NSMutableArray array];
+        if (doc) {
+            NSString *vecTxt = ((NSString *(*)(id, SEL))objc_msgSend)(doc, NSSelectorFromString(@"string")) ?: @"";
+            NSString *trimmed = [vecTxt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (trimmed.length > 0) {
+                [chunks addObject:trimmed];
             }
         }
+        if (cgDoc) {
+            size_t nPages = CGPDFDocumentGetNumberOfPages(cgDoc);
+            for (size_t pi = 1; pi <= nPages; pi++) {
+                CGPDFPageRef pg = CGPDFDocumentGetPage(cgDoc, pi);
+                if (!pg) continue;
+                CGRect box = CGPDFPageGetBoxRect(pg, kCGPDFMediaBox);
+                double scale = 2.0;
+                size_t bw = (size_t)MAX(1.0, ceil(box.size.width * scale));
+                size_t bh = (size_t)MAX(1.0, ceil(box.size.height * scale));
+                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                CGContextRef bmp = CGBitmapContextCreate(NULL, bw, bh, 8, bw * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+                CGColorSpaceRelease(cs);
+                if (!bmp) continue;
+                CGContextSetRGBFillColor(bmp, 1.0, 1.0, 1.0, 1.0);
+                CGContextFillRect(bmp, CGRectMake(0, 0, bw, bh));
+                CGContextScaleCTM(bmp, scale, scale);
+                CGContextTranslateCTM(bmp, -box.origin.x, -box.origin.y);
+                CGContextDrawPDFPage(bmp, pg);
+                CGImageRef img = CGBitmapContextCreateImage(bmp);
+                CGContextRelease(bmp);
+                if (img) {
+                    NSString *ocrTxt = SpecularRecognizeTextInCGImage(img);
+                    CGImageRelease(img);
+                    NSString *t2 = [ocrTxt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (t2.length > 0 && ![chunks containsObject:t2]) {
+                        [chunks addObject:t2];
+                    }
+                }
+            }
+            CGPDFDocumentRelease(cgDoc);
+        }
+        *okOut = YES;
+        return [chunks componentsJoinedByString:@"\n"];
     }
     SpecularLoadFramework(@"Vision");
     CGImageRef cg = SpecularReadCGImage(inPath);

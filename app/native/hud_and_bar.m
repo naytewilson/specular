@@ -1049,7 +1049,7 @@ static const CGFloat kHUDHeight = 428.0;
     NSButton *b1 = SpecularButtonPill(NSMakeRect(16, 16, 60, 28), @"HUD", NO, nil, fg, 11.0, self, @selector(toggleCommandHUD:), 0);
     b1.toolTip = @"Toggle Command HUD";
     NSButton *b2 = SpecularButtonPill(NSMakeRect(82, 16, 62, 28), @"Forge", NO, nil, fg, 11.0, self, @selector(openForgePicker:), 0);
-    b2.toolTip = @"Open 19-Op Capillary Forge";
+    b2.toolTip = @"Open Unified Forge Action Fan";
     NSButton *b3 = SpecularButtonPill(NSMakeRect(150, 16, 82, 28), @"Clean Clip", NO, nil, fg, 11.0, self, @selector(cleanClipboard:), 0);
     b3.toolTip = @"Strip tracking parameters or format JSON on clipboard";
     NSButton *b4 = SpecularButtonPill(NSMakeRect(238, 16, 84, 28), @"Golden 62%", NO, nil, fg, 11.0, self, @selector(tileGoldenPair:), 0);
@@ -1263,12 +1263,16 @@ static const CGFloat kHUDHeight = 428.0;
             [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
             fg, NSTextAlignmentLeft
         )];
-        NSArray<NSString *> *modLabels = @[@"⌃⌃ Ctrl", @"⌥⌥ Opt", @"⇧⇧ Shift", @"⌘⌘ Cmd"];
         for (uint32_t i = 0; i < 4; i++) {
+            uint8_t mbuf[64] = {0};
+            uint32_t mlen = specular_cb_modifier_label(i + 1, mbuf, sizeof(mbuf));
+            NSString *mlabel = mlen > 0
+                ? [[NSString alloc] initWithBytes:mbuf length:mlen encoding:NSUTF8StringEncoding]
+                : @"Ctrl";
             BOOL sel = (_hotkeyModifier == (i + 1));
             NSButton *mb = SpecularButtonPill(
                 NSMakeRect(140 + i * 86.0, 226, 80, 28),
-                modLabels[i], sel, nil, (sel ? [NSColor whiteColor] : fg),
+                mlabel, sel, nil, (sel ? [NSColor whiteColor] : fg),
                 11.0, self, @selector(selectHotkeyModifier:), (NSInteger)(i + 1)
             );
             mb.toolTip = @"Select double-tap modifier to toggle HUD";
@@ -1368,7 +1372,7 @@ static const CGFloat kHUDHeight = 428.0;
     // Fused Lower Action Shelf
     NSButton *forgeBtn = SpecularButtonPill(
         NSMakeRect(60, 30, 152, 32), @"Inspect & Forge…", NO, nil, fg, 11.5, self, @selector(openForgePicker:), 0);
-    forgeBtn.toolTip = @"Pick any file or CoreML bundle to open the 19-operation Capillary Forge fan";
+    forgeBtn.toolTip = @"Pick any file or CoreML bundle to open the Unified Forge fan";
     NSButton *goldenBtn = SpecularButtonPill(
         NSMakeRect(220, 30, 146, 32), @"Golden 62% Stage", NO, nil, fg, 11.5, self, @selector(tileGoldenPair:), 0);
     goldenBtn.toolTip = @"Tile front two windows at the 62% golden split";
@@ -1556,7 +1560,7 @@ static const CGFloat kHUDHeight = 428.0;
 }
 
 // ============================================================================
-// W1C Interactive 19-Operation Capillary Forge Action Fan & Model X-Ray Card
+// Interactive Capillary Forge Action Fan & Model X-Ray Card
 // ============================================================================
 
 - (NSArray<NSDictionary<NSString *, NSString *> *> *)forgeOpsForPath:(NSString *)path {
