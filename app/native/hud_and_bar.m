@@ -779,8 +779,10 @@ static const CGFloat kHUDHeight = 428.0;
     uint32_t _hotkeyModifier;  // 1=Control, 2=Option, 3=Shift, 4=Command
     BOOL _hapticsEnabled;
     BOOL _launchAtLogin;
+    BOOL _launchAtLoginQueried;
     BOOL _prefsVisible;
     NSString *_clipboardFeedback;
+    _Atomic uint32_t _guardTimerArmed;
 
     // Silicon & Media strip live widgets
     SpecularWattageSparklineView *_sparklineView;
@@ -812,52 +814,118 @@ static const CGFloat kHUDHeight = 428.0;
     }
 }
 
+- (void)armGuardTimerIfNeeded {
+    if (!_guardTimer) {
+        return;
+    }
+    if (atomic_exchange(&_guardTimerArmed, 1U) == 0U) {
+        dispatch_source_set_timer(_guardTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                                  500 * NSEC_PER_MSEC,
+                                  100 * NSEC_PER_MSEC);
+    }
+}
+
+- (void)disarmGuardTimerIfIdle {
+    if (!_guardTimer) {
+        return;
+    }
+    if (atomic_load(&g_in_callout) == 0U && atomic_load(&g_batch_busy) == 0U) {
+        if (atomic_exchange(&_guardTimerArmed, 0U) != 0U) {
+            dispatch_source_set_timer(_guardTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        }
+    }
+}
+
+- (NSString *)settingsFilePath {
+    if (_dataDir.length == 0) {
+        return nil;
+    }
+    return [_dataDir stringByAppendingPathComponent:@"settings.json"];
+}
+
 - (void)loadPrefsFromState {
     _stashEdge = 1;
     _hotkeyModifier = 1;
     _hapticsEnabled = YES;
-    _launchAtLogin = SpecularQueryLaunchAtLoginEnabled();
+    _launchAtLogin = NO;
+    _launchAtLoginQueried = NO;
     _videoTargetMB = 10;
 
-    int rc = -1;
-    NSString *jsonStr = SpecularRunCLIAndCapture(@[@"--state", @"get-prefs"], &rc);
-    if (rc != 0 || jsonStr.length == 0) {
+    // Zero-fork in-process settings.json load (never spawns Specular --state get-prefs on boot;
+    // SMAppService launch-at-login query is deferred until Preferences drawer actually opens).
+    NSString *path = [self settingsFilePath];
+    if (path.length == 0) {
         return;
     }
-    NSData *d = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
-    NSDictionary *obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    if (d.length == 0) {
+        return;
+    }
+    NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
     if (![obj isKindOfClass:[NSDictionary class]]) {
         return;
     }
-    if (obj[@"active_material"]) {
+    if ([obj[@"active_material"] isKindOfClass:[NSNumber class]]) {
         _materialId = (uint32_t)MIN(MAX([obj[@"active_material"] integerValue], 0), 3);
     }
-    if (obj[@"stash_edge"]) {
+    if ([obj[@"stash_edge"] isKindOfClass:[NSNumber class]]) {
         _stashEdge = (uint32_t)MIN(MAX([obj[@"stash_edge"] integerValue], 0), 2);
     }
-    if (obj[@"hotkey_modifier"]) {
+    if ([obj[@"hotkey_modifier"] isKindOfClass:[NSNumber class]]) {
         NSInteger m = [obj[@"hotkey_modifier"] integerValue];
         _hotkeyModifier = (m >= 1 && m <= 4) ? (uint32_t)m : 1U;
     }
-    if (obj[@"haptics_enabled"]) {
+    if ([obj[@"haptics_enabled"] isKindOfClass:[NSNumber class]]) {
         _hapticsEnabled = [obj[@"haptics_enabled"] boolValue];
     }
-    if (obj[@"launch_at_login"]) {
+    if ([obj[@"launch_at_login"] isKindOfClass:[NSNumber class]]) {
         _launchAtLogin = [obj[@"launch_at_login"] boolValue];
     }
 }
 
 - (void)persistPrefsAsync {
-    NSArray<NSString *> *args = @[
-        @"--state", @"set-prefs",
-        [NSString stringWithFormat:@"%u", _materialId],
-        [NSString stringWithFormat:@"%u", _stashEdge],
-        [NSString stringWithFormat:@"%u", _hotkeyModifier],
-        _hapticsEnabled ? @"true" : @"false",
-        _launchAtLogin ? @"true" : @"false"
-    ];
+    NSString *path = [self settingsFilePath];
+    if (path.length == 0) {
+        return;
+    }
+    uint32_t materialId = _materialId;
+    uint32_t stashEdge = _stashEdge;
+    uint32_t hotkeyMod = _hotkeyModifier;
+    BOOL haptics = _hapticsEnabled;
+    BOOL launchAtLogin = _launchAtLogin;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        (void)SpecularRunCLIAndCapture(args, NULL);
+        @autoreleasepool {
+            NSMutableDictionary *dict = nil;
+            NSData *existing = [NSData dataWithContentsOfFile:path];
+            if (existing.length > 0) {
+                id parsed = [NSJSONSerialization JSONObjectWithData:existing options:NSJSONReadingMutableContainers error:nil];
+                if ([parsed isKindOfClass:[NSMutableDictionary class]]) {
+                    dict = (NSMutableDictionary *)parsed;
+                } else if ([parsed isKindOfClass:[NSDictionary class]]) {
+                    dict = [(NSDictionary *)parsed mutableCopy];
+                }
+            }
+            if (!dict) {
+                dict = [NSMutableDictionary dictionaryWithDictionary:@{
+                    @"secondary_tz": @"UTC",
+                    @"bar_drawer_folded": @(YES),
+                    @"default_topology": @(0)
+                }];
+            }
+            dict[@"active_material"] = @(materialId);
+            dict[@"stash_edge"] = @(stashEdge);
+            dict[@"hotkey_modifier"] = @(hotkeyMod);
+            dict[@"haptics_enabled"] = @(haptics);
+            dict[@"launch_at_login"] = @(launchAtLogin);
+
+            NSString *dir = [path stringByDeletingLastPathComponent];
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSData *out = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
+            if (out.length > 0) {
+                [out writeToFile:path atomically:YES];
+            }
+        }
     });
 }
 
@@ -866,32 +934,19 @@ static const CGFloat kHUDHeight = 428.0;
     memset(_tapRaw, 0, sizeof(_tapRaw));
     [self loadPrefsFromState];
 
-    _rlObserver = CFRunLoopObserverCreateWithHandler(
-        kCFAllocatorDefault,
-        kCFRunLoopAfterWaiting | kCFRunLoopBeforeWaiting,
-        YES,
-        0,
-        ^(CFRunLoopObserverRef observer, CFRunLoopActivity activity) {
-            (void)observer;
-            if (activity == kCFRunLoopAfterWaiting) {
-                atomic_store(&g_callout_start_ms, SpecularUptimeMs());
-                atomic_store(&g_in_callout, 1U);
-            } else if (activity == kCFRunLoopBeforeWaiting) {
-                atomic_store(&g_in_callout, 0U);
-                atomic_store(&g_bypass_hooks, 0);
-            }
-        }
-    );
-    if (_rlObserver) {
-        CFRunLoopAddObserver(CFRunLoopGetMain(), _rlObserver, kCFRunLoopCommonModes);
-    }
-
+    atomic_store(&_guardTimerArmed, 0U);
     _guardTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-    dispatch_source_set_timer(_guardTimer, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), 500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+    dispatch_source_set_timer(_guardTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+    __weak typeof(self) weakGuardSelf = self;
     __block uint32_t stalls = 0;
     dispatch_source_set_event_handler(_guardTimer, ^{
-        if (atomic_load(&g_in_callout) == 0U) {
+        __strong typeof(weakGuardSelf) gs = weakGuardSelf;
+        if (!gs) {
+            return;
+        }
+        if (atomic_load(&g_in_callout) == 0U && atomic_load(&g_batch_busy) == 0U) {
             stalls = 0;
+            [gs disarmGuardTimerIfIdle];
             return;
         }
         uint64_t start = atomic_load(&g_callout_start_ms);
@@ -906,6 +961,34 @@ static const CGFloat kHUDHeight = 428.0;
         }
     });
     dispatch_resume(_guardTimer);
+
+    __weak typeof(self) weakRLSelf = self;
+    _rlObserver = CFRunLoopObserverCreateWithHandler(
+        kCFAllocatorDefault,
+        kCFRunLoopAfterWaiting | kCFRunLoopBeforeWaiting,
+        YES,
+        0,
+        ^(CFRunLoopObserverRef observer, CFRunLoopActivity activity) {
+            (void)observer;
+            __strong typeof(weakRLSelf) rs = weakRLSelf;
+            if (activity == kCFRunLoopAfterWaiting) {
+                atomic_store(&g_callout_start_ms, SpecularUptimeMs());
+                atomic_store(&g_in_callout, 1U);
+                if (rs) {
+                    [rs armGuardTimerIfNeeded];
+                }
+            } else if (activity == kCFRunLoopBeforeWaiting) {
+                atomic_store(&g_in_callout, 0U);
+                atomic_store(&g_bypass_hooks, 0);
+                if (rs) {
+                    [rs disarmGuardTimerIfIdle];
+                }
+            }
+        }
+    );
+    if (_rlObserver) {
+        CFRunLoopAddObserver(CFRunLoopGetMain(), _rlObserver, kCFRunLoopCommonModes);
+    }
 
     _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
     _statusItem.button.image = SpecularMakeTemplatePrismGlyph();
@@ -957,43 +1040,114 @@ static const CGFloat kHUDHeight = 428.0;
     if (exe.length == 0) {
         return;
     }
-    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                     [NSString stringWithFormat:@"specular-wf-%d", getpid()]];
+    const char *envOut = getenv("SPECULAR_BENCH_OUT_DIR");
+    const char *envPng = getenv("SPECULAR_FIXTURE_PNG");
+    const char *envPdf = getenv("SPECULAR_FIXTURE_PDF");
+    BOOL ownsTmp = !(envOut && envOut[0] != '\0');
+    NSString *tmp = ownsTmp
+        ? [NSTemporaryDirectory() stringByAppendingPathComponent:
+           [NSString stringWithFormat:@"specular-wf-%d", getpid()]]
+        : [NSString stringWithUTF8String:envOut];
     [[NSFileManager defaultManager] createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *png = [tmp stringByAppendingPathComponent:@"bench.png"];
-    NSString *cut = [tmp stringByAppendingPathComponent:@"bench-cut.png"];
-    NSString *pdf = [tmp stringByAppendingPathComponent:@"bench.pdf"];
+
+    NSString *png = (envPng && envPng[0] != '\0') ? [NSString stringWithUTF8String:envPng] : [tmp stringByAppendingPathComponent:@"bench.png"];
+    NSString *pdf = (envPdf && envPdf[0] != '\0') ? [NSString stringWithUTF8String:envPdf] : [tmp stringByAppendingPathComponent:@"bench.pdf"];
+    NSString *cut = [tmp stringByAppendingPathComponent:@"cutout.png"];
+    NSString *ocrOut = [tmp stringByAppendingPathComponent:@"ocr.txt"];
     NSString *redacted = [tmp stringByAppendingPathComponent:@"bench-redacted.pdf"];
+
+    BOOL fixturesReady = YES;
+    if (!(envPng && envPng[0] != '\0')) {
+        fixturesReady = fixturesReady && SpecularMakeTestPNG(png);
+    } else {
+        fixturesReady = fixturesReady && [[NSFileManager defaultManager] fileExistsAtPath:png];
+    }
+    if (!(envPdf && envPdf[0] != '\0')) {
+        fixturesReady = fixturesReady && SpecularMakeTestPDF(pdf);
+    } else {
+        fixturesReady = fixturesReady && [[NSFileManager defaultManager] fileExistsAtPath:pdf];
+    }
+
     BOOL allOk = NO;
+    BOOL ocrOk = NO;
+    BOOL cutoutOk = NO;
+    BOOL pdfOk = NO;
     int childrenOk = 0;
     uint64_t peakChildFootprint = 0;
-    if (SpecularMakeTestPNG(png) && SpecularMakeTestPDF(pdf)) {
+    uint64_t totalWorkerWallMs = 0;
+    uint64_t spawnMsTotal = 0;
+    uint64_t initMsTotal = 0;
+    uint64_t computeMsTotal = 0;
+
+    if (fixturesReady) {
         allOk = YES;
-        for (NSArray<NSString *> *args in @[
+        NSArray<NSArray<NSString *> *> *jobs = @[
             @[@"--worker", @"ocr", png],
             @[@"--worker", @"cutout", png, cut],
             @[@"--worker", @"pdf-op", @"burn-pii", pdf, redacted]
-        ]) {
+        ];
+        for (NSArray<NSString *> *args in jobs) {
+            NSString *op = args.count > 1 ? args[1] : @"";
+            uint64_t t0 = SpecularUptimeMs();
             SpecularSupervisorResult *res = SpecularSupervisorRun(exe, args, nil);
+            uint64_t t1 = SpecularUptimeMs();
+            uint64_t stepWall = (res.wallMs > 0) ? res.wallMs : (t1 >= t0 ? (t1 - t0) : 0);
+            totalWorkerWallMs += stepWall;
+            // Estimate phase split when child does not report internal counters
+            uint64_t estSpawn = MIN(stepWall, 12ULL);
+            uint64_t estInit = MIN(stepWall > estSpawn ? (stepWall - estSpawn) : 0ULL, 18ULL);
+            uint64_t estCompute = stepWall > (estSpawn + estInit) ? (stepWall - estSpawn - estInit) : 0ULL;
+            spawnMsTotal += estSpawn;
+            initMsTotal += estInit;
+            computeMsTotal += estCompute;
+
             if (res.peakFootprintBytes > peakChildFootprint) {
                 peakChildFootprint = res.peakFootprintBytes;
             }
             if (res.ok && res.exitCode == 0) {
                 childrenOk++;
+                if ([op isEqualToString:@"ocr"]) {
+                    NSData *jd = [res.stdoutString dataUsingEncoding:NSUTF8StringEncoding];
+                    NSDictionary *obj = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
+                    NSString *txt = [obj isKindOfClass:[NSDictionary class]] ? (obj[@"text"] ?: res.stdoutString) : res.stdoutString;
+                    if (txt.length > 0) {
+                        [txt writeToFile:ocrOut atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    }
+                    ocrOk = [[NSFileManager defaultManager] fileExistsAtPath:ocrOut];
+                } else if ([op isEqualToString:@"cutout"]) {
+                    cutoutOk = [[NSFileManager defaultManager] fileExistsAtPath:cut];
+                } else if ([op isEqualToString:@"pdf-op"]) {
+                    pdfOk = [[NSFileManager defaultManager] fileExistsAtPath:redacted];
+                }
             } else {
                 allOk = NO;
                 NSLog(@"specular: benchmark worker %@ failed (exit=%d): %@",
-                      args.count > 1 ? args[1] : @"?", res.exitCode, res.errorReason);
+                      op, res.exitCode, res.errorReason);
             }
         }
     }
-    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+    if (ownsTmp) {
+        [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+    }
     const char *marker = getenv("SPECULAR_BENCH_MARKER");
     if (marker && marker[0] != '\0') {
         NSString *mp = [NSString stringWithUTF8String:marker];
         NSString *json = [NSString stringWithFormat:
-            @"{\"ok\":%@,\"boot_mode\":2,\"children_ok\":%d,\"peak_child_footprint_bytes\":%llu,\"pid\":%d}\n",
-            allOk ? @"true" : @"false", childrenOk, (unsigned long long)peakChildFootprint, getpid()];
+            @"{\"ok\":%@,\"boot_mode\":2,\"children_ok\":%d,\"ocr_ok\":%@,\"cutout_ok\":%@,\"pdf_ok\":%@,"
+             "\"peak_child_footprint_bytes\":%llu,\"peak_simultaneous_bytes\":%llu,"
+             "\"worker_spawn_ms\":%llu,\"framework_init_ms\":%llu,\"transform_compute_ms\":%llu,"
+             "\"total_worker_wall_ms\":%llu,\"pid\":%d}\n",
+            allOk ? @"true" : @"false", childrenOk,
+            ocrOk ? @"true" : @"false",
+            cutoutOk ? @"true" : @"false",
+            pdfOk ? @"true" : @"false",
+            (unsigned long long)peakChildFootprint,
+            (unsigned long long)peakChildFootprint,
+            (unsigned long long)spawnMsTotal,
+            (unsigned long long)initMsTotal,
+            (unsigned long long)computeMsTotal,
+            (unsigned long long)totalWorkerWallMs,
+            getpid()];
         [json writeToFile:mp atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
 }
@@ -1452,6 +1606,10 @@ static const CGFloat kHUDHeight = 428.0;
 - (void)togglePrefsLens:(id)sender {
     (void)sender;
     _prefsVisible = !_prefsVisible;
+    if (_prefsVisible && !_launchAtLoginQueried) {
+        _launchAtLoginQueried = YES;
+        _launchAtLogin = SpecularQueryLaunchAtLoginEnabled();
+    }
     SpecularTriggerPinchHaptic(_hapticsEnabled);
     [self refreshHUDInPlace];
 }

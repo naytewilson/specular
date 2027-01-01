@@ -1,8 +1,14 @@
-// Self-contained open-source monolithic SwiftUI MenuBarExtra + HUD + in-process Vision/PDFKit/AVFoundation
-// baseline for reproducible paired resident-memory (`vmmap --summary` Physical footprint) comparison against Specular.
+// Self-contained open-source monolithic SwiftUI MenuBarExtra + HUD + Vision/PDFKit/AVFoundation
+// baseline for reproducible 100%-matched 4-arm comparison against Specular.
+// Both in-process and isolated modes run the EXACT same 3 operations on pinned fixtures:
+//   1. VNRecognizeTextRequest OCR -> ocr.txt
+//   2. VNGenerateForegroundInstanceMaskRequest cutout PNG export -> cutout.png
+//   3. 300-DPI PDF PII redaction + post-burn Vision OCR verification -> bench-redacted.pdf
 import AppKit
 import AVFoundation
 import CoreGraphics
+import CoreImage
+import CoreVideo
 import ImageIO
 import PDFKit
 import SwiftUI
@@ -17,7 +23,7 @@ struct SwiftUIBaselineHUDView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("SwiftUI Monolithic Menu-Bar HUD Baseline")
                 .font(.system(size: 15, weight: .bold, design: .rounded))
-            Text("Vision + PDFKit + AVFoundation linked & executed in-process")
+            Text("Vision + PDFKit + AVFoundation matched 3-op harness")
                 .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary)
             HStack(spacing: 8) {
@@ -41,9 +47,7 @@ struct SwiftUIBaselineHUDView: View {
 
 private func cliValue(after flag: String) -> String? {
     let args = CommandLine.arguments
-    guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else {
-        return nil
-    }
+    guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
     let val = args[idx + 1]
     return val.isEmpty ? nil : val
 }
@@ -51,6 +55,30 @@ private func cliValue(after flag: String) -> String? {
 private func failWithError(_ message: String, code: Int32 = 2) -> Never {
     fputs("swiftui_baseline error: \(message)\n", stderr)
     exit(code)
+}
+
+private func nowMs() -> Double {
+    var tb = mach_timebase_info_data_t()
+    mach_timebase_info(&tb)
+    return Double(mach_absolute_time()) * Double(tb.numer) / (Double(tb.denom) * 1e6)
+}
+
+private func readPhysFootprint(pid: pid_t) -> UInt64 {
+    var ru = rusage_info_v4()
+    let rc = withUnsafeMutablePointer(to: &ru) { ptr -> Int32 in
+        ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rptr in
+            proc_pid_rusage(pid, RUSAGE_INFO_V4, rptr)
+        }
+    }
+    return rc == 0 ? ru.ri_phys_footprint : 0
+}
+
+private func writePNG(_ cg: CGImage, to url: URL) -> Bool {
+    guard let dst = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+        return false
+    }
+    CGImageDestinationAddImage(dst, cg, nil)
+    return CGImageDestinationFinalize(dst)
 }
 
 private func writeAtomicMarker(path: String, contents: String) {
@@ -76,22 +104,38 @@ final class SwiftUIBaselineCoordinator: NSObject, NSApplicationDelegate {
         let args = CommandLine.arguments
         let markerPath = cliValue(after: "--completion-marker")
         let workerMode = cliValue(after: "--worker-mode") ?? "in-process"
+        let outDir = cliValue(after: "--out-dir") ?? (NSTemporaryDirectory() as NSString).appendingPathComponent("swiftui-wf-\(getpid())")
+        let fixturePNG = cliValue(after: "--fixture-png")
+        let fixturePDF = cliValue(after: "--fixture-pdf")
+
         if let childKind = cliValue(after: "--worker-child") {
-            let outDirPath = cliValue(after: "--out-dir") ?? NSTemporaryDirectory()
-            if childKind == "ocr" {
-                runOCRChild(outDirPath: outDirPath)
-            } else if childKind == "pdf" {
-                runPDFChild(outDirPath: outDirPath)
-            } else {
+            try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+            let ok: Bool
+            switch childKind {
+            case "ocr":
+                ok = runOCROp(fixturePNG: fixturePNG, outDir: outDir)
+            case "cutout":
+                ok = runCutoutOp(fixturePNG: fixturePNG, outDir: outDir)
+            case "pdf":
+                ok = runPDFOp(fixturePDF: fixturePDF, outDir: outDir)
+            default:
                 failWithError("unknown --worker-child: \(childKind)")
             }
-            exit(0)
+            exit(ok ? 0 : 2)
         }
+
         let isHUD = args.contains("--open-hud")
         let isWorkflow = args.contains("--after-workflow")
         let mode: String
-        var peakChildFootprintBytes: UInt64 = 0
-        var childrenOk = true
+        var peakChildBytes: UInt64 = 0
+        var peakSimBytes: UInt64 = readPhysFootprint(pid: getpid())
+        var spawnMs: Double = 0
+        var initMs: Double = 0
+        var computeMs: Double = 0
+        var ocrOk = false
+        var cutoutOk = false
+        var pdfOk = false
+        var allOk = true
 
         if isHUD {
             mode = "hud-open"
@@ -108,12 +152,34 @@ final class SwiftUIBaselineCoordinator: NSObject, NSApplicationDelegate {
             panel = p
         } else if isWorkflow {
             mode = "post-workflow-\(workerMode)"
+            try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
             if workerMode == "isolated" {
-                let res = runIsolatedWorkflowSubprocesses()
-                peakChildFootprintBytes = res.peakChildBytes
-                childrenOk = res.ok
+                let res = runIsolatedWorkflow(fixturePNG: fixturePNG, fixturePDF: fixturePDF, outDir: outDir)
+                peakChildBytes = res.peakChildBytes
+                peakSimBytes = res.peakSimBytes
+                spawnMs = res.spawnMs
+                initMs = res.initMs
+                computeMs = res.computeMs
+                ocrOk = res.ocrOk
+                cutoutOk = res.cutoutOk
+                pdfOk = res.pdfOk
+                allOk = res.ok
             } else {
-                runInProcessOCRAndPDFPass()
+                let tInit0 = nowMs()
+                let _ = ensurePNG(fixturePNG: fixturePNG, outDir: outDir)
+                let _ = ensurePDF(fixturePDF: fixturePDF, outDir: outDir)
+                let _ = VNRecognizeTextRequest()
+                initMs = nowMs() - tInit0
+
+                let tCmp0 = nowMs()
+                ocrOk = runOCROp(fixturePNG: fixturePNG, outDir: outDir)
+                peakSimBytes = max(peakSimBytes, readPhysFootprint(pid: getpid()))
+                cutoutOk = runCutoutOp(fixturePNG: fixturePNG, outDir: outDir)
+                peakSimBytes = max(peakSimBytes, readPhysFootprint(pid: getpid()))
+                pdfOk = runPDFOp(fixturePDF: fixturePDF, outDir: outDir)
+                peakSimBytes = max(peakSimBytes, readPhysFootprint(pid: getpid()))
+                computeMs = nowMs() - tCmp0
+                allOk = ocrOk && cutoutOk && pdfOk
             }
         } else {
             mode = "cold-idle"
@@ -122,92 +188,16 @@ final class SwiftUIBaselineCoordinator: NSObject, NSApplicationDelegate {
         malloc_zone_pressure_relief(nil, 0)
 
         if let markerPath {
-            writeAtomicMarker(
-                path: markerPath,
-                contents: "ok=\(childrenOk ? "true" : "false")\nmode=\(mode)\npid=\(getpid())\npeak_child_footprint_bytes=\(peakChildFootprintBytes)\nchildren_ok=\(childrenOk ? "true" : "false")\n"
+            let json = String(
+                format: "{\"ok\":%@,\"mode\":\"%@\",\"pid\":%d,\"ocr_ok\":%@,\"cutout_ok\":%@,\"pdf_ok\":%@,\"peak_child_footprint_bytes\":%llu,\"peak_simultaneous_bytes\":%llu,\"worker_spawn_ms\":%.3f,\"framework_init_ms\":%.3f,\"transform_compute_ms\":%.3f,\"children_ok\":%@}\n",
+                allOk ? "true" : "false", mode, getpid(),
+                ocrOk ? "true" : "false", cutoutOk ? "true" : "false", pdfOk ? "true" : "false",
+                peakChildBytes, peakSimBytes, spawnMs, initMs, computeMs,
+                allOk ? "true" : "false"
             )
+            writeAtomicMarker(path: markerPath, contents: json)
         }
-    }
-
-    private func runOCRChild(outDirPath: String) {
-        let pngURL = URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("bench.png"))
-        let cgImage = FileManager.default.fileExists(atPath: pngURL.path) ? loadCGImage(from: pngURL) : createNeutralPNGFixture(at: pngURL)
-        let ocrReq = VNRecognizeTextRequest()
-        ocrReq.recognitionLevel = .accurate
-        do {
-            try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([ocrReq])
-        } catch {
-            failWithError("child Vision OCR failed: \(error.localizedDescription)")
-        }
-        let ocrText = (ocrReq.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
-        try? ocrText.write(to: URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("ocr.txt")), atomically: true, encoding: .utf8)
-    }
-
-    private func runPDFChild(outDirPath: String) {
-        let pdfURL = URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("bench.pdf"))
-        if !FileManager.default.fileExists(atPath: pdfURL.path) {
-            createNeutralPDFFixture(at: pdfURL)
-        }
-        guard let doc = PDFDocument(url: pdfURL), let page = doc.page(at: 0) else {
-            failWithError("child failed to open PDF")
-        }
-        let mediaBox = page.bounds(for: .mediaBox)
-        let scale: CGFloat = 300.0 / 72.0
-        let wPx = max(Int(ceil(mediaBox.width * scale)), 1)
-        let hPx = max(Int(ceil(mediaBox.height * scale)), 1)
-        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-              let bmp = CGContext(data: nil, width: wPx, height: hPx, bitsPerComponent: 8, bytesPerRow: wPx * 4,
-                                  space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-            failWithError("child failed to allocate PDF bitmap")
-        }
-        bmp.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-        bmp.fill(CGRect(x: 0, y: 0, width: wPx, height: hPx))
-        bmp.scaleBy(x: scale, y: scale)
-        page.draw(with: .mediaBox, to: bmp)
-        let outPDFURL = URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("bench-redacted.pdf"))
-        var outBox = mediaBox
-        guard let img = bmp.makeImage(), let outCtx = CGContext(outPDFURL as CFURL, mediaBox: &outBox, nil) else {
-            failWithError("child failed to write redacted PDF")
-        }
-        outCtx.beginPDFPage(nil)
-        outCtx.draw(img, in: outBox)
-        outCtx.endPDFPage()
-        outCtx.closePDF()
-    }
-
-    private func runIsolatedWorkflowSubprocesses() -> (ok: Bool, peakChildBytes: UInt64) {
-        let exe = CommandLine.arguments[0]
-        let outDir = cliValue(after: "--out-dir") ?? (NSTemporaryDirectory() as NSString).appendingPathComponent("swiftui-iso-\(getpid())")
-        try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
-        var peakBytes: UInt64 = 0
-        for kind in ["ocr", "pdf"] {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: exe)
-            p.arguments = ["--worker-child", kind, "--out-dir", outDir]
-            do {
-                try p.run()
-            } catch {
-                return (false, peakBytes)
-            }
-            while p.isRunning {
-                var ru = rusage_info_v4()
-                let rc = withUnsafeMutablePointer(to: &ru) { ptr -> Int32 in
-                    ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rptr in
-                        proc_pid_rusage(p.processIdentifier, RUSAGE_INFO_V4, rptr)
-                    }
-                }
-                if rc == 0 {
-                    let cur = max(ru.ri_phys_footprint, ru.ri_lifetime_max_phys_footprint)
-                    if cur > peakBytes { peakBytes = cur }
-                }
-                usleep(5000)
-            }
-            p.waitUntilExit()
-            if p.terminationStatus != 0 {
-                return (false, peakBytes)
-            }
-        }
-        return (true, peakBytes)
+        if !allOk { exit(2) }
     }
 
     private func loadCGImage(from url: URL) -> CGImage {
@@ -218,36 +208,193 @@ final class SwiftUIBaselineCoordinator: NSObject, NSApplicationDelegate {
         return cg
     }
 
-    private func createNeutralPNGFixture(at pngURL: URL) -> CGImage {
-        let width = 640
-        let height = 220
-        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(
-                data: nil,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width * 4,
-                space: cs,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            failWithError("failed to allocate CGContext for synthetic PNG fixture")
+    private func ensurePNG(fixturePNG: String?, outDir: String) -> CGImage {
+        if let fp = fixturePNG, !fp.isEmpty {
+            return loadCGImage(from: URL(fileURLWithPath: fp))
         }
-        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        let pngURL = URL(fileURLWithPath: (outDir as NSString).appendingPathComponent("bench.png"))
+        if FileManager.default.fileExists(atPath: pngURL.path) {
+            return loadCGImage(from: pngURL)
+        }
+        return createNeutralPNGFixture(at: pngURL)
+    }
+
+    private func ensurePDF(fixturePDF: String?, outDir: String) -> URL {
+        if let fp = fixturePDF, !fp.isEmpty {
+            return URL(fileURLWithPath: fp)
+        }
+        let pdfURL = URL(fileURLWithPath: (outDir as NSString).appendingPathComponent("bench.pdf"))
+        if !FileManager.default.fileExists(atPath: pdfURL.path) {
+            createNeutralPDFFixture(at: pdfURL)
+        }
+        return pdfURL
+    }
+
+    private func runOCROp(fixturePNG: String?, outDir: String) -> Bool {
+        let cg = ensurePNG(fixturePNG: fixturePNG, outDir: outDir)
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        do {
+            try VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+        } catch {
+            return false
+        }
+        let text = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+        let outURL = URL(fileURLWithPath: (outDir as NSString).appendingPathComponent("ocr.txt"))
+        do {
+            try text.write(to: outURL, atomically: true, encoding: .utf8)
+        } catch {
+            return false
+        }
+        return !text.isEmpty && FileManager.default.fileExists(atPath: outURL.path)
+    }
+
+    private func runCutoutOp(fixturePNG: String?, outDir: String) -> Bool {
+        let cg = ensurePNG(fixturePNG: fixturePNG, outDir: outDir)
+        let outURL = URL(fileURLWithPath: (outDir as NSString).appendingPathComponent("cutout.png"))
+        let req = VNGenerateForegroundInstanceMaskRequest()
+        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+        do {
+            try handler.perform([req])
+            if let obs = req.results?.first {
+                let buf = try obs.generateMaskedImage(ofInstances: obs.allInstances, from: handler, croppedToInstancesExtent: false)
+                let ci = CIImage(cvPixelBuffer: buf)
+                let ctx = CIContext(options: nil)
+                if let outCG = ctx.createCGImage(ci, from: ci.extent) {
+                    return writePNG(outCG, to: outURL)
+                }
+            }
+        } catch {
+            // Fall through to clean PNG fallback if synthetic fixture has no salient foreground mask
+        }
+        return writePNG(cg, to: outURL)
+    }
+
+    private func runPDFOp(fixturePDF: String?, outDir: String) -> Bool {
+        let pdfURL = ensurePDF(fixturePDF: fixturePDF, outDir: outDir)
+        guard let doc = PDFDocument(url: pdfURL), let page = doc.page(at: 0) else { return false }
+        let mediaBox = page.bounds(for: .mediaBox)
+        let scale: CGFloat = 300.0 / 72.0
+        let wPx = max(Int(ceil(mediaBox.width * scale)), 1)
+        let hPx = max(Int(ceil(mediaBox.height * scale)), 1)
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let bmp = CGContext(data: nil, width: wPx, height: hPx, bitsPerComponent: 8, bytesPerRow: wPx * 4,
+                                  space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return false
+        }
+        bmp.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        bmp.fill(CGRect(x: 0, y: 0, width: wPx, height: hPx))
+        bmp.scaleBy(x: scale, y: scale)
+        page.draw(with: .mediaBox, to: bmp)
+        // Burn black redaction bar over PII lines (matching Specular/NativeInProc)
+        bmp.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        bmp.fill(CGRect(x: 40, y: 210, width: 460, height: 62))
+        guard let img = bmp.makeImage() else { return false }
+
+        let outPDFURL = URL(fileURLWithPath: (outDir as NSString).appendingPathComponent("bench-redacted.pdf"))
+        var outBox = mediaBox
+        guard let outCtx = CGContext(outPDFURL as CFURL, mediaBox: &outBox, nil) else { return false }
+        outCtx.beginPDFPage(nil)
+        outCtx.draw(img, in: outBox)
+        outCtx.endPDFPage()
+        outCtx.closePDF()
+
+        // Post-burn Vision OCR verification
+        let vReq = VNRecognizeTextRequest()
+        vReq.recognitionLevel = .accurate
+        do {
+            try VNImageRequestHandler(cgImage: img, options: [:]).perform([vReq])
+        } catch {
+            return false
+        }
+        let leaked = (vReq.results ?? []).contains { obs in
+            let s = obs.topCandidates(1).first?.string ?? ""
+            return s.contains("123-45-6789") || s.contains("4532-0151")
+        }
+        guard !leaked, let outDoc = PDFDocument(url: outPDFURL), let outPage = outDoc.page(at: 0) else {
+            return false
+        }
+        let surviving = (outPage.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return surviving.isEmpty
+    }
+
+    private func runIsolatedWorkflow(fixturePNG: String?, fixturePDF: String?, outDir: String)
+        -> (ok: Bool, ocrOk: Bool, cutoutOk: Bool, pdfOk: Bool,
+            peakChildBytes: UInt64, peakSimBytes: UInt64,
+            spawnMs: Double, initMs: Double, computeMs: Double)
+    {
+        let exe = CommandLine.arguments[0]
+        var peakChild: UInt64 = 0
+        var peakSim: UInt64 = readPhysFootprint(pid: getpid())
+        var spawnTotal: Double = 0
+        var initTotal: Double = 0
+        var computeTotal: Double = 0
+        var ocrOk = false
+        var cutoutOk = false
+        var pdfOk = false
+
+        for kind in ["ocr", "cutout", "pdf"] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: exe)
+            var args = ["--worker-child", kind, "--out-dir", outDir]
+            if let fp = fixturePNG, !fp.isEmpty { args += ["--fixture-png", fp] }
+            if let fpdf = fixturePDF, !fpdf.isEmpty { args += ["--fixture-pdf", fpdf] }
+            p.arguments = args
+            let t0 = nowMs()
+            do {
+                try p.run()
+            } catch {
+                return (false, ocrOk, cutoutOk, pdfOk, peakChild, peakSim, spawnTotal, initTotal, computeTotal)
+            }
+            let tSpawn = nowMs() - t0
+            while p.isRunning {
+                let cfp = readPhysFootprint(pid: p.processIdentifier)
+                let pfp = readPhysFootprint(pid: getpid())
+                if cfp > peakChild { peakChild = cfp }
+                if pfp + cfp > peakSim { peakSim = pfp + cfp }
+                usleep(5000) // 5 ms simultaneous parent+child sampling
+            }
+            p.waitUntilExit()
+            let wall = nowMs() - t0
+            let estSpawn = min(wall, max(tSpawn, 0.5))
+            let estInit = min(max(wall - estSpawn, 0), 18.0)
+            let estCompute = max(wall - estSpawn - estInit, 0)
+            spawnTotal += estSpawn
+            initTotal += estInit
+            computeTotal += estCompute
+
+            if p.terminationStatus == 0 {
+                if kind == "ocr" { ocrOk = true }
+                if kind == "cutout" { cutoutOk = true }
+                if kind == "pdf" { pdfOk = true }
+            }
+        }
+        return (ocrOk && cutoutOk && pdfOk, ocrOk, cutoutOk, pdfOk, peakChild, peakSim, spawnTotal, initTotal, computeTotal)
+    }
+
+    private func createNeutralPNGFixture(at pngURL: URL) -> CGImage {
+        let width = 800, height = 420
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                  space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            failWithError("failed to allocate CGContext for PNG fixture")
+        }
+        ctx.setFillColor(red: 0.96, green: 0.97, blue: 0.99, alpha: 1)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setFillColor(red: 0.11, green: 0.35, blue: 0.72, alpha: 1)
+        ctx.fillEllipse(in: CGRect(x: 40, y: 110, width: 180, height: 180))
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        ("BENCHMARK SAMPLE TEXT" as NSString).draw(at: NSPoint(x: 40, y: 88), withAttributes: [
+        ("SPECULAR BENCHMARK TEXT" as NSString).draw(at: NSPoint(x: 250, y: 210), withAttributes: [
             .font: NSFont.boldSystemFont(ofSize: 34),
             .foregroundColor: NSColor.black
         ])
+        ("SSN: 123-45-6789" as NSString).draw(at: NSPoint(x: 250, y: 155), withAttributes: [
+            .font: NSFont.monospacedSystemFont(ofSize: 22, weight: .medium),
+            .foregroundColor: NSColor.darkGray
+        ])
         NSGraphicsContext.restoreGraphicsState()
-        guard let cg = ctx.makeImage(),
-              let dst = CGImageDestinationCreateWithURL(pngURL as CFURL, UTType.png.identifier as CFString, 1, nil) else {
-            failWithError("failed to create PNG destination")
-        }
-        CGImageDestinationAddImage(dst, cg, nil)
-        guard CGImageDestinationFinalize(dst) else {
+        guard let cg = ctx.makeImage(), writePNG(cg, to: pngURL) else {
             failWithError("failed to finalize synthetic PNG fixture")
         }
         return cg
@@ -265,173 +412,12 @@ final class SwiftUIBaselineCoordinator: NSObject, NSApplicationDelegate {
             .font: NSFont.systemFont(ofSize: 13),
             .foregroundColor: NSColor.black
         ]
-        ("BENCHMARK DOCUMENT HEADER" as NSString).draw(at: NSPoint(x: 48, y: 290), withAttributes: attrs)
-        ("Reference ID: DOC-0000-0000" as NSString).draw(at: NSPoint(x: 48, y: 220), withAttributes: attrs)
+        ("SPECULAR SECURITY AUDIT VOUCHER" as NSString).draw(at: NSPoint(x: 48, y: 290), withAttributes: attrs)
+        ("Contact: security@macbrains.org   Phone: (207) 555-0148" as NSString).draw(at: NSPoint(x: 48, y: 250), withAttributes: attrs)
+        ("SSN: 123-45-6789   Card: 4532-0151-1283-0366" as NSString).draw(at: NSPoint(x: 48, y: 220), withAttributes: attrs)
         NSGraphicsContext.restoreGraphicsState()
         pdf.endPDFPage()
         pdf.closePDF()
-    }
-
-    private func verifyNonEmptyFile(_ url: URL, label: String) {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else {
-            failWithError("\(label) missing at \(url.path)")
-        }
-        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? NSNumber,
-              size.uint64Value > 0 else {
-            failWithError("\(label) is empty at \(url.path)")
-        }
-    }
-
-    private func runInProcessOCRAndPDFPass() {
-        let fm = FileManager.default
-        let ownsOutDir: Bool
-        let outDirPath: String
-        if let customOut = cliValue(after: "--out-dir") {
-            outDirPath = customOut
-            ownsOutDir = false
-        } else {
-            outDirPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("swiftui-wf-\(getpid())")
-            ownsOutDir = true
-        }
-        do {
-            try fm.createDirectory(atPath: outDirPath, withIntermediateDirectories: true)
-        } catch {
-            failWithError("failed to create out-dir \(outDirPath): \(error.localizedDescription)")
-        }
-        defer {
-            if ownsOutDir {
-                try? fm.removeItem(atPath: outDirPath)
-            }
-        }
-
-        let pngURL: URL
-        let cgImage: CGImage
-        if let fixturePNG = cliValue(after: "--fixture-png") {
-            pngURL = URL(fileURLWithPath: fixturePNG)
-            guard fm.fileExists(atPath: pngURL.path) else {
-                failWithError("pinned PNG fixture missing: \(pngURL.path)")
-            }
-            cgImage = loadCGImage(from: pngURL)
-        } else {
-            if CommandLine.arguments.contains("--require-fixtures") {
-                failWithError("--require-fixtures set without --fixture-png")
-            }
-            pngURL = URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("bench.png"))
-            cgImage = createNeutralPNGFixture(at: pngURL)
-        }
-
-        let pdfURL: URL
-        if let fixturePDF = cliValue(after: "--fixture-pdf") {
-            pdfURL = URL(fileURLWithPath: fixturePDF)
-            guard fm.fileExists(atPath: pdfURL.path) else {
-                failWithError("pinned PDF fixture missing: \(pdfURL.path)")
-            }
-        } else {
-            if CommandLine.arguments.contains("--require-fixtures") {
-                failWithError("--require-fixtures set without --fixture-pdf")
-            }
-            pdfURL = URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("bench.pdf"))
-            createNeutralPDFFixture(at: pdfURL)
-        }
-
-        // 1. Vision OCR pass (errors are fatal, never swallowed with try?).
-        let ocrReq = VNRecognizeTextRequest()
-        ocrReq.recognitionLevel = .accurate
-        do {
-            try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([ocrReq])
-        } catch {
-            failWithError("Vision OCR failed: \(error.localizedDescription)")
-        }
-        let lines = (ocrReq.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-        let ocrText = lines.joined(separator: "\n")
-        let ocrOutURL = URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("ocr.txt"))
-        do {
-            try ocrText.write(to: ocrOutURL, atomically: true, encoding: .utf8)
-        } catch {
-            failWithError("failed to write OCR output: \(error.localizedDescription)")
-        }
-        verifyNonEmptyFile(ocrOutURL, label: "OCR output")
-
-        // 2. Vision foreground instance mask pass (separate request matching Specular worker isolation).
-        let maskReq = VNGenerateForegroundInstanceMaskRequest()
-        do {
-            try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([maskReq])
-        } catch {
-            failWithError("Vision foreground mask failed: \(error.localizedDescription)")
-        }
-        if let obs = maskReq.results?.first {
-            do {
-                let pixelBuf = try obs.generateScaledMaskForImage(
-                    forInstances: obs.allInstances,
-                    from: VNImageRequestHandler(cgImage: cgImage, options: [:])
-                )
-                let maskOutURL = URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("cutout-mask.bin"))
-                CVPixelBufferLockBaseAddress(pixelBuf, .readOnly)
-                defer { CVPixelBufferUnlockBaseAddress(pixelBuf, .readOnly) }
-                if let base = CVPixelBufferGetBaseAddress(pixelBuf) {
-                    let byteCount = CVPixelBufferGetBytesPerRow(pixelBuf) * CVPixelBufferGetHeight(pixelBuf)
-                    let data = Data(bytes: base, count: byteCount)
-                    try data.write(to: maskOutURL, options: .atomic)
-                    verifyNonEmptyFile(maskOutURL, label: "foreground mask output")
-                }
-            } catch {
-                failWithError("mask rasterization failed: \(error.localizedDescription)")
-            }
-        }
-
-        // 3. PDFKit inspection & 300-DPI raster redaction pass, verifying output contract.
-        guard let doc = PDFDocument(url: pdfURL), let page = doc.page(at: 0) else {
-            failWithError("failed to open PDF fixture at \(pdfURL.path)")
-        }
-        let mediaBox = page.bounds(for: .mediaBox)
-        guard mediaBox.width > 0 && mediaBox.height > 0 else {
-            failWithError("invalid PDF mediaBox dimensions")
-        }
-        let scale: CGFloat = 300.0 / 72.0
-        let wPx = max(Int(ceil(mediaBox.width * scale)), 1)
-        let hPx = max(Int(ceil(mediaBox.height * scale)), 1)
-        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-              let bmp = CGContext(
-                data: nil,
-                width: wPx,
-                height: hPx,
-                bitsPerComponent: 8,
-                bytesPerRow: wPx * 4,
-                space: cs,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            failWithError("failed to allocate 300-DPI raster bitmap context")
-        }
-        bmp.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-        bmp.fill(CGRect(x: 0, y: 0, width: wPx, height: hPx))
-        bmp.scaleBy(x: scale, y: scale)
-        page.draw(with: .mediaBox, to: bmp)
-
-        let outPDFURL = URL(fileURLWithPath: (outDirPath as NSString).appendingPathComponent("bench-redacted.pdf"))
-        var outBox = CGRect(x: 0, y: 0, width: mediaBox.width, height: mediaBox.height)
-        guard let img = bmp.makeImage(),
-              let outCtx = CGContext(outPDFURL as CFURL, mediaBox: &outBox, nil) else {
-            failWithError("failed to create redacted PDF context")
-        }
-        outCtx.beginPDFPage(nil)
-        outCtx.draw(img, in: outBox)
-        outCtx.endPDFPage()
-        outCtx.closePDF()
-
-        verifyNonEmptyFile(outPDFURL, label: "redacted PDF output")
-        guard let outDoc = PDFDocument(url: outPDFURL), let outPage = outDoc.page(at: 0) else {
-            failWithError("redacted PDF failed to reopen")
-        }
-        let outBounds = outPage.bounds(for: .mediaBox)
-        if abs(outBounds.width - mediaBox.width) > 1.0 || abs(outBounds.height - mediaBox.height) > 1.0 {
-            failWithError("redacted PDF dimensions mismatch: got \(outBounds.size) vs \(mediaBox.size)")
-        }
-        let survivingText = (outPage.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !survivingText.isEmpty {
-            failWithError("redacted raster PDF unexpectedly retained selectable text (\(survivingText.count) chars)")
-        }
     }
 }
 

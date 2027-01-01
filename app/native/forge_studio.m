@@ -5,6 +5,8 @@
 
 @interface ForgeStudioView ()
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *nodes;
+@property (nonatomic, strong) NSImage *syntheticBeforeImage;
+@property (nonatomic, strong) NSImage *syntheticAfterImage;
 @end
 
 @implementation ForgeStudioView
@@ -39,6 +41,88 @@
         [_nodes addObject:[item mutableCopy]];
     }
     [self setNeedsDisplay:YES];
+}
+
+- (void)loadBeforeImageFromPath:(NSString *)beforePath afterImageFromPath:(NSString *)afterPath {
+    _beforeImagePath = [beforePath copy];
+    _afterImagePath = [afterPath copy];
+    _beforeImage = (beforePath.length > 0) ? [[NSImage alloc] initWithContentsOfFile:beforePath] : nil;
+    _afterImage = (afterPath.length > 0) ? [[NSImage alloc] initWithContentsOfFile:afterPath] : nil;
+    [self setNeedsDisplay:YES];
+}
+
+- (NSImage *)makeSyntheticPreviewImageClean:(BOOL)clean {
+    NSSize sz = NSMakeSize(360, 220);
+    NSImage *img = [[NSImage alloc] initWithSize:sz];
+    [img lockFocus];
+    NSRect bounds = NSMakeRect(0, 0, sz.width, sz.height);
+    // Crisp dark slate backdrop with subtle tonal card
+    NSGradient *bg = [[NSGradient alloc] initWithStartingColor:(clean ? fs_rgba(0x0B241EFF) : fs_rgba(0x1B2638FF))
+                                                   endingColor:(clean ? fs_rgba(0x081814FF) : fs_rgba(0x101827FF))];
+    [bg drawInRect:bounds angle:90.0];
+
+    // Stylized document card inside preview
+    NSRect doc = NSMakeRect(22, 20, sz.width - 44, sz.height - 40);
+    NSBezierPath *dp = [NSBezierPath bezierPathWithRoundedRect:doc xRadius:10 yRadius:10];
+    [fs_rgba(0xF8FAFCFF) setFill];
+    [dp fill];
+    [(clean ? fs_rgba(0x10B981AA) : fs_rgba(0x64748B66)) setStroke];
+    dp.lineWidth = 1.5;
+    [dp stroke];
+
+    // Mini photo subject block (left side of document)
+    NSRect photo = NSMakeRect(38, 92, 108, 90);
+    NSBezierPath *pp = [NSBezierPath bezierPathWithRoundedRect:photo xRadius:7 yRadius:7];
+    NSGradient *pg = [[NSGradient alloc] initWithStartingColor:fs_rgba(0x38BDF8FF) endingColor:fs_rgba(0x1D4ED8FF)];
+    [pg drawInBezierPath:pp angle:135.0];
+    // Simple stylized mountain/horizon silhouette
+    NSBezierPath *mt = [NSBezierPath bezierPath];
+    [mt moveToPoint:NSMakePoint(38, 106)];
+    [mt lineToPoint:NSMakePoint(72, 146)];
+    [mt lineToPoint:NSMakePoint(98, 122)];
+    [mt lineToPoint:NSMakePoint(122, 152)];
+    [mt lineToPoint:NSMakePoint(146, 114)];
+    [mt lineToPoint:NSMakePoint(146, 92)];
+    [mt lineToPoint:NSMakePoint(38, 92)];
+    [mt closePath];
+    [fs_rgba(0x0F172ACC) setFill];
+    [mt fill];
+    // Sun dot
+    [fs_rgba(0xFDE047EE) setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(114, 158, 16, 16)] fill];
+
+    // Document text lines (right side)
+    NSColor *lineCol = fs_rgba(0xCBD5E1FF);
+    [lineCol setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(160, 166, 142, 10) xRadius:4 yRadius:4] fill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(160, 146, 120, 8) xRadius:4 yRadius:4] fill];
+    // Sensitive line: amber/red highlight in Original, solid black redaction bar in Clean
+    if (clean) {
+        [fs_rgba(0x0F172AFF) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(160, 122, 138, 12) xRadius:2 yRadius:2] fill];
+    } else {
+        [fs_rgba(0xFEE2E2FF) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(160, 120, 138, 16) xRadius:3 yRadius:3] fill];
+        [@"GPS 43.66, -70.26" drawAtPoint:NSMakePoint(165, 122) withAttributes:@{
+            NSFontAttributeName: [NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: fs_rgba(0xB91C1CFF)
+        }];
+    }
+    [lineCol setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(160, 100, 126, 8) xRadius:4 yRadius:4] fill];
+
+    // Metadata footer bar inside card
+    NSRect metaBar = NSMakeRect(38, 36, sz.width - 76, 36);
+    [(clean ? fs_rgba(0xECFDF5FF) : fs_rgba(0xFFF7EDFF)) setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:metaBar xRadius:6 yRadius:6] fill];
+    NSString *badge = clean ? @"CLEAN · 0 EXIF · 0 GPS · 403 KB" : @"EXIF: iPhone · GPS · sRGB · 2.37 MB";
+    [badge drawAtPoint:NSMakePoint(48, 46) withAttributes:@{
+        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: (clean ? fs_rgba(0x047857FF) : fs_rgba(0xC2410CFF))
+    }];
+
+    [img unlockFocus];
+    return img;
 }
 
 - (void)setProgress:(double)progress forStepIndex:(NSInteger)index status:(NSString *)status {
@@ -202,24 +286,56 @@ static NSColor *fs_rgba(uint32_t hex) {
         NSForegroundColorAttributeName: fs_rgba(0x34D399FF)
     }];
 
-    // Visual A/B swatch boxes
+    // Visual A/B thumbnail cards (real NSImage when set, synthetic Retina preview fallback)
+    if (!_beforeImage && _beforeImagePath.length > 0) {
+        _beforeImage = [[NSImage alloc] initWithContentsOfFile:_beforeImagePath];
+    }
+    if (!_afterImage && _afterImagePath.length > 0) {
+        _afterImage = [[NSImage alloc] initWithContentsOfFile:_afterImagePath];
+    }
+    NSImage *thumbA = _beforeImage ?: (_syntheticBeforeImage ?: (_syntheticBeforeImage = [self makeSyntheticPreviewImageClean:NO]));
+    NSImage *thumbB = _afterImage ?: (_syntheticAfterImage ?: (_syntheticAfterImage = [self makeSyntheticPreviewImageClean:YES]));
+
     CGFloat swW = (halfW - 52) * 0.5;
-    CGFloat swY = panelY + 84;
-    CGFloat swH = panelH - 108;
+    CGFloat swY = panelY + 80;
+    CGFloat swH = panelH - 100;
     NSRect swA = NSMakeRect(42, swY, swW, swH);
     NSRect swB = NSMakeRect(42 + swW + 16, swY, swW, swH);
-    [fs_rgba(0x1E293BFF) setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:swA xRadius:10 yRadius:10] fill];
-    [fs_rgba(0x0F2922FF) setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:swB xRadius:10 yRadius:10] fill];
-    [@"A  Original (EXIF/GPS)" drawAtPoint:NSMakePoint(swA.origin.x + 12, swA.origin.y + 12) withAttributes:@{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: fs_rgba(0x94A3B8FF)
-    }];
-    [@"B  Clean (0 GPS keys)" drawAtPoint:NSMakePoint(swB.origin.x + 12, swB.origin.y + 12) withAttributes:@{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: fs_rgba(0x34D399FF)
-    }];
+
+    NSArray<NSDictionary *> *cards = @[
+        @{@"rect": [NSValue valueWithRect:swA], @"bg": fs_rgba(0x1E293BFF), @"border": fs_rgba(0x475569AA),
+          @"title": @"A  Original (EXIF/GPS)", @"fg": fs_rgba(0xCBD5E1FF), @"img": thumbA},
+        @{@"rect": [NSValue valueWithRect:swB], @"bg": fs_rgba(0x0F2922FF), @"border": fs_rgba(0x10B981AA),
+          @"title": @"B  Clean (0 GPS keys)", @"fg": fs_rgba(0x34D399FF), @"img": thumbB}
+    ];
+    for (NSDictionary *c in cards) {
+        NSRect r = [c[@"rect"] rectValue];
+        NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:r xRadius:10 yRadius:10];
+        [c[@"bg"] setFill];
+        [bp fill];
+        [c[@"border"] setStroke];
+        bp.lineWidth = 1.0;
+        [bp stroke];
+
+        [c[@"title"] drawAtPoint:NSMakePoint(r.origin.x + 10, r.origin.y + 8) withAttributes:@{
+            NSFontAttributeName: [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: c[@"fg"]
+        }];
+
+        NSRect imgRect = NSMakeRect(r.origin.x + 10, r.origin.y + 28, r.size.width - 20, MAX(r.size.height - 38, 40));
+        NSImage *img = c[@"img"];
+        if (img) {
+            [NSGraphicsContext saveGraphicsState];
+            [[NSBezierPath bezierPathWithRoundedRect:imgRect xRadius:6 yRadius:6] addClip];
+            [img drawInRect:imgRect
+                   fromRect:NSZeroRect
+                  operation:NSCompositingOperationSourceOver
+                   fraction:1.0
+             respectFlipped:YES
+                      hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
+            [NSGraphicsContext restoreGraphicsState];
+        }
+    }
 
     // Right panel: Automation Trigger Rules
     NSRect trRect = NSMakeRect(24 + halfW + 20, panelY, halfW, panelH);

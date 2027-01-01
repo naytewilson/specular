@@ -15,7 +15,12 @@ extern "C" {
 @property (nonatomic, assign) uint64_t afterBytes;
 @property (nonatomic, assign) BOOL selfWriteSuppressed;
 @property (nonatomic, assign) BOOL duplicateSuppressed;
+@property (nonatomic, strong, nullable) NSImage *beforeImage;
+@property (nonatomic, strong, nullable) NSImage *afterImage;
+@property (nonatomic, copy, nullable) NSString *beforeImagePath;
+@property (nonatomic, copy, nullable) NSString *afterImagePath;
 - (void)configureDefaultScreenshotPreset;
+- (void)loadBeforeImageFromPath:(nullable NSString *)beforePath afterImageFromPath:(nullable NSString *)afterPath;
 - (void)setProgress:(double)progress forStepIndex:(NSInteger)index status:(NSString *)status;
 - (BOOL)renderPNGToPath:(NSString *)outputPath;
 @end
