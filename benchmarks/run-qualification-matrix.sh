@@ -229,7 +229,7 @@ done
 echo "=== L02 Quiet Idle (${QUIET_SEC}s under caffeinate -ims + rusage_probe) ==="
 IDLE_STATE="$TMPD/idle-state"
 mkdir -p "$IDLE_STATE"
-caffeinate -ims env SPECULAR_DATA_DIR="$IDLE_STATE" "$SPEC_BIN" --daemon >/dev/null 2>&1 &
+caffeinate -ims env SPECULAR_DATA_DIR="$IDLE_STATE" MallocLargeCache=0 MallocSpaceEfficient=1 "$SPEC_BIN" --daemon >/dev/null 2>&1 &
 IPID=$!
 IDLE_JSON="$("$TMPD/rusage_probe" "$IPID" "$QUIET_SEC" 2.0)"
 kill "$IPID" 2>/dev/null || true
