@@ -1,0 +1,132 @@
+namespace specular_core
+
+test "d01_registry_covers_all_legacy_forge_and_state_ops" {
+    let reg = build_action_registry()
+    assert(legacy_forge_ids_round_trip(reg.view_of()))
+    assert(legacy_state_ids_round_trip(reg.view_of()))
+    let catalog = export_action_catalog_json(reg.view_of())
+    assert(catalog.len() > 500)
+    assert(catalog.contains("speed-1_5x"))
+    assert(catalog.contains("burn-pii"))
+    assert(catalog.contains("state.pop-undo"))
+}
+
+test "d01_validation_rejects_bad_schema_missing_param_and_wrong_type" {
+    let reg = build_action_registry()
+
+    // Valid request passes
+    let ok_req = ActionCallRequest {
+        schema_version: ACTION_SCHEMA_VERSION
+        action_id: "compress-10mb"
+        params: [
+            ActionParamValue { name: "input", param_type: .Path, raw_value: "/tmp/in.mp4" },
+            ActionParamValue { name: "output", param_type: .Path, raw_value: "/tmp/out.mp4" },
+            ActionParamValue { name: "target_mb", param_type: .Int, raw_value: "15" },
+        ]
+    }
+    assert(validate_action_request(reg.view_of(), ok_req).ok)
+
+    // Unknown schema version rejected
+    let bad_ver = ActionCallRequest {
+        schema_version: 99
+        action_id: "sha256"
+        params: [ActionParamValue { name: "input", param_type: .Path, raw_value: "/tmp/a" }]
+    }
+    let v_res = validate_action_request(reg.view_of(), bad_ver)
+    assert(!v_res.ok)
+    assert(v_res.error_code == "unsupported_schema_version")
+
+    // Wrong parameter type rejected
+    let bad_type = ActionCallRequest {
+        schema_version: ACTION_SCHEMA_VERSION
+        action_id: "state.set-material"
+        params: [ActionParamValue { name: "material_id", param_type: .Str, raw_value: "2" }]
+    }
+    let t_res = validate_action_request(reg.view_of(), bad_type)
+    assert(!t_res.ok)
+    assert(t_res.error_code == "param_type_mismatch:material_id")
+
+    // Missing required parameter rejected
+    let miss_req = ActionCallRequest {
+        schema_version: ACTION_SCHEMA_VERSION
+        action_id: "burn-pii"
+        params: [ActionParamValue { name: "input", param_type: .Path, raw_value: "/tmp/in.pdf" }]
+    }
+    let m_res = validate_action_request(reg.view_of(), miss_req)
+    assert(!m_res.ok)
+    assert(m_res.error_code == "missing_required_param")
+
+    // Out of range integer rejected
+    let range_req = ActionCallRequest {
+        schema_version: ACTION_SCHEMA_VERSION
+        action_id: "state.set-material"
+        params: [ActionParamValue { name: "material_id", param_type: .Int, raw_value: "9" }]
+    }
+    let r_res = validate_action_request(reg.view_of(), range_req)
+    assert(!r_res.ok)
+    assert(r_res.error_code == "int_out_of_range:material_id")
+}
+
+test "j01_manifest_validator_and_builtin_isolation" {
+    let valid_m = ExtensionManifest {
+        id: "org.example.hello"
+        sdk_version: EXT_SDK_VERSION
+        entrypoint: "/usr/local/bin/hello-ext"
+        actions: ["hello.run"]
+        capabilities: ["files.read", "process.ui_notify"]
+        timeout_ms: 5000
+        memory_limit_mib: 64
+    }
+    assert(validate_extension_manifest(valid_m).ok)
+
+    // Unknown capability rejected at load
+    let bad_cap = ExtensionManifest {
+        id: "org.example.bad"
+        sdk_version: EXT_SDK_VERSION
+        entrypoint: "/usr/local/bin/bad"
+        actions: ["bad.run"]
+        capabilities: ["files.read", "kernel.root"]
+        timeout_ms: 5000
+        memory_limit_mib: 64
+    }
+    let c_res = validate_extension_manifest(bad_cap)
+    assert(!c_res.ok)
+    assert(c_res.error_code == "unknown_capability")
+
+    // Version mismatch rejected
+    let bad_ver = ExtensionManifest {
+        id: "org.example.old"
+        sdk_version: 2
+        entrypoint: "/usr/local/bin/old"
+        actions: ["old.run"]
+        capabilities: ["files.read"]
+        timeout_ms: 5000
+        memory_limit_mib: 64
+    }
+    let v_res = validate_extension_manifest(bad_ver)
+    assert(!v_res.ok)
+    assert(v_res.error_code == "sdk_version_mismatch")
+
+    // Auto-disable after 3 failures leaves built-ins 100% isolated and usable
+    let rec = extension_record_new("org.example.flaky")
+    extension_record_failure(mut rec, false)
+    extension_record_failure(mut rec, true)
+    assert(rec.enabled)
+    extension_record_failure(mut rec, false)
+    assert(!rec.enabled)
+
+    let reg = build_action_registry()
+    assert(extension_builtins_isolated(reg.view_of(), rec))
+
+    // Protocol encode/decode round-trip
+    let req_json = extension_encode_rpc_request(ExtensionRpcRequest {
+        sdk_version: EXT_SDK_VERSION
+        request_id: 7
+        action_id: "hello.run"
+        payload_json: "{}"
+    })
+    assert(req_json.contains("hello.run"))
+    let decoded = extension_decode_rpc_response("{\"sdk_version\":1,\"request_id\":7,\"ok\":true,\"result_json\":\"{}\",\"error_code\":\"\"}")
+    assert(decoded is .Some(_))
+    assert(extension_decode_rpc_response("{\"sdk_version\":99,\"request_id\":7,\"ok\":true,\"result_json\":\"{}\",\"error_code\":\"\"}") is .None)
+}

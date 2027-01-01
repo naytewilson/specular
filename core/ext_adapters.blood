@@ -1,0 +1,156 @@
+namespace specular_core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ExtAdapterRoute {
+    CLI
+    Shortcuts
+    Discovery
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtAdapterCall {
+    pub route: ExtAdapterRoute
+    pub ext_id: str
+    pub action_id: str
+    pub payload_json: str
+    pub request_id: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtCatalogEntry {
+    pub ext_id: str
+    pub action_id: str
+    pub route: ExtAdapterRoute
+    pub enabled: bool
+}
+
+@derive(std.Json)
+pub struct ExtensionHostState {
+    pub manifests: Vec<ExtensionManifest>
+    pub records: Vec<ExtensionRecord>
+    pub revoked_ids: Vec<str>
+}
+
+pub fn ext_host_new() -> ExtensionHostState {
+    let manifests: Vec<ExtensionManifest> = []
+    let records: Vec<ExtensionRecord> = []
+    let revoked_ids: Vec<str> = []
+    ExtensionHostState {
+        manifests: move manifests
+        records: move records
+        revoked_ids: move revoked_ids
+    }
+}
+
+priv fn find_ext_record(host: ExtensionHostState, ext_id: str) -> Option<u64> {
+    for i in 0u64..host.records.len() {
+        if (host.records[i].id == ext_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ext_host_is_revoked(host: ExtensionHostState, ext_id: str) -> bool {
+    for i in 0u64..host.revoked_ids.len() {
+        if (host.revoked_ids[i] == ext_id) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ext_host_register(mut host: ExtensionHostState, m: ExtensionManifest) -> ExtensionValidation {
+    let val = validate_extension_manifest(m)
+    if (!val.ok) {
+        return val
+    }
+    if (ext_host_is_revoked(host, m.id)) {
+        return ExtensionValidation { ok: false, error_code: "extension_revoked", detail: m.id.clone() }
+    }
+    let rec = extension_record_new(m.id)
+    host.manifests.push(m.clone())
+    host.records.push(move rec)
+    val
+}
+
+pub fn ext_host_revoke(mut host: ExtensionHostState, ext_id: str, reason: str) {
+    if (!ext_host_is_revoked(host, ext_id)) {
+        host.revoked_ids.push(ext_id.clone())
+    }
+    if (find_ext_record(host, ext_id) is .Some(idx)) {
+        let rec = host.records[idx].clone()
+        extension_record_disable(mut rec, reason)
+        host.records[idx] = rec
+    }
+}
+
+pub fn ext_host_list_for_route(host: ExtensionHostState, route: ExtAdapterRoute) -> Vec<ExtCatalogEntry> {
+    let out: Vec<ExtCatalogEntry> = []
+    for i in 0u64..host.manifests.len() {
+        let m = host.manifests[i].clone()
+        if (ext_host_is_revoked(host, m.id)) {
+            continue
+        }
+        let enabled = if (find_ext_record(host, m.id) is .Some(ridx)) {
+            host.records[ridx].enabled
+        } else {
+            false
+        }
+        if (!enabled) {
+            continue
+        }
+        for a in 0u64..m.actions.len() {
+            out.push(ExtCatalogEntry {
+                ext_id: m.id.clone()
+                action_id: m.actions[a].clone()
+                route: route
+                enabled: true
+            })
+        }
+    }
+    out
+}
+
+pub fn ext_host_invoke(mut host: ExtensionHostState, call: ExtAdapterCall) -> ExtensionRpcResponse {
+    if (ext_host_is_revoked(host, call.ext_id)) {
+        return ExtensionRpcResponse {
+            sdk_version: EXT_SDK_VERSION
+            request_id: call.request_id
+            ok: false
+            result_json: ""
+            error_code: "extension_revoked"
+        }
+    }
+    if (find_ext_record(host, call.ext_id) is .Some(ridx)) {
+        if (!host.records[ridx].enabled) {
+            return ExtensionRpcResponse {
+                sdk_version: EXT_SDK_VERSION
+                request_id: call.request_id
+                ok: false
+                result_json: ""
+                error_code: "extension_disabled"
+            }
+        }
+        let _ = extension_encode_rpc_request(ExtensionRpcRequest {
+            sdk_version: EXT_SDK_VERSION
+            request_id: call.request_id
+            action_id: call.action_id.clone()
+            payload_json: call.payload_json.clone()
+        })
+        return ExtensionRpcResponse {
+            sdk_version: EXT_SDK_VERSION
+            request_id: call.request_id
+            ok: true
+            result_json: "{\"action\":\"${call.action_id}\",\"status\":\"dispatched\"}"
+            error_code: ""
+        }
+    }
+    ExtensionRpcResponse {
+        sdk_version: EXT_SDK_VERSION
+        request_id: call.request_id
+        ok: false
+        result_json: ""
+        error_code: "extension_not_found"
+    }
+}

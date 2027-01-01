@@ -1,0 +1,165 @@
+namespace specular_core
+
+// K02: Deterministic zero-RAM offline intent-to-action parser and Continuum
+// workspace suggestion ranker (always-available baseline regardless of ANE model gate).
+
+@derive(std.Json, Eq, Show)
+pub struct IntentActionStep {
+    pub action_id: str
+    pub reason: str
+    pub requires_confirmation: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct IntentPlan {
+    pub ok: bool
+    pub engine: str
+    pub raw_prompt: str
+    pub steps: Vec<IntentActionStep>
+    pub reject_reason: str
+}
+
+@derive(std.Json)
+pub struct ContinuumSuggestion {
+    pub snapshot_id: str
+    pub title: str
+    pub score: f64
+}
+
+priv fn intent_has_unsafe_pattern(low: str) -> bool {
+    low.contains("rm -rf")
+        || low.contains("sudo ")
+        || low.contains("delete everything")
+        || low.contains("format disk")
+        || low.contains("upload to cloud")
+        || low.contains("exfiltrate")
+        || low.contains("disable gatekeeper")
+}
+
+priv fn push_unique_step(mut steps: Vec<IntentActionStep>, action_id: str, reason: str, confirm: bool) {
+    let exists = for i in 0u64..steps.len() {
+        if (steps[i].action_id == action_id) {
+            break true
+        }
+    } else {
+        false
+    }
+    if (!exists) {
+        steps.push(IntentActionStep {
+            action_id: action_id.clone()
+            reason: reason.clone()
+            requires_confirmation: confirm
+        })
+    }
+}
+
+pub fn parse_offline_intent(prompt: str) -> IntentPlan {
+    let empty: Vec<IntentActionStep> = []
+    let trimmed = prompt.trim()
+    if (trimmed.is_empty()) {
+        return IntentPlan {
+            ok: false
+            engine: "deterministic-offline"
+            raw_prompt: prompt.clone()
+            steps: move empty
+            reject_reason: "empty_prompt"
+        }
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    if (intent_has_unsafe_pattern(low)) {
+        return IntentPlan {
+            ok: false
+            engine: "deterministic-offline"
+            raw_prompt: prompt.clone()
+            steps: move empty
+            reject_reason: "unsafe_or_disallowed_intent"
+        }
+    }
+
+    let steps: Vec<IntentActionStep> = []
+    if (low.contains("redact") || low.contains("burn pii") || low.contains("scrub pii")) {
+        push_unique_step(mut steps, "pdf-redact-preview", "preview PII spans before destructive burn", true)
+    }
+    if (low.contains("ocr") || low.contains("extract text")) {
+        push_unique_step(mut steps, "ocr-extract", "extract text via local Vision OCR", false)
+    }
+    if (low.contains("compress") || low.contains("compact") || low.contains("shrink")) {
+        if (low.contains("video") || low.contains("mp4") || low.contains("mov")) {
+            push_unique_step(mut steps, "compress-10mb", "compress video under target size", false)
+        } else {
+            push_unique_step(mut steps, "compact-pdf", "reduce document size locally", false)
+        }
+    }
+    if (low.contains("strip metadata") || low.contains("remove exif") || low.contains("clean exif")) {
+        push_unique_step(mut steps, "strip-metadata", "remove EXIF/GPS/TIFF metadata tags", false)
+    }
+    if (low.contains("resize") || low.contains("1280")) {
+        push_unique_step(mut steps, "resize-1280", "resize image to 1280px max edge", false)
+    }
+    if (low.contains("encrypt") || low.contains("lock pdf")) {
+        push_unique_step(mut steps, "encrypt-aes", "encrypt PDF with caller-supplied password", true)
+    }
+    if (low.contains("sha256") || low.contains("checksum") || low.contains("hash")) {
+        push_unique_step(mut steps, "sha256", "compute SHA-256 integrity digest", false)
+    }
+    if (low.contains("shelf") || low.contains("stash")) {
+        push_unique_step(mut steps, "copy-to-shelf", "stage output into Spatial Shelf", false)
+    }
+
+    if (steps.len() == 0) {
+        return IntentPlan {
+            ok: false
+            engine: "deterministic-offline"
+            raw_prompt: prompt.clone()
+            steps: move steps
+            reject_reason: "no_supported_local_action"
+        }
+    }
+
+    IntentPlan {
+        ok: true
+        engine: "deterministic-offline"
+        raw_prompt: prompt.clone()
+        steps: move steps
+        reject_reason: ""
+    }
+}
+
+pub fn rank_continuum_suggestions(
+    snapshots: [ContinuumSnapshot],
+    query: str,
+    limit: u64
+) -> Vec<ContinuumSuggestion> {
+    let qtoks = memory_tokenize(query)
+    let scored: Vec<ContinuumSuggestion> = []
+    for i in 0u64..snapshots.len {
+        let s = snapshots[i]
+        let hay = std.text.ascii_lower_str("${s.title} ${s.activity_note}")
+        let hits: u64 = 0
+        for t in 0u64..qtoks.len() {
+            if (hay.contains(qtoks[t])) {
+                hits += 1
+            }
+        }
+        if (qtoks.len() == 0 || hits > 0) {
+            let recency = s.created_ms.to_f64() * 0.000001
+            let score = hits.to_f64() * 10.0 + recency
+            scored.push(ContinuumSuggestion {
+                snapshot_id: s.snapshot_id.clone()
+                title: s.title.clone()
+                score: score
+            })
+        }
+    }
+    scored.sort_by({ a, b =>
+        if (a.score > b.score) { .Less }
+        else if (a.score < b.score) { .Greater }
+        else { .Equal }
+    })
+    let out: Vec<ContinuumSuggestion> = []
+    let k = std.num.min(limit, scored.len())
+    for i in 0u64..k {
+        out.push(scored[i].clone())
+    }
+    out
+}

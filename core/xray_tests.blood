@@ -1,0 +1,122 @@
+namespace specular_core
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8 {
+        out.push(((v >> (i * 8)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn push_gguf_str(mut out: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    let v = raw.view_of()
+    push_u64_le(mut out, v.len)
+    for i in 0u64..v.len {
+        out.push(v[i])
+    }
+}
+
+test "xray_gguf_decoy_nested_array_and_truncation" {
+    // Build synthetic GGUF v3 header with:
+    // KV 0: x.note = "see general.architecture later" (decoy substring!)
+    // KV 1: x.nested = ARRAY<ARRAY<UINT32>> [[10, 20], [30]] (nested array offset walk!)
+    // KV 2: general.architecture = "llama"
+    // KV 3: llama.context_length = 8192 (UINT32)
+    let buf: Vec<u8> = []
+    buf.push(71u8) // G
+    buf.push(71u8) // G
+    buf.push(85u8) // U
+    buf.push(70u8) // F
+    push_u32_le(mut buf, 3u32)
+    push_u64_le(mut buf, 2u64) // tensors
+    push_u64_le(mut buf, 4u64) // kv count
+
+    // KV 0: decoy
+    push_gguf_str(mut buf, "x.note")
+    push_u32_le(mut buf, GGUF_TYPE_STRING)
+    push_gguf_str(mut buf, "see general.architecture later")
+
+    // KV 1: nested array of arrays
+    push_gguf_str(mut buf, "x.nested")
+    push_u32_le(mut buf, GGUF_TYPE_ARRAY)
+    push_u32_le(mut buf, GGUF_TYPE_ARRAY)
+    push_u64_le(mut buf, 2u64)
+    push_u32_le(mut buf, GGUF_TYPE_UINT32)
+    push_u64_le(mut buf, 2u64)
+    push_u32_le(mut buf, 10u32)
+    push_u32_le(mut buf, 20u32)
+    push_u32_le(mut buf, GGUF_TYPE_UINT32)
+    push_u64_le(mut buf, 1u64)
+    push_u32_le(mut buf, 30u32)
+
+    // KV 2: real general.architecture
+    push_gguf_str(mut buf, "general.architecture")
+    push_u32_le(mut buf, GGUF_TYPE_STRING)
+    push_gguf_str(mut buf, "llama")
+
+    // KV 3: context_length
+    push_gguf_str(mut buf, "llama.context_length")
+    push_u32_le(mut buf, GGUF_TYPE_UINT32)
+    push_u32_le(mut buf, 8192u32)
+
+    let out = parse_gguf_header_strict(buf.view_of(), buf.view_of().len)
+    assert(out.contains("\"ok\":true"))
+    assert(out.contains("\"architecture\":\"llama\""))
+    assert(out.contains("\"context_length\":8192"))
+    assert(out.contains("\"kv_parsed\":4"))
+    assert(out.contains("\"partial_metadata\":false"))
+
+    // Truncated header reports partial_metadata:true and unknown architecture cleanly
+    let trunc = parse_gguf_header_strict(buf.view_of()[0..60], 200u64)
+    assert(trunc.contains("\"partial_metadata\":true"))
+    assert(trunc.contains("\"architecture\":\"unknown\""))
+
+    // Bad magic fails closed
+    let bad: [u8; 4] = [0u8, 1u8, 2u8, 3u8]
+    assert(parse_gguf_header_strict(bad, 4u64).contains("\"error\":\"invalid_magic\""))
+}
+
+test "xray_safetensors_offsets_and_coreml_manifest" {
+    let hdr_ok = "{\"w1\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]},\"w2\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[8,16]}}"
+    let hb = std.bytes.of_str(hdr_ok)
+    let buf: Vec<u8> = []
+    push_u64_le(mut buf, hb.view_of().len)
+    for i in 0u64..hb.view_of().len {
+        buf.push(hb.view_of()[i])
+    }
+    let res_ok = validate_safetensors_header(buf.view_of(), 8u64 + hb.view_of().len + 16u64)
+    assert(res_ok.contains("\"ok\":true"))
+    assert(res_ok.contains("\"offsets_valid\":true"))
+    assert(res_ok.contains("\"dominant_dtype\":\"BF16\""))
+
+    // Overlapping offsets rejected
+    let hdr_ov = "{\"w1\":{\"dtype\":\"F16\",\"shape\":[2,2],\"data_offsets\":[0,12]},\"w2\":{\"dtype\":\"F16\",\"shape\":[2,2],\"data_offsets\":[8,16]}}"
+    let hov = std.bytes.of_str(hdr_ov)
+    let buf_ov: Vec<u8> = []
+    push_u64_le(mut buf_ov, hov.view_of().len)
+    for i in 0u64..hov.view_of().len {
+        buf_ov.push(hov.view_of()[i])
+    }
+    let res_ov = validate_safetensors_header(buf_ov.view_of(), 8u64 + hov.view_of().len + 16u64)
+    assert(res_ov.contains("\"ok\":false"))
+    assert(res_ov.contains("\"overlap_detected\":true"))
+
+    // Oversized header length rejected
+    let huge: Vec<u8> = []
+    push_u64_le(mut huge, SAFETENSORS_MAX_HEADER_BYTES + 1u64)
+    let res_huge = validate_safetensors_header(huge.view_of(), 1024u64)
+    assert(res_huge.contains("\"error\":\"header_oversized\""))
+
+    // CoreML manifest validation
+    let ml = "{\"rootModelIdentifier\":\"model-1\",\"itemInfoEntries\":{}}"
+    let ml_bytes = std.bytes.of_str(ml)
+    let ml_res = validate_coreml_manifest(ml_bytes.view_of(), "Manifest.json")
+    assert(ml_res.contains("\"ok\":true"))
+    assert(ml_res.contains("\"has_root_model\":true"))
+}

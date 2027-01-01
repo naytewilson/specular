@@ -13,14 +13,14 @@ extern service NativeHost {
     fn run_self_test(scratch_dir: [u8], mut out_json: [u8]) -> i64 = "specular_host_run_self_test"
 }
 
-priv struct WorkerJob {
-    op: str
-    a1: str
-    a2: str
-    a3: str
+pub struct WorkerJob {
+    pub op: str
+    pub a1: str
+    pub a2: str
+    pub a3: str
 }
 
-priv fn println_out(msg: str) needs { std.sys.Stdio } {
+pub fn println_out(msg: str) needs { std.sys.Stdio } {
     let line = "$msg\n"
     std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("specular: stdout write error")
@@ -32,24 +32,25 @@ priv fn parse_u64_default(text: str, fb: u64) -> u64 {
     v ?? fb
 }
 
-priv fn dispatch_native_worker(job: WorkerJob) -> (bool, str) needs { NativeHost } {
+pub fn dispatch_native_worker(job: WorkerJob) -> (bool, str) needs { NativeHost } {
     let b_op = std.bytes.of_str(job.op)
     let b1 = std.bytes.of_str(job.a1)
     let b2 = std.bytes.of_str(job.a2)
     let b3 = std.bytes.of_str(job.a3)
-    let reply: Vec<u8> = Vec.filled(65536, 0u8)
+    let cap: u64 = 1048576
+    let reply: Vec<u8> = Vec.filled(cap, 0u8)
     let rc = NativeHost.run_worker(
         b_op.view_of(),
         b1.view_of(),
         b2.view_of(),
         b3.view_of(),
-        mut reply.items.slice_mut(0, 65536),
+        mut reply.items.slice_mut(0, cap),
     )
     if (rc < 0) {
-        let len = std.num.min((0 - rc).to_u64(), 65536u64)
+        let len = std.num.min((0 - rc).to_u64(), cap)
         return (false, std.text.from_utf8_lossy(reply.view_of()[0..len]))
     }
-    let len = std.num.min(rc.to_u64(), 65536u64)
+    let len = std.num.min(rc.to_u64(), cap)
     (true, std.text.from_utf8_lossy(reply.view_of()[0..len]))
 }
 
@@ -75,7 +76,7 @@ priv fn state_set_prefs(args: [str], data_dir: str) -> u8 needs { std.sys.Fs, st
     0
 }
 
-priv fn parse_profile_columns(bundles_csv: str) -> Vec<specular_core.ColumnSpec> {
+pub fn parse_profile_columns(bundles_csv: str) -> Vec<specular_core.ColumnSpec> {
     let csv_bytes = std.bytes.of_str(bundles_csv)
     let csv_v = csv_bytes.view_of()
     let cols: Vec<specular_core.ColumnSpec> = []
@@ -255,6 +256,9 @@ priv fn run_worker_subcommand(args: [str], data_dir: str) -> u8 needs { std.sys.
         println_out("{\"ok\":false,\"error\":\"invalid_json\"}")
         return 1
     }
+    if (op == "clean-clipboard") {
+        return state_clean_clipboard(a1)
+    }
     let res = dispatch_native_worker(WorkerJob {
         op: op.clone()
         a1: a1.clone()
@@ -433,6 +437,60 @@ priv fn execute_self_test(data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio
     if (rc >= 0) { 0 } else { 1 }
 }
 
+priv fn dispatch_core_cli_route(flag: str, av: [str], data_dir: str) -> Option<u8> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, NativeHost } {
+    if (flag == "action") {
+        return .Some(dispatch_action_cli(av, data_dir))
+    }
+    if (flag == "retrieval-eval") {
+        println_out(run_live_retrieval_eval(data_dir))
+        return .Some(0)
+    }
+    if (flag == "policy") {
+        return .Some(dispatch_policy_cli(av, data_dir))
+    }
+    if (flag == "context") {
+        let ctx = specular_core.context_state_new()
+        println_out("{\"ok\":true,\"executed\":true,\"entities\":${ctx.entities.len()},\"display_generation\":${ctx.display_gen.epoch}}")
+        return .Some(0)
+    }
+    if (flag == "journal") {
+        return .Some(dispatch_journal_cli(av, data_dir))
+    }
+    if (flag == "ext") {
+        return .Some(dispatch_ext_cli(av, data_dir))
+    }
+    if (flag == "shortcut-bridge") {
+        return .Some(dispatch_shortcut_bridge_cli(av, data_dir))
+    }
+    if (flag == "pipeline") {
+        return .Some(dispatch_pipeline_cli(av, data_dir))
+    }
+    if (flag == "continuum") {
+        return .Some(dispatch_continuum_cli(av, data_dir))
+    }
+    if (flag == "echo") {
+        return .Some(dispatch_echo_cli(av, data_dir))
+    }
+    if (flag == "intent" && av.len >= 2) {
+        let plan = specular_core.parse_offline_intent(av[1])
+        println_out(std.json.encode(plan))
+        return .Some(if (plan.ok) { 0 } else { 1 })
+    }
+    if (flag == "memory") {
+        return .Some(dispatch_memory_store_cli(av, data_dir))
+    }
+    if (flag == "docs") {
+        return .Some(dispatch_docs_cli(av, data_dir))
+    }
+    if (flag == "media") {
+        return .Some(dispatch_media_cli(av, data_dir))
+    }
+    if (flag == "automation") {
+        return .Some(dispatch_automation_cli(av, data_dir))
+    }
+    .None
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, NativeHost } {
         let args = std.os.args()
@@ -448,7 +506,7 @@ pub fn main() -> u8 {
             }
             if (flag == "--help" || flag == "-h") {
                 println_out("Specular ${specular_core.version()} — Native Blood 0.0.28 + macOS 27 Liquid Glass workspace engine")
-                println_out("Usage: Specular [--daemon | --open-hud | --after-workflow | --worker <op> ... | --state <cmd> ... | --self-test | --version]")
+                println_out("Usage: Specular [--daemon | --open-hud | --after-workflow | --worker <op> ... | --state <cmd> ... | --self-test | --version | action | ext | shortcut-bridge | pipeline | memory | intent | docs | media | continuum | echo | retrieval-eval | policy | context | journal | automation]")
                 return 0
             }
             if (flag == "--worker") {
@@ -460,11 +518,19 @@ pub fn main() -> u8 {
             if (flag == "--self-test") {
                 return execute_self_test(data_dir)
             }
+            if (dispatch_core_cli_route(flag, av, data_dir) is .Some(code)) {
+                return code
+            }
             if (flag == "--open-hud") {
                 open_hud = 1
-            }
-            if (flag == "--after-workflow") {
+            } else if (flag == "--after-workflow") {
                 open_hud = 2
+            } else if (flag == "--daemon" || flag.starts_with("-psn_")) {
+                // Allowed daemon / LaunchServices entry flags
+            } else {
+                let cmd_json = std.json.encode(flag)
+                println_out("{\"ok\":false,\"executed\":false,\"error\":\"unknown_command\",\"command\":$cmd_json}")
+                return 1
             }
         }
         let cfg = load_settings(data_dir)

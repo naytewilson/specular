@@ -1,0 +1,212 @@
+namespace specular_core
+
+test "b01_context_reducer_lifecycle_and_id_rejection" {
+    let st = context_state_new()
+    let app_id = object_id_new(.App, 10, 1)
+    let win_id = object_id_new(.Window, 42, 1)
+    let win_id_reused = object_id_new(.Window, 42, 1)
+    let win_id_regressed = object_id_new(.Window, 42, 0)
+    let win_id_gen2 = object_id_new(.Window, 42, 2)
+    assert(entity_kind_tag(.Window) == "window")
+    assert(entity_kind_tag(.Worker) == "worker")
+    assert(privacy_class_rank(.Public) < privacy_class_rank(.Standard))
+    assert(privacy_class_rank(.Standard) < privacy_class_rank(.Sensitive))
+    assert(privacy_class_rank(.Sensitive) < privacy_class_rank(.Excluded))
+
+    assert(context_apply_event(mut st, .Create {
+        object_id: app_id
+        label: "Terminal"
+        bundle_id: "com.apple.Terminal"
+        path: ""
+        privacy: .Standard
+        revision: SourceRevision { seq: 1 }
+        ts_ms: 1000
+    }) == .Applied)
+
+    assert(context_apply_event(mut st, .Create {
+        object_id: win_id
+        label: "main"
+        bundle_id: "com.apple.Terminal"
+        path: ""
+        privacy: .Standard
+        revision: SourceRevision { seq: 2 }
+        ts_ms: 1010
+    }) == .Applied)
+    assert(context_active_count(st) == 2)
+
+    // Rename & refocus
+    assert(context_apply_event(mut st, .Rename {
+        object_id: win_id
+        new_label: "specular-rc"
+        revision: SourceRevision { seq: 3 }
+        ts_ms: 1020
+    }) == .Applied)
+    assert(context_apply_event(mut st, .Refocus {
+        object_id: win_id
+        revision: SourceRevision { seq: 4 }
+        ts_ms: 1030
+    }) == .Applied)
+    assert(st.focused_id == .Some(win_id))
+
+    // Reject stale revision (<= 4)
+    assert(context_apply_event(mut st, .Rename {
+        object_id: win_id
+        new_label: "stale"
+        revision: SourceRevision { seq: 4 }
+        ts_ms: 1040
+    }) == .Rejected(.StaleRevision))
+    assert(context_apply_event(mut st, .Rename {
+        object_id: win_id
+        new_label: "older"
+        revision: SourceRevision { seq: 2 }
+        ts_ms: 1050
+    }) == .Rejected(.StaleRevision))
+
+    // Reject reused & regressed ObjectId generations
+    assert(context_apply_event(mut st, .Create {
+        object_id: win_id_reused
+        label: "reuse"
+        bundle_id: "com.apple.Terminal"
+        path: ""
+        privacy: .Standard
+        revision: SourceRevision { seq: 5 }
+        ts_ms: 1060
+    }) == .Rejected(.ReusedOrRegressedId))
+
+    assert(context_apply_event(mut st, .Create {
+        object_id: win_id_regressed
+        label: "regress"
+        bundle_id: "com.apple.Terminal"
+        path: ""
+        privacy: .Standard
+        revision: SourceRevision { seq: 6 }
+        ts_ms: 1070
+    }) == .Rejected(.ReusedOrRegressedId))
+
+    // Higher generation for same (kind, id) succeeds and retires old generation
+    assert(context_apply_event(mut st, .Create {
+        object_id: win_id_gen2
+        label: "new-gen"
+        bundle_id: "com.apple.Terminal"
+        path: ""
+        privacy: .Standard
+        revision: SourceRevision { seq: 7 }
+        ts_ms: 1080
+    }) == .Applied)
+    assert(context_find_entity(st, win_id) == .None)
+    assert(context_find_entity(st, win_id_gen2) is .Some(_))
+
+    // Sleep & wake with display generation advance; reject regressed display gen
+    assert(context_apply_event(mut st, .Sleep {
+        revision: SourceRevision { seq: 8 }
+        ts_ms: 2000
+    }) == .Applied)
+    assert(st.sleeping)
+
+    assert(context_apply_event(mut st, .Wake {
+        display_gen: DisplayGeneration { epoch: 0 }
+        revision: SourceRevision { seq: 9 }
+        ts_ms: 3000
+    }) == .Rejected(.DisplayGenRegressed))
+
+    assert(context_apply_event(mut st, .Wake {
+        display_gen: DisplayGeneration { epoch: 2 }
+        revision: SourceRevision { seq: 10 }
+        ts_ms: 3010
+    }) == .Applied)
+    assert(!st.sleeping && st.display_gen.epoch == 2 && st.wake_count == 1)
+    assert(st.rejected_events == 5)
+}
+
+test "b03_policy_gate_exclusions_revocation_and_redaction" {
+    let pol = policy_state_new()
+
+    let pw_mgr = PolicySource {
+        bundle_id: "com.1password.1password"
+        app_title: "1Password"
+        window_title: "Vault"
+        path: ""
+        file_mode: 0
+        privacy_hint: .Public
+    }
+    let priv_win = PolicySource {
+        bundle_id: "com.apple.Safari"
+        app_title: "Safari"
+        window_title: "Bank — Private Browsing"
+        path: ""
+        file_mode: 0
+        privacy_hint: .Public
+    }
+    let env_file = PolicySource {
+        bundle_id: ""
+        app_title: ""
+        window_title: ""
+        path: "/Users/nayte/Projects/demo/.env"
+        file_mode: 0o600u32
+        privacy_hint: .Public
+    }
+    let ssh_key = PolicySource {
+        bundle_id: ""
+        app_title: ""
+        window_title: ""
+        path: "/Users/nayte/.ssh/id_ed25519"
+        file_mode: 0o600u32
+        privacy_hint: .Public
+    }
+    let unknown_src = PolicySource {
+        bundle_id: ""
+        app_title: ""
+        window_title: ""
+        path: ""
+        file_mode: 0
+        privacy_hint: .Public
+    }
+    let normal_app = PolicySource {
+        bundle_id: "com.apple.TextEdit"
+        app_title: "TextEdit"
+        window_title: "notes.txt"
+        path: "/Users/nayte/Documents/notes.txt"
+        file_mode: 0o644u32
+        privacy_hint: .Public
+    }
+
+    // Excluded sources return denied & empty content
+    assert(!policy_evaluate(pol, pw_mgr, .CollectContext).allowed)
+    assert(policy_collect_content(pol, pw_mgr, .CollectContext, "master-password-123").is_empty())
+    assert(!policy_evaluate(pol, priv_win, .RecordHistory).allowed)
+    assert(policy_collect_content(pol, priv_win, .RecordHistory, "secret-url").is_empty())
+    assert(!policy_evaluate(pol, env_file, .RunWorker).allowed)
+    assert(!policy_evaluate(pol, ssh_key, .WatchDirectory).allowed)
+
+    // Unknown source defaults to history_off
+    let unk_hist = policy_evaluate(pol, unknown_src, .RecordHistory)
+    assert(!unk_hist.allowed && unk_hist.reason == .UnknownSourceHistoryOff)
+    assert(unk_hist.retention_ttl_sec == 0)
+
+    // Raw secrets never leak into logs or cache output
+    let log_pw = policy_format_log_line(pol, pw_mgr, .WriteLog, "token=supersecretvalue")
+    assert(!log_pw.contains("supersecretvalue"))
+    let log_pub = policy_format_log_line(pol, normal_app, .WriteLog, "api_key=sk-live-99999")
+    assert(!log_pub.contains("sk-live-99999"))
+    let log_pii = policy_format_log_line(pol, normal_app, .WriteLog, "SSN 123-45-6789")
+    assert(!log_pii.contains("123-45-6789"))
+
+    // Instant revocation check
+    assert(policy_evaluate(pol, normal_app, .RecordHistory).allowed)
+    policy_revoke_source(mut pol, "com.apple.TextEdit")
+    assert(!policy_evaluate(pol, normal_app, .RecordHistory).allowed)
+    assert(policy_collect_content(pol, normal_app, .RecordHistory, "hello").is_empty())
+
+    policy_revoke_all(mut pol)
+    let pub2 = PolicySource {
+        bundle_id: "com.apple.Finder"
+        app_title: "Finder"
+        window_title: "Desktop"
+        path: "/Users/nayte/Desktop"
+        file_mode: 0o644u32
+        privacy_hint: .Public
+    }
+    assert(!policy_evaluate(pol, pub2, .CollectContext).allowed)
+    policy_restore_all(mut pol)
+    assert(policy_evaluate(pol, pub2, .CollectContext).allowed)
+}

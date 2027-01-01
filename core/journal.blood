@@ -1,0 +1,186 @@
+namespace specular_core
+
+pub const TX_SCHEMA_VERSION: u32 = 1
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TxPhase {
+    Prepared
+    Staged
+    Validated
+    Published
+    Committed
+    RolledBack
+    Undone
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum TxRecoveryAction {
+    NoOp
+    DiscardPrepared
+    RemoveStage
+    FinalizeCommit
+}
+
+@derive(std.Json)
+pub struct TxRecord {
+    pub tx_id: u64
+    pub schema_version: u32
+    pub op: str
+    pub src_path: str
+    pub stage_path: str
+    pub dst_path: str
+    pub backup_path: str
+    pub expected_sha256: str
+    pub bytes: u64
+    pub cross_volume: bool
+    pub phase: TxPhase
+    pub error_code: str
+    pub updated_ms: u64
+}
+
+@derive(std.Json)
+pub struct TxJournal {
+    pub schema_version: u32
+    pub next_tx_id: u64
+    pub records: Vec<TxRecord>
+}
+
+pub fn tx_journal_new() -> TxJournal {
+    let records: Vec<TxRecord> = []
+    TxJournal {
+        schema_version: TX_SCHEMA_VERSION
+        next_tx_id: 1
+        records: move records
+    }
+}
+
+pub fn tx_can_transition(from: TxPhase, to: TxPhase) -> bool {
+    match (from) {
+        .Prepared => to == .Staged || to == .RolledBack || to == .Failed
+        .Staged => to == .Validated || to == .RolledBack || to == .Failed
+        .Validated => to == .Published || to == .RolledBack || to == .Failed
+        .Published => to == .Committed || to == .RolledBack || to == .Failed
+        .Committed => to == .Undone
+        .RolledBack => false
+        .Undone => false
+        .Failed => false
+    }
+}
+
+pub struct TxPrepareSpec {
+    pub op: str
+    pub src_path: str
+    pub stage_path: str
+    pub dst_path: str
+    pub backup_path: str
+    pub expected_sha256: str
+    pub bytes: u64
+    pub cross_volume: bool
+    pub ts_ms: u64
+}
+
+pub fn tx_prepare(mut j: TxJournal, spec: TxPrepareSpec) -> u64 {
+    let id = j.next_tx_id
+    j.next_tx_id = id + 1
+    j.records.push(TxRecord {
+        tx_id: id
+        schema_version: TX_SCHEMA_VERSION
+        op: spec.op.clone()
+        src_path: spec.src_path.clone()
+        stage_path: spec.stage_path.clone()
+        dst_path: spec.dst_path.clone()
+        backup_path: spec.backup_path.clone()
+        expected_sha256: spec.expected_sha256.clone()
+        bytes: spec.bytes
+        cross_volume: spec.cross_volume
+        phase: .Prepared
+        error_code: ""
+        updated_ms: spec.ts_ms
+    })
+    id
+}
+
+priv fn find_tx_index(j: TxJournal, tx_id: u64) -> Option<u64> {
+    for i in 0u64..j.records.len() {
+        if (j.records[i].tx_id == tx_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn tx_advance(mut j: TxJournal, tx_id: u64, next_phase: TxPhase, error_code: str, ts_ms: u64) -> bool {
+    if (find_tx_index(j, tx_id) is .Some(idx)) {
+        if (!tx_can_transition(j.records[idx].phase, next_phase)) {
+            return false
+        }
+        j.records[idx].phase = next_phase
+        j.records[idx].error_code = error_code.clone()
+        j.records[idx].updated_ms = ts_ms
+        return true
+    }
+    false
+}
+
+pub fn tx_phase_of(j: TxJournal, tx_id: u64) -> Option<TxPhase> {
+    if (find_tx_index(j, tx_id) is .Some(idx)) {
+        return .Some(j.records[idx].phase)
+    }
+    .None
+}
+
+pub fn tx_recovery_action(phase: TxPhase) -> TxRecoveryAction {
+    match (phase) {
+        .Prepared => .DiscardPrepared
+        .Staged => .RemoveStage
+        .Validated => .RemoveStage
+        .Published => .FinalizeCommit
+        .Committed => .NoOp
+        .RolledBack => .NoOp
+        .Undone => .NoOp
+        .Failed => .NoOp
+    }
+}
+
+pub fn tx_apply_recovery_pass(mut j: TxJournal, ts_ms: u64) -> u64 {
+    let actions: u64 = 0
+    for i in 0u64..j.records.len() {
+        let act = tx_recovery_action(j.records[i].phase)
+        match (act) {
+            .DiscardPrepared => {
+                j.records[i].phase = .RolledBack
+                j.records[i].error_code = "recovered_prepared"
+                j.records[i].updated_ms = ts_ms
+                actions = actions + 1
+            }
+            .RemoveStage => {
+                j.records[i].phase = .RolledBack
+                j.records[i].error_code = "recovered_stage_removed"
+                j.records[i].updated_ms = ts_ms
+                actions = actions + 1
+            }
+            .FinalizeCommit => {
+                j.records[i].phase = .Committed
+                j.records[i].error_code = ""
+                j.records[i].updated_ms = ts_ms
+                actions = actions + 1
+            }
+            .NoOp => {}
+        }
+    }
+    actions
+}
+
+pub fn tx_next_sibling_name(stem: str, ext: str, attempt: u64) -> str {
+    let base = if (attempt <= 1) {
+        stem.clone()
+    } else {
+        "${stem}-${attempt}"
+    }
+    if (ext.is_empty()) {
+        base
+    } else {
+        "${base}.${ext}"
+    }
+}

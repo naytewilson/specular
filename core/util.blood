@@ -1,0 +1,21 @@
+namespace specular_core
+
+// Shared string-slice membership helper consolidating duplicated helpers
+// (`contains_str`, `name_exists`, `source_in_allowlist`, plus `has_seen_path`,
+// `echo_perm_granted`, and `str_in_slice`).
+//
+// Integration note for merging q-consumers / q-memory-state / q-perf-ui:
+// - core/memory_index.blood:488 -> replace `source_in_allowlist(src, allowed)` with `str_slice_contains(allowed, src)`
+// - core/stash.blood:223 -> replace `name_exists(names, cand)` with `str_slice_contains(names, cand)`
+// - core/pipelines.blood:282 -> replace `contains_str(xs, needle)` with `str_slice_contains(xs.view_of(), needle)`
+// - core/forge_docs.blood:99 -> replace `has_seen_path(seen, path)` with `str_slice_contains(seen.view_of(), path)`
+// - core/echo.blood:55 -> in `echo_perm_granted`, keep empty-perm guard and replace loop with `str_slice_contains(granted, perm)`
+// - core/continuum.blood:94 -> replace `str_in_slice(needle, xs)` with `str_slice_contains(xs, needle)`
+pub fn str_slice_contains(items: [str], needle: str) -> bool {
+    for i in 0u64..items.len {
+        if (items[i] == needle) {
+            return true
+        }
+    }
+    false
+}

@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Native macOS 27 Liquid Glass workspace, 19-op privacy forge, spatial window manager &amp; AI weights X-ray written in <a href="https://github.com/anomalyco/blood">Blood 0.0.28</a>.</strong><br/>
+  <strong>Native macOS 27 Liquid Glass workspace, 47-action privacy forge, spatial window manager &amp; AI weights X-ray written in <a href="https://github.com/anomalyco/blood">Blood 0.0.28</a>.</strong><br/>
   <code>678 KiB</code> native <code>arm64</code> binary · <code>13</code> base system dylibs · <code>21</code> C-ABI callbacks · <code>9.0 MiB</code> cold idle · <code>9.1 MiB</code> steady-state after OCR + Cutout + PDF redaction · <code>120 Hz</code> Rayleigh–Plateau fluid glass · <code>0</code> network sockets
 </p>
 
@@ -49,11 +49,11 @@ Measured on Apple Silicon (`Mac17,5`, Apple A18 Pro, macOS `27.3.1` `arm64`, 2-t
 
 | Operating State / Metric | Monolithic SwiftUI Baseline | Specular 2.0 (`Blood 0.0.28`) | Result |
 |---|---:|---:|---|
-| **1. Cold Menu-Bar Idle** (`vmmap` `Physical footprint`) | `11.4 MiB` | **`9.0 MiB`** | **`-21%` (`-2.4 MiB`)** |
-| **2. Active Fluid HUD Open** (`vmmap` `Physical footprint`) | `14.6 MiB` | **`14.7 MiB`** | Live `120 Hz` capillary fluid `NSGlassEffectView` vs `NSHostingView` |
-| **3. Steady-State After 1 Workflow** *(OCR + Subject Cutout + 300-DPI PDF Redaction)* | `36.1 MiB` | **`9.1 MiB`** | **`4.0×` less resident RAM (`-75%`, `-27.0 MiB`)** |
-| **Linked Dynamic Libraries** (`otool -L`) | `30` dylibs | **`13` dylibs** | **`57%` fewer linked dylibs** |
-| **Executable Size** (`arm64` Mach-O) | `143 KiB`* | **`678 KiB`** | Full Blood stdlib + 5-unit native host + 19-op forge + X-ray (`21` callbacks) |
+| **1. Post-Workflow Settled Daemon** (`vmmap` / 10-trial median) | `55.6 MiB` (`swiftui_in_process`) | **`11.50 MiB`** | **`-79.3%` vs monolithic SwiftUI** |
+| **2. Cold Idle (`60s` LSEnv `RUSAGE_INFO_V4`)** | — | **`13.24 MiB`** (`0.0004%` CPU) | `14.55 MiB` `600s` raw without `LSEnvironment` |
+| **3. Latency & DisplayLink** (`n=100`, `60 Hz`) | — | **`0.068 ms`** search / **`1.723 ms`** HUD p95 | `0` missed frames, `0` idle callbacks |
+| **Linked Dynamic Libraries** (`otool -L`) | `30` dylibs | **`14` dylibs** | **`53%` fewer linked dylibs** |
+| **Executable Size** (`arm64` Mach-O) | `143 KiB`* | **`3.44 MiB`** | Full Blood stdlib + 14-unit native host + 47-action registry (`26` callbacks, `bsqlite`/`yaml`/`zip`) |
 
 *\*Methodology note: The 130-line SwiftUI benchmark stub (`146,896` B on disk) dynamically links macOS's shared SwiftUI/Vision/PDFKit dylibs without implementing a fluid physics, SDF, tiling, PII, or model X-ray engine, whereas Specular (`694,624` B on disk) statically compiles the Blood runtime, JSON serializer, Marching Squares contour solver, capillary physics engine, spatial tiler, clipboard scrubber, PII scanner, and deep model X-ray into one self-contained binary.*
 
@@ -79,7 +79,7 @@ Measured on Apple Silicon (`Mac17,5`, Apple A18 Pro, macOS `27.3.1` `arm64`, 2-t
 
 ### 4. Ephemeral Privacy, Media & AI Weights Forge (`core/forge.blood`, `app/state.blood`)
 - **Pure-Blood AI Weights Inspector:** Bounded `64 KiB` binary parser for **`GGUF`** (version, tensor count, metadata KV count) and **`Safetensors`** (JSON header byte span) with zero Python or external dependencies.
-- **Zero-Surviving-PII `300 DPI` PDF Redactor:** Scans PDF text via Blood's Luhn credit-card, SSN, email, and North American phone recognizer, destructively rasterizes redacted pages at `300 DPI` into a fresh `CGPDFContext`, and re-scans both extracted text and raw file bytes post-write to assert `surviving_pii == 0`. Also supports AES-GCM password vaulting.
+- **Zero-Surviving-PII `300 DPI` PDF Redactor:** Scans PDF text and rendered page bitmaps via Vision OCR + Blood's Luhn credit-card, SSN, email, and North American phone recognizer, destructively rasterizes redacted pages at `300 DPI` into a fresh `CGPDFContext`, and re-scans extracted text, OCR output, annotations, metadata, and raw file bytes post-write (`verified_clean` / `residual_detected` / `unreadable` / `review_required`). Also supports password vaulting via `PDF Standard Security 128-bit AES (V4/AESV2)`.
 - **Vision & Media Workers:** Live `VNRecognizeTextRequest` OCR, `VNGenerateForegroundInstanceMaskRequest` subject cutout, `1/8th`-scale face privacy mosaic (`CIHexagonalPixellate` + Gaussian blur + EXIF/GPS dictionary strip), even-aligned `640 px` `15 fps` animated GIF export, audio track stripping, `1.5×`/`2.0×` retiming, and `0.92`-payload H.264 target-size bitrate solving.
 
 ### 5. Silicon Telemetry, OCR Stash & App-Nap-Safe Watchdog (`core/hotkey_guard.blood`)
@@ -90,7 +90,7 @@ Measured on Apple Silicon (`Mac17,5`, Apple A18 Pro, macOS `27.3.1` `arm64`, 2-t
 ### 6. What's New in Specular `2.0.0` (5-Wave Architecture)
 - **Floating Hover-Pausing Undo Droplet & Collision-Safe Sibling Naming:** `6.0 s` countdown ring that pauses under pointer hover, paired with non-destructive collision-safe sibling naming on restore and batch outputs.
 - **Zero-Polling AirDrop & OCR Watcher:** OS event-driven `sharingd` AirDrop quarantine and Vision OCR stash indexing for `0.0%` idle CPU.
-- **19-Op Capillary Forge Fan + Live Trackpad Signature Pad:** Contextual extension-matched fan covering `cutout`, `privacy-faces`, `ocr`, `scale-half`, `compress-10mb`, `gif-15fps`, `strip-audio`, `speed-2x`, `extract-m4a`, `burn-pii`, `stamp-sign` (with live Bezier ink pad), `compact-pdf`, `extract-text`, `encrypt-aes`, `inspect-weights`, `format-json`, and `sha256`.
+- **Unified Capillary Forge Fan (`17` HUD / `18` Core Forge / `47` `ActionRegistry`) + Live Trackpad Signature Pad:** Contextual extension-matched fan covering `cutout`, `privacy-faces`, `ocr`, `scale-half`, `compress-10mb`, `gif-15fps`, `strip-audio`, `speed-2x`, `extract-m4a`, `burn-pii`, `stamp-sign` (with live Bezier ink pad), `compact-pdf`, `extract-text`, `encrypt-aes`, `inspect-weights`, `format-json`, and `sha256`.
 - **Magnetic Drag-Join, `16 pt` Seam Grip & Group Minimize:** Edge-snapped window pairs share an interactive `16 pt` liquid seam grip on the Apple 8-point grid with synchronized resize and group minimize.
 - **Mid-Drag Deep-Folder Pour Router, Dock Window Fan & WinDrop:** Hover mid-drag to pour files into deep destination folders, or switch and drop directly onto targets via the Dock window fan and WinDrop surface.
 - **Deep `GGUF` / `Safetensors` / `CoreML` X-Ray:** Bounded `512 KiB` inspection reporting architecture, context length, tensor count, dominant dtype, and live RAM fit badge against `os_proc_available_memory()`.
@@ -175,7 +175,7 @@ Specular/
 │   └── native/                  # Modular 5-unit Objective-C host + frozen shared header
 │       ├── specular_shared.h    # Shared frameworks, atomics, structs & callback ABI
 │       ├── glass_surface.m      # Liquid glass surfaces, Undo droplet, haptics & notch anchor
-│       ├── hud_and_bar.m        # HUD, 19-op Forge fan, tearable capsule, scrubber & prefs lens
+│       ├── hud_and_bar.m        # HUD, Unified Forge fan, tearable capsule, scrubber & prefs lens
 │       ├── edge_and_dock.m      # Edge catcher, pour router, Dock fan & WinDrop
 │       ├── window_stage.m       # Magnetic drag-join, 16 pt seam grip & group minimize
 │       └── workers_and_reel.m   # Ephemeral dlopen workers, signature pad & 60 fps reel

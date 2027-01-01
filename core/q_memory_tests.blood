@@ -1,0 +1,38 @@
+namespace specular_core
+
+test "q04_k01_250_doc_60_query_corpus_and_threshold" {
+    let corpus = eval_frozen_corpus()
+    let queries = eval_frozen_queries()
+    assert(corpus.len() == EVAL_CORPUS_LEN)
+    assert(EVAL_CORPUS_LEN == 250)
+    assert(queries.len() == EVAL_QUERY_LEN)
+    assert(EVAL_QUERY_LEN == 60)
+
+    let ans: u64 = 0
+    let neg: u64 = 0
+    for i in 0u64..queries.len() {
+        if (queries[i].relevant_ids.len() == 0) {
+            neg += 1
+        } else {
+            ans += 1
+        }
+    }
+    assert(ans == EVAL_ANSWERABLE_LEN)
+    assert(neg == EVAL_NEGATIVE_LEN)
+
+    let v2 = provide { std.sys.Host } {
+        eval_run_retrieval_comparison_v2()
+    }
+    assert(v2.lexical.answerable_count == 45)
+    assert(v2.lexical.negative_count == 15)
+    assert(v2.lexical.recall_at_5_bps >= 9000)
+    assert(v2.hybrid.recall_at_5_bps >= 9000)
+    assert(v2.lexical.negative_false_alarm_bps == 0)
+    assert(v2.hybrid.negative_false_alarm_bps == 0)
+    assert(v2.lexical.precision_at_1_bps >= 8000)
+    assert(v2.lexical.mrr_bps >= 8500)
+    assert(v2.selected_default == "lexical" || v2.selected_default == "hybrid")
+
+    // Tie rule: identical metrics keep lexical default.
+    assert(eval_select_default_v2(v2.lexical, v2.lexical) == "lexical")
+}

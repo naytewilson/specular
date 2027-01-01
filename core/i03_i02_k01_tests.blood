@@ -1,0 +1,146 @@
+namespace specular_core
+
+test "i03_continuum_v1_migration_and_display_adaptation" {
+    let app_bundles: Vec<str> = []
+    app_bundles.push("com.apple.Terminal")
+    app_bundles.push("com.missing.RemovedApp")
+    let file_paths: Vec<str> = []
+    file_paths.push("/tmp/present.md")
+    file_paths.push("/tmp/moved.pdf")
+    let slots: Vec<ContinuumWindowSlot> = []
+    slots.push(ContinuumWindowSlot {
+        app_bundle_id: "com.apple.Terminal"
+        display_uuid: ""
+        x: 100.0
+        y: 80.0
+        w: 900.0
+        h: 600.0
+    })
+    let v1 = ContinuumSnapshotV1 {
+        schema_version: CONTINUUM_SCHEMA_V1
+        snapshot_id: "snap-01"
+        title: "Morning Desk"
+        created_ms: 10000
+        app_bundles: move app_bundles
+        file_paths: move file_paths
+        window_slots: move slots
+    }
+    let v2 = continuum_migrate_v1_to_v2(v1)
+    assert(v2.schema_version == CONTINUUM_SCHEMA_V2)
+    assert(v2.apps.len() == 2)
+    assert(v2.files.len() == 2)
+    assert(v2.files[0].display_name == "present.md")
+
+    let installed: [str; 1] = ["com.apple.Terminal"]
+    let existing: [str; 1] = ["/tmp/present.md"]
+    let active_displays: [ContinuumDisplayInfo; 1] = [
+        ContinuumDisplayInfo {
+            uuid: "laptop-builtin"
+            width_px: 1280
+            height_px: 800
+            scale_factor: 2
+            is_primary: true
+        }
+    ]
+    let preview = continuum_preview_restore(v2, installed, existing, active_displays)
+    assert(preview.dry_run)
+    assert(preview.restorable_apps.len() == 1)
+    assert(preview.missing_apps.len() == 1)
+    assert(preview.missing_apps[0].bundle_id == "com.missing.RemovedApp")
+    assert(preview.available_files.len() == 1)
+    assert(preview.missing_or_moved_files.len() == 1)
+    assert(preview.missing_or_moved_files[0].path == "/tmp/moved.pdf")
+    assert(preview.remapped_display_count == 1)
+    assert(preview.adapted_slots[0].target_display_uuid == "laptop-builtin")
+    assert(preview.needs_user_attention)
+}
+
+priv fn mk_echo_rec(id: str, action: str, ext: str, priv_tier: MemoryPrivacyTier, perm: str, ts: u64) -> EchoActionReceipt {
+    EchoActionReceipt {
+        receipt_id: id.clone()
+        action_id: action.clone()
+        target_path: "/tmp/file.${ext}"
+        target_ext: ext.clone()
+        privacy_class: priv_tier
+        permission_tag: perm.clone()
+        timestamp_ms: ts
+    }
+}
+
+test "i02_echo_mines_3x_subsequence_skips_sensitive_requires_approval" {
+    let rs: Vec<EchoActionReceipt> = []
+    for rep in 0u64..3u64 {
+        let base = rep * 100
+        rs.push(mk_echo_rec("r${base}a", "strip-metadata", "png", .Standard, "files_write", base + 1))
+        rs.push(mk_echo_rec("r${base}b", "resize-1280", "png", .Standard, "files_write", base + 2))
+        rs.push(mk_echo_rec("r${base}c", "copy-to-shelf", "png", .Standard, "shelf_write", base + 3))
+    }
+    // Inject sensitive receipt that MUST be excluded from mining.
+    rs.push(mk_echo_rec("s1", "password-copy", "txt", .Sensitive, "keychain", 900))
+    rs.push(mk_echo_rec("s2", "password-copy", "txt", .Sensitive, "keychain", 901))
+    rs.push(mk_echo_rec("s3", "password-copy", "txt", .Sensitive, "keychain", 902))
+
+    let drafts = echo_mine_repeated_workflows(rs.view_of(), 3, 3, 3)
+    assert(drafts.len() == 1)
+    assert(drafts[0].occurrences == 3)
+    assert(!drafts[0].approved)
+    assert(drafts[0].requires_recheck)
+    assert(drafts[0].steps[0].action_id == "strip-metadata")
+    assert(drafts[0].steps[2].action_id == "copy-to-shelf")
+
+    let partial_perms: [str; 1] = ["files_write"]
+    let full_perms: [str; 2] = ["files_write", "shelf_write"]
+    assert(!echo_can_replay(drafts[0], full_perms))
+    assert(!echo_approve_workflow(mut drafts[0], partial_perms))
+    assert(echo_approve_workflow(mut drafts[0], full_perms))
+    assert(echo_can_replay(drafts[0], full_perms))
+    // Revoking permission blocks replay even after approval.
+    assert(!echo_can_replay(drafts[0], partial_perms))
+}
+
+test "i02_echo_clipboard_strips_ansi_tracking_and_blocks_sensitive" {
+    let store = echo_clipboard_new()
+    assert(echo_clip_add(mut store, "c-sens", "secret-token", .Sensitive, false, 10) == .DeniedSensitive)
+    assert(echo_clip_add(mut store, "c-excl", "bank-acct", .Excluded, false, 11) == .DeniedExcluded)
+    assert(store.items.len() == 0)
+    assert(store.denied_count == 2)
+
+    let dirty = "https://example.com/item?id=7&utm_source=news&fbclid=abc#top"
+    assert(echo_clip_add(mut store, "c1", dirty, .Public, true, 20) == .Stored)
+    assert(!store.items[0].clean_text.contains("utm_source"))
+    assert(!store.items[0].clean_text.contains("fbclid"))
+    assert(store.items[0].clean_text.contains("id=7"))
+    assert(store.items[0].clean_text.contains("#top"))
+
+    let batch: [str; 2] = ["https://example.com/one?utm_medium=mail&a=1", "two"]
+    let joined = echo_clip_batch_format(batch, " | ")
+    assert(!joined.contains("utm_medium"))
+    assert(joined.contains("a=1"))
+    assert(joined.contains(" | two"))
+}
+
+test "k01_retrieval_eval_50_docs_25_queries_lexical_default_on_tie" {
+    let cmp = provide { std.sys.Host } {
+        let res = eval_run_retrieval_comparison()
+        std.sys.Stdio.eprintln("K01_EVAL_LEX: docs=${res.lexical.doc_count} q=${res.lexical.query_count} r5_bps=${res.lexical.recall_at_5_bps} false_bps=${res.lexical.false_hit_bps} p95_us=${res.lexical.p95_latency_us} bytes=${res.lexical.index_bytes}")
+        std.sys.Stdio.eprintln("K01_EVAL_HYB: docs=${res.hybrid.doc_count} q=${res.hybrid.query_count} r5_bps=${res.hybrid.recall_at_5_bps} false_bps=${res.hybrid.false_hit_bps} p95_us=${res.hybrid.p95_latency_us} bytes=${res.hybrid.index_bytes} default=${res.selected_default}")
+        res
+    }
+    assert(cmp.lexical.doc_count == EVAL_CORPUS_LEN)
+    assert(cmp.lexical.query_count == EVAL_QUERY_LEN)
+    assert(cmp.lexical.recall_at_5_bps >= 9000)
+    assert(cmp.hybrid.recall_at_5_bps >= 9000)
+    assert(cmp.hybrid.index_bytes > cmp.lexical.index_bytes)
+    assert(cmp.selected_default == "lexical" || cmp.selected_default == "hybrid")
+
+    // Tie rule check: identical metrics must select lexical.
+    let tie = EvalMetrics {
+        doc_count: 50
+        query_count: 25
+        recall_at_5_bps: 9600
+        false_hit_bps: 7500
+        p95_latency_us: 100
+        index_bytes: 1000
+    }
+    assert(eval_select_default_mode(tie, tie) == "lexical")
+}

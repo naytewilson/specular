@@ -1,0 +1,432 @@
+namespace specular_core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum EntityKind {
+    App
+    Window
+    File
+    Clipboard
+    Workspace
+    Worker
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ObjectId {
+    pub kind: EntityKind
+    pub id: u64
+    pub generation: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SourceRevision {
+    pub seq: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PrivacyClass {
+    Public
+    Standard
+    Sensitive
+    Excluded
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DisplayGeneration {
+    pub epoch: u64
+}
+
+@derive(std.Json)
+pub struct SelectionSnapshot {
+    pub object_id: ObjectId
+    pub label: str
+    pub item_count: u64
+    pub privacy: PrivacyClass
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CapabilitySnapshot {
+    pub accessibility: bool
+    pub screen_recording: bool
+    pub files_read: bool
+    pub clipboard_read: bool
+    pub calendar_read: bool
+}
+
+@derive(std.Json)
+pub struct ContextEntity {
+    pub object_id: ObjectId
+    pub label: str
+    pub bundle_id: str
+    pub path: str
+    pub privacy: PrivacyClass
+    pub focused: bool
+    pub active: bool
+    pub last_revision: u64
+    pub updated_ms: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct IdWaterMark {
+    pub kind: EntityKind
+    pub id: u64
+    pub max_generation: u64
+}
+
+pub enum ContextEvent {
+    Create {
+        object_id: ObjectId
+        label: str
+        bundle_id: str
+        path: str
+        privacy: PrivacyClass
+        revision: SourceRevision
+        ts_ms: u64
+    }
+    Rename {
+        object_id: ObjectId
+        new_label: str
+        revision: SourceRevision
+        ts_ms: u64
+    }
+    Refocus {
+        object_id: ObjectId
+        revision: SourceRevision
+        ts_ms: u64
+    }
+    Retire {
+        object_id: ObjectId
+        revision: SourceRevision
+        ts_ms: u64
+    }
+    Sleep {
+        revision: SourceRevision
+        ts_ms: u64
+    }
+    Wake {
+        display_gen: DisplayGeneration
+        revision: SourceRevision
+        ts_ms: u64
+    }
+    UpdateSelection {
+        selection: SelectionSnapshot
+        revision: SourceRevision
+        ts_ms: u64
+    }
+    UpdateCapabilities {
+        caps: CapabilitySnapshot
+        revision: SourceRevision
+        ts_ms: u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReduceError {
+    StaleRevision
+    ReusedOrRegressedId
+    UnknownObject
+    DisplayGenRegressed
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReduceResult {
+    Applied
+    Rejected(ReduceError)
+}
+
+@derive(std.Json)
+pub struct ContextState {
+    pub entities: Vec<ContextEntity>
+    pub watermarks: Vec<IdWaterMark>
+    pub focused_id: Option<ObjectId>
+    pub selection: Option<SelectionSnapshot>
+    pub capabilities: CapabilitySnapshot
+    pub display_gen: DisplayGeneration
+    pub last_revision: u64
+    pub sleeping: bool
+    pub wake_count: u64
+    pub applied_events: u64
+    pub rejected_events: u64
+}
+
+pub fn default_capabilities() -> CapabilitySnapshot {
+    CapabilitySnapshot {
+        accessibility: false
+        screen_recording: false
+        files_read: true
+        clipboard_read: false
+        calendar_read: false
+    }
+}
+
+pub fn context_state_new() -> ContextState {
+    let entities: Vec<ContextEntity> = []
+    let watermarks: Vec<IdWaterMark> = []
+    ContextState {
+        entities: move entities
+        watermarks: move watermarks
+        focused_id: .None
+        selection: .None
+        capabilities: default_capabilities()
+        display_gen: DisplayGeneration { epoch: 1 }
+        last_revision: 0
+        sleeping: false
+        wake_count: 0
+        applied_events: 0
+        rejected_events: 0
+    }
+}
+
+pub fn object_id_new(kind: EntityKind, id: u64, generation: u64) -> ObjectId {
+    ObjectId { kind: kind, id: id, generation: generation }
+}
+
+pub fn entity_kind_tag(kind: EntityKind) -> str {
+    match (kind) {
+        .App => "app"
+        .Window => "window"
+        .File => "file"
+        .Clipboard => "clipboard"
+        .Workspace => "workspace"
+        .Worker => "worker"
+    }
+}
+
+pub fn privacy_class_rank(p: PrivacyClass) -> u32 {
+    match (p) {
+        .Public => 0
+        .Standard => 1
+        .Sensitive => 2
+        .Excluded => 3
+    }
+}
+
+priv fn find_watermark_index(state: ContextState, kind: EntityKind, id: u64) -> Option<u64> {
+    for i in 0u64..state.watermarks.len() {
+        let wm = state.watermarks[i]
+        if (wm.kind == kind && wm.id == id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_entity_index(state: ContextState, oid: ObjectId) -> Option<u64> {
+    for i in 0u64..state.entities.len() {
+        let ent = state.entities[i]
+        if (ent.object_id == oid && ent.active) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn check_revision(state: ContextState, rev: SourceRevision) -> bool {
+    rev.seq > state.last_revision
+}
+
+priv fn reject_event(mut state: ContextState, err: ReduceError) -> ReduceResult {
+    state.rejected_events = state.rejected_events + 1
+    .Rejected(err)
+}
+
+pub fn context_find_entity(state: ContextState, oid: ObjectId) -> Option<u64> {
+    find_entity_index(state, oid)
+}
+
+pub fn context_active_count(state: ContextState) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..state.entities.len() {
+        if (state.entities[i].active) {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv fn retire_older_generation(mut state: ContextState, kind: EntityKind, id: u64) {
+    for i in 0u64..state.entities.len() {
+        if (state.entities[i].object_id.kind == kind
+            && state.entities[i].object_id.id == id
+            && state.entities[i].active) {
+            state.entities[i].active = false
+            state.entities[i].focused = false
+        }
+    }
+}
+
+priv fn apply_create(
+    mut state: ContextState,
+    object_id: ObjectId,
+    move label: str,
+    move bundle_id: str,
+    move path: str,
+    privacy: PrivacyClass,
+    revision: SourceRevision,
+    ts_ms: u64,
+) -> ReduceResult {
+    if (object_id.generation == 0) {
+        return reject_event(mut state, .ReusedOrRegressedId)
+    }
+    if (find_watermark_index(state, object_id.kind, object_id.id) is .Some(wmi)) {
+        if (object_id.generation <= state.watermarks[wmi].max_generation) {
+            return reject_event(mut state, .ReusedOrRegressedId)
+        }
+        state.watermarks[wmi].max_generation = object_id.generation
+        retire_older_generation(mut state, object_id.kind, object_id.id)
+    } else {
+        state.watermarks.push(IdWaterMark {
+            kind: object_id.kind
+            id: object_id.id
+            max_generation: object_id.generation
+        })
+    }
+    state.entities.push(ContextEntity {
+        object_id: object_id
+        label: move label
+        bundle_id: move bundle_id
+        path: move path
+        privacy: privacy
+        focused: false
+        active: true
+        last_revision: revision.seq
+        updated_ms: ts_ms
+    })
+    state.last_revision = revision.seq
+    state.applied_events = state.applied_events + 1
+    .Applied
+}
+
+priv fn apply_rename(
+    mut state: ContextState,
+    object_id: ObjectId,
+    move new_label: str,
+    revision: SourceRevision,
+    ts_ms: u64,
+) -> ReduceResult {
+    if (find_entity_index(state, object_id) is .Some(idx)) {
+        state.entities[idx].label = move new_label
+        state.entities[idx].last_revision = revision.seq
+        state.entities[idx].updated_ms = ts_ms
+        state.last_revision = revision.seq
+        state.applied_events = state.applied_events + 1
+        .Applied
+    } else {
+        reject_event(mut state, .UnknownObject)
+    }
+}
+
+priv fn apply_refocus(
+    mut state: ContextState,
+    object_id: ObjectId,
+    revision: SourceRevision,
+    ts_ms: u64,
+) -> ReduceResult {
+    if (find_entity_index(state, object_id) is .Some(idx)) {
+        for i in 0u64..state.entities.len() {
+            state.entities[i].focused = (i == idx)
+        }
+        state.entities[idx].last_revision = revision.seq
+        state.entities[idx].updated_ms = ts_ms
+        state.focused_id = .Some(object_id)
+        state.last_revision = revision.seq
+        state.applied_events = state.applied_events + 1
+        .Applied
+    } else {
+        reject_event(mut state, .UnknownObject)
+    }
+}
+
+priv fn apply_retire(
+    mut state: ContextState,
+    object_id: ObjectId,
+    revision: SourceRevision,
+    ts_ms: u64,
+) -> ReduceResult {
+    if (find_entity_index(state, object_id) is .Some(idx)) {
+        state.entities[idx].active = false
+        state.entities[idx].focused = false
+        state.entities[idx].last_revision = revision.seq
+        state.entities[idx].updated_ms = ts_ms
+        if (state.focused_id is .Some(fid)) {
+            if (fid == object_id) {
+                state.focused_id = .None
+            }
+        }
+        state.last_revision = revision.seq
+        state.applied_events = state.applied_events + 1
+        .Applied
+    } else {
+        reject_event(mut state, .UnknownObject)
+    }
+}
+
+priv fn apply_wake(
+    mut state: ContextState,
+    display_gen: DisplayGeneration,
+    revision: SourceRevision,
+) -> ReduceResult {
+    if (display_gen.epoch < state.display_gen.epoch) {
+        return reject_event(mut state, .DisplayGenRegressed)
+    }
+    state.sleeping = false
+    state.display_gen = display_gen
+    state.wake_count = state.wake_count + 1
+    state.last_revision = revision.seq
+    state.applied_events = state.applied_events + 1
+    .Applied
+}
+
+priv fn event_revision(ev: ContextEvent) -> SourceRevision {
+    match (ev) {
+        .Create { revision, .. } => revision
+        .Rename { revision, .. } => revision
+        .Refocus { revision, .. } => revision
+        .Retire { revision, .. } => revision
+        .Sleep { revision, .. } => revision
+        .Wake { revision, .. } => revision
+        .UpdateSelection { revision, .. } => revision
+        .UpdateCapabilities { revision, .. } => revision
+    }
+}
+
+pub fn context_apply_event(mut state: ContextState, move ev: ContextEvent) -> ReduceResult {
+    let rev = event_revision(ev)
+    if (!check_revision(state, rev)) {
+        return reject_event(mut state, .StaleRevision)
+    }
+    match (ev) {
+        .Create { object_id, label, bundle_id, path, privacy, revision, ts_ms } =>
+            apply_create(mut state, object_id, move label, move bundle_id, move path, privacy, revision, ts_ms)
+        .Rename { object_id, new_label, revision, ts_ms } =>
+            apply_rename(mut state, object_id, move new_label, revision, ts_ms)
+        .Refocus { object_id, revision, ts_ms } =>
+            apply_refocus(mut state, object_id, revision, ts_ms)
+        .Retire { object_id, revision, ts_ms } =>
+            apply_retire(mut state, object_id, revision, ts_ms)
+        .Sleep { revision, ts_ms } => {
+            let _ = ts_ms
+            state.sleeping = true
+            state.last_revision = revision.seq
+            state.applied_events = state.applied_events + 1
+            .Applied
+        }
+        .Wake { display_gen, revision, ts_ms } => {
+            let _ = ts_ms
+            apply_wake(mut state, display_gen, revision)
+        }
+        .UpdateSelection { selection, revision, ts_ms } => {
+            let _ = ts_ms
+            state.selection = .Some(move selection)
+            state.last_revision = revision.seq
+            state.applied_events = state.applied_events + 1
+            .Applied
+        }
+        .UpdateCapabilities { caps, revision, ts_ms } => {
+            let _ = ts_ms
+            state.capabilities = caps
+            state.last_revision = revision.seq
+            state.applied_events = state.applied_events + 1
+            .Applied
+        }
+    }
+}

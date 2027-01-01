@@ -1,0 +1,119 @@
+namespace specular_core
+
+test "d02_dispatcher_deduplicates_and_rejects_stale" {
+    let d = dispatcher_new()
+    let req1 = DispatchRequest {
+        surface: .HUD
+        idempotency_key: "op-key-1"
+        input_generation: 10
+        action_req: ActionCallRequest {
+            schema_version: ACTION_SCHEMA_VERSION
+            action_id: "sha256"
+            params: [ActionParamValue { name: "input", param_type: .Path, raw_value: "/tmp/a.bin" }]
+        }
+        ts_ms: 100
+    }
+    let r1 = dispatch_submit(mut d, req1, "{\"sha\":\"abc\"}")
+    assert(r1.ok && !r1.deduplicated && !r1.stale && r1.tx_id == 1)
+    assert(d.committed_effects == 1)
+
+    // Duplicate from a different surface returns identical receipt with zero extra effect
+    let dup = DispatchRequest {
+        surface: .Shortcuts
+        idempotency_key: "op-key-1"
+        input_generation: 10
+        action_req: ActionCallRequest {
+            schema_version: ACTION_SCHEMA_VERSION
+            action_id: "sha256"
+            params: [ActionParamValue { name: "input", param_type: .Path, raw_value: "/tmp/a.bin" }]
+        }
+        ts_ms: 101
+    }
+    let r_dup = dispatch_submit(mut d, dup, "{\"sha\":\"other\"}")
+    assert(r_dup.ok && r_dup.deduplicated && r_dup.tx_id == r1.tx_id && r_dup.result_json == "{\"sha\":\"abc\"}")
+    assert(d.committed_effects == 1)
+
+    // Stale input generation rejected
+    let stale = DispatchRequest {
+        surface: .CLI
+        idempotency_key: "op-key-2"
+        input_generation: 9
+        action_req: ActionCallRequest {
+            schema_version: ACTION_SCHEMA_VERSION
+            action_id: "sha256"
+            params: [ActionParamValue { name: "input", param_type: .Path, raw_value: "/tmp/b.bin" }]
+        }
+        ts_ms: 102
+    }
+    let r_stale = dispatch_submit(mut d, stale, "{}")
+    assert(!r_stale.ok && r_stale.stale && r_stale.error_code == "stale_input_generation")
+    assert(d.committed_effects == 1)
+}
+
+test "e02_governor_enforces_pressure_tiers" {
+    let g = governor_new(2)
+    assert(g.default_worker_mode == "ephemeral")
+    assert(governor_try_acquire(mut g, .Heavy))
+    assert(governor_try_acquire(mut g, .Heavy))
+    assert(!governor_try_acquire(mut g, .Heavy)) // capped at 2
+    assert(governor_try_acquire(mut g, .Index))
+    assert(governor_try_acquire(mut g, .Light))
+
+    governor_release(mut g, .Heavy)
+    governor_release(mut g, .Heavy)
+    governor_release(mut g, .Index)
+
+    governor_set_pressure(mut g, .Constrained)
+    assert(governor_max_heavy(g) == 1)
+    assert(governor_try_acquire(mut g, .Heavy))
+    assert(!governor_try_acquire(mut g, .Heavy))
+    assert(!governor_try_acquire(mut g, .Index)) // paused
+    assert(governor_try_acquire(mut g, .Light))  // always responsive
+    governor_release(mut g, .Heavy)
+
+    governor_set_pressure(mut g, .Critical)
+    assert(governor_max_heavy(g) == 0)
+    assert(!governor_try_acquire(mut g, .Heavy))
+    assert(!governor_try_acquire(mut g, .Index))
+    assert(governor_try_acquire(mut g, .Light))
+}
+
+test "j02_three_routes_and_immediate_revocation" {
+    let host = ext_host_new()
+    let m = ExtensionManifest {
+        id: "org.specular.sample.mdtable"
+        sdk_version: EXT_SDK_VERSION
+        entrypoint: "main.sh"
+        actions: ["mdtable.format"]
+        capabilities: ["network.none"]
+        timeout_ms: 5000
+        memory_limit_mib: 64
+    }
+    assert(ext_host_register(mut host, m).ok)
+
+    // Visible & runnable across all 3 routes: CLI, Shortcuts, Discovery
+    assert(ext_host_list_for_route(host, .CLI).len() == 1)
+    assert(ext_host_list_for_route(host, .Shortcuts).len() == 1)
+    assert(ext_host_list_for_route(host, .Discovery).len() == 1)
+
+    let c1 = ExtAdapterCall { route: .CLI, ext_id: "org.specular.sample.mdtable", action_id: "mdtable.format", payload_json: "{}", request_id: 1 }
+    let c2 = ExtAdapterCall { route: .Shortcuts, ext_id: "org.specular.sample.mdtable", action_id: "mdtable.format", payload_json: "{}", request_id: 2 }
+    let c3 = ExtAdapterCall { route: .Discovery, ext_id: "org.specular.sample.mdtable", action_id: "mdtable.format", payload_json: "{}", request_id: 3 }
+    assert(ext_host_invoke(mut host, c1).ok)
+    assert(ext_host_invoke(mut host, c2).ok)
+    assert(ext_host_invoke(mut host, c3).ok)
+
+    // Revocation immediately hides actions and blocks queued calls on all 3 routes
+    ext_host_revoke(mut host, "org.specular.sample.mdtable", "user_revoked")
+    assert(ext_host_list_for_route(host, .CLI).len() == 0)
+    assert(ext_host_list_for_route(host, .Shortcuts).len() == 0)
+    assert(ext_host_list_for_route(host, .Discovery).len() == 0)
+    let blocked = ext_host_invoke(mut host, ExtAdapterCall {
+        route: .CLI
+        ext_id: "org.specular.sample.mdtable"
+        action_id: "mdtable.format"
+        payload_json: "{}"
+        request_id: 4
+    })
+    assert(!blocked.ok && blocked.error_code == "extension_revoked")
+}

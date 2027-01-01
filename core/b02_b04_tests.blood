@@ -1,0 +1,186 @@
+namespace specular_core
+
+test "b02_coalescer_burst_gap_reorder_and_revocation" {
+    let c = event_coalescer_new(32)
+    assert(c.window_ms == 32)
+    let c_low = event_coalescer_new(1)
+    assert(c_low.window_ms == COALESCE_MIN_MS)
+    let c_high = event_coalescer_new(500)
+    assert(c_high.window_ms == COALESCE_MAX_MS)
+
+    let pol = policy_state_new()
+    let ctx = context_state_new()
+
+    // Burst of 3 WindowFocused events for same target coalesces into 1 pending event
+    coalescer_ingest(mut c, mut pol, RawContextSignal {
+        kind: .WindowFocused
+        seq: 1
+        ts_ms: 100
+        object_id_raw: 7
+        object_gen: 1
+        target_key: "com.apple.Terminal:7"
+        label: "shell-1"
+        bundle_id: "com.apple.Terminal"
+        path: ""
+        file_mode: 0
+        display_gen: 1
+        privacy_hint: .Standard
+    })
+    coalescer_ingest(mut c, mut pol, RawContextSignal {
+        kind: .WindowFocused
+        seq: 2
+        ts_ms: 110
+        object_id_raw: 7
+        object_gen: 1
+        target_key: "com.apple.Terminal:7"
+        label: "shell-2"
+        bundle_id: "com.apple.Terminal"
+        path: ""
+        file_mode: 0
+        display_gen: 1
+        privacy_hint: .Standard
+    })
+    // Simulate dropped seq=3,4 and jump to seq=5 (gap_count == 2, needs_reconcile == true)
+    coalescer_ingest(mut c, mut pol, RawContextSignal {
+        kind: .WindowFocused
+        seq: 5
+        ts_ms: 120
+        object_id_raw: 7
+        object_gen: 1
+        target_key: "com.apple.Terminal:7"
+        label: "shell-final"
+        bundle_id: "com.apple.Terminal"
+        path: ""
+        file_mode: 0
+        display_gen: 1
+        privacy_hint: .Standard
+    })
+    assert(c.pending.len() == 1)
+    assert(c.coalesced_count == 2)
+    assert(c.gap_count == 2)
+    assert(c.needs_reconcile)
+
+    // Reordered old event (seq=3 < expected_seq=6) counted and reconciled
+    coalescer_ingest(mut c, mut pol, RawContextSignal {
+        kind: .WindowFocused
+        seq: 3
+        ts_ms: 115
+        object_id_raw: 7
+        object_gen: 1
+        target_key: "com.apple.Terminal:7"
+        label: "shell-old"
+        bundle_id: "com.apple.Terminal"
+        path: ""
+        file_mode: 0
+        display_gen: 1
+        privacy_hint: .Standard
+    })
+    assert(c.reordered_count == 1)
+    assert(c.pending[0].label == "shell-final")
+
+    // Directory rotation bumps dir_generation
+    let dg = coalescer_rotate_dir(mut c)
+    assert(dg == 2)
+
+    // Excluded password manager event is dropped immediately
+    coalescer_ingest(mut c, mut pol, RawContextSignal {
+        kind: .WindowFocused
+        seq: 6
+        ts_ms: 125
+        object_id_raw: 99
+        object_gen: 1
+        target_key: "com.1password.1password:99"
+        label: "Master Vault"
+        bundle_id: "com.1password.1password"
+        path: ""
+        file_mode: 0
+        display_gen: 1
+        privacy_hint: .Public
+    })
+    assert(c.pending.len() == 1)
+    assert(c.dropped_revoked_count == 1)
+
+    // Drain into ContextState succeeds
+    assert(coalescer_should_flush(c, 130))
+    let applied = coalescer_drain_into_context(mut c, mut ctx, pol, 130)
+    assert(applied == 1)
+    assert(!c.needs_reconcile)
+    assert(ctx.focused_id is .Some(_))
+
+    // Permission revocation purges buffered events for revoked source
+    coalescer_ingest(mut c, mut pol, RawContextSignal {
+        kind: .AppActivated
+        seq: 7
+        ts_ms: 200
+        object_id_raw: 12
+        object_gen: 1
+        target_key: "com.apple.Notes"
+        label: "Notes"
+        bundle_id: "com.apple.Notes"
+        path: ""
+        file_mode: 0
+        display_gen: 1
+        privacy_hint: .Public
+    })
+    assert(c.pending.len() == 1)
+    coalescer_ingest(mut c, mut pol, RawContextSignal {
+        kind: .PermissionRevoked
+        seq: 8
+        ts_ms: 205
+        object_id_raw: 0
+        object_gen: 0
+        target_key: "com.apple.Notes"
+        label: ""
+        bundle_id: ""
+        path: ""
+        file_mode: 0
+        display_gen: 1
+        privacy_hint: .Public
+    })
+    assert(c.pending.is_empty())
+    assert(!policy_evaluate(pol, PolicySource {
+        bundle_id: "com.apple.Notes"
+        app_title: "Notes"
+        window_title: ""
+        path: ""
+        file_mode: 0
+        privacy_hint: .Public
+    }, .CollectContext).allowed)
+}
+
+test "b04_journal_transitions_and_idempotent_double_recovery" {
+    let j = tx_journal_new()
+    let t1 = tx_prepare(mut j, TxPrepareSpec { op: "copy", src_path: "/src/a.png", stage_path: "/dst/.stage/1", dst_path: "/dst/a.png", backup_path: "", expected_sha256: "abc", bytes: 10, cross_volume: false, ts_ms: 100 })
+    let t2 = tx_prepare(mut j, TxPrepareSpec { op: "copy", src_path: "/src/b.png", stage_path: "/dst/.stage/2", dst_path: "/dst/b.png", backup_path: "", expected_sha256: "def", bytes: 20, cross_volume: true, ts_ms: 101 })
+    let t3 = tx_prepare(mut j, TxPrepareSpec { op: "copy", src_path: "/src/c.png", stage_path: "/dst/.stage/3", dst_path: "/dst/c.png", backup_path: "", expected_sha256: "ghi", bytes: 30, cross_volume: false, ts_ms: 102 })
+    let t4 = tx_prepare(mut j, TxPrepareSpec { op: "copy", src_path: "/src/d.png", stage_path: "/dst/.stage/4", dst_path: "/dst/d.png", backup_path: "", expected_sha256: "jkl", bytes: 40, cross_volume: false, ts_ms: 103 })
+
+    // Illegal skip Prepared -> Committed must be rejected
+    assert(!tx_advance(mut j, t1, .Committed, "", 110))
+    assert(tx_phase_of(j, t1) == .Some(.Prepared))
+
+    // t1 left Prepared, t2 left Staged, t3 left Validated, t4 left Published
+    assert(tx_advance(mut j, t2, .Staged, "", 111))
+    assert(tx_advance(mut j, t3, .Staged, "", 112))
+    assert(tx_advance(mut j, t3, .Validated, "", 113))
+    assert(tx_advance(mut j, t4, .Staged, "", 114))
+    assert(tx_advance(mut j, t4, .Validated, "", 115))
+    assert(tx_advance(mut j, t4, .Published, "", 116))
+
+    // Recovery pass #1 resolves every interrupted phase
+    let first = tx_apply_recovery_pass(mut j, 200)
+    assert(first == 4)
+    assert(tx_phase_of(j, t1) == .Some(.RolledBack))
+    assert(tx_phase_of(j, t2) == .Some(.RolledBack))
+    assert(tx_phase_of(j, t3) == .Some(.RolledBack))
+    assert(tx_phase_of(j, t4) == .Some(.Committed))
+
+    // Recovery pass #2 must be completely idempotent (0 actions)
+    let second = tx_apply_recovery_pass(mut j, 201)
+    assert(second == 0)
+
+    // Sibling name helper
+    assert(tx_next_sibling_name("report", "pdf", 1) == "report.pdf")
+    assert(tx_next_sibling_name("report", "pdf", 2) == "report-2.pdf")
+    assert(tx_next_sibling_name("README", "", 3) == "README-3")
+}

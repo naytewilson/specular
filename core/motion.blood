@@ -366,3 +366,124 @@ pub fn trace_iso_contours(
     }
     contours
 }
+
+// ---------- F03: DisplayLink Frame Telemetry, Accessibility & Contrast ----------
+
+@derive(Copy, std.Json)
+pub struct FrameTelemetrySummary {
+    pub target_hz: f64
+    pub budget_ms: f64
+    pub sample_count: u64
+    pub p50_ms: f64
+    pub p95_ms: f64
+    pub p99_ms: f64
+    pub miss_count: u64
+}
+
+pub fn frame_budget_ms(target_hz: f64) -> f64 {
+    let hz = if (target_hz >= 1.0) { target_hz } else { 60.0 }
+    1000.0 / hz
+}
+
+priv fn sort_f64_insertion(mut vals: Vec<f64>) {
+    let n = vals.len()
+    for i in 1u64..n {
+        let key = vals[i]
+        let j: u64 = i
+        while (j > 0 && vals[j - 1] > key) {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+    }
+}
+
+priv fn percentile_sorted(sorted: [f64], pct: f64) -> f64 {
+    let n = sorted.len
+    if (n == 0) {
+        return 0.0
+    }
+    let idx_f = std.f64.floor(((pct / 100.0) * (n - 1).to_f64()) + 0.5)
+    let idx = std.num.clamp(idx_f.to_u64(), 0u64, n - 1)
+    sorted[idx]
+}
+
+// Summarizes real frame timestamp deltas (in ms) against actual display refresh budget.
+// Never reports 60 Hz as 120 Hz: caller passes the actual NSScreen.maximumFramesPerSecond.
+pub fn summarize_frame_deltas(deltas_ms: [f64], target_hz: f64) -> FrameTelemetrySummary {
+    let hz = if (target_hz >= 1.0) { target_hz } else { 60.0 }
+    let budget = frame_budget_ms(hz)
+    if (deltas_ms.len == 0) {
+        return FrameTelemetrySummary {
+            target_hz: hz
+            budget_ms: budget
+            sample_count: 0
+            p50_ms: 0.0
+            p95_ms: 0.0
+            p99_ms: 0.0
+            miss_count: 0
+        }
+    }
+    let vals: Vec<f64> = []
+    let misses: u64 = 0
+    for i in 0u64..deltas_ms.len {
+        let d = std.f64.max(deltas_ms[i], 0.0)
+        vals.push(d)
+        if (d > budget + 0.05) {
+            misses += 1
+        }
+    }
+    sort_f64_insertion(mut vals)
+    let sv = vals.view_of()
+    FrameTelemetrySummary {
+        target_hz: hz
+        budget_ms: budget
+        sample_count: sv.len
+        p50_ms: percentile_sorted(sv, 50.0)
+        p95_ms: percentile_sorted(sv, 95.0)
+        p99_ms: percentile_sorted(sv, 99.0)
+        miss_count: misses
+    }
+}
+
+// Accessible oscillator step: snaps immediately to target when Reduce Motion is enabled.
+pub fn oscillator_step_accessible(mut o: Oscillator, dt: f64, reduce_motion: bool) -> bool {
+    if (reduce_motion) {
+        o.x = o.target
+        o.v = 0.0
+        return false
+    }
+    oscillator_step(mut o, dt)
+}
+
+priv fn srgb_channel_to_linear(c: f64) -> f64 {
+    if (c <= 0.04045) {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+pub fn relative_luminance_rgba(rgba: u32) -> f64 {
+    let r = srgb_channel_to_linear(((rgba >> 24) & 0xFFu32).to_f64() / 255.0)
+    let g = srgb_channel_to_linear(((rgba >> 16) & 0xFFu32).to_f64() / 255.0)
+    let b = srgb_channel_to_linear(((rgba >> 8) & 0xFFu32).to_f64() / 255.0)
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+pub fn wcag_contrast_ratio(fg_rgba: u32, bg_rgba: u32) -> f64 {
+    let l1 = relative_luminance_rgba(fg_rgba)
+    let l2 = relative_luminance_rgba(bg_rgba)
+    let hi = std.f64.max(l1, l2)
+    let lo = std.f64.min(l1, l2)
+    (hi + 0.05) / (lo + 0.05)
+}
+
+// Picks crisp light or dark ink maximizing WCAG contrast against arbitrary backgrounds.
+pub fn accessible_ink_for_background(bg_rgba: u32, increase_contrast: bool) -> u32 {
+    let light_ink: u32 = if (increase_contrast) { 0xFFFFFFFFu32 } else { 0xF8FAFCFFu32 }
+    let dark_ink: u32 = if (increase_contrast) { 0x000000FFu32 } else { 0x0F172AFFu32 }
+    let c_light = wcag_contrast_ratio(light_ink, bg_rgba)
+    let c_dark = wcag_contrast_ratio(dark_ink, bg_rgba)
+    if (c_light >= c_dark) { light_ink } else { dark_ink }
+}

@@ -1,0 +1,154 @@
+namespace specular_core
+
+pub const EXT_SDK_VERSION: u32 = 1
+pub const EXT_MAX_TIMEOUT_MS: u64 = 60000
+pub const EXT_DEFAULT_TIMEOUT_MS: u64 = 10000
+pub const EXT_MAX_MEMORY_MIB: u64 = 512
+pub const EXT_DEFAULT_MEMORY_MIB: u64 = 128
+pub const EXT_MAX_CONSECUTIVE_FAILURES: u32 = 3
+
+@derive(std.Json, Eq, Show)
+pub struct ExtensionManifest {
+    pub id: str
+    pub sdk_version: u32
+    pub entrypoint: str
+    pub actions: Vec<str>
+    pub capabilities: Vec<str>
+    pub timeout_ms: u64
+    pub memory_limit_mib: u64
+}
+
+@derive(Eq, Show)
+pub struct ExtensionValidation {
+    pub ok: bool
+    pub error_code: str
+    pub detail: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtensionRecord {
+    pub id: str
+    pub enabled: bool
+    pub crash_count: u32
+    pub timeout_count: u32
+    pub disabled_reason: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtensionRpcRequest {
+    pub sdk_version: u32
+    pub request_id: u64
+    pub action_id: str
+    pub payload_json: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExtensionRpcResponse {
+    pub sdk_version: u32
+    pub request_id: u64
+    pub ok: bool
+    pub result_json: str
+    pub error_code: str
+}
+
+pub fn extension_capability_allowed(cap: str) -> bool {
+    cap == "files.read"
+        || cap == "files.write"
+        || cap == "clipboard.read"
+        || cap == "clipboard.write"
+        || cap == "process.ui_notify"
+        || cap == "state.read_public"
+        || cap == "network.none"
+}
+
+pub fn validate_extension_manifest(m: ExtensionManifest) -> ExtensionValidation {
+    if (m.sdk_version != EXT_SDK_VERSION) {
+        return ExtensionValidation {
+            ok: false
+            error_code: "sdk_version_mismatch"
+            detail: "expected ${EXT_SDK_VERSION}, got ${m.sdk_version}"
+        }
+    }
+    if (m.id.trim().is_empty()) {
+        return ExtensionValidation { ok: false, error_code: "empty_extension_id", detail: "" }
+    }
+    if (m.entrypoint.trim().is_empty()) {
+        return ExtensionValidation { ok: false, error_code: "empty_entrypoint", detail: "" }
+    }
+    if (m.actions.len() == 0) {
+        return ExtensionValidation { ok: false, error_code: "no_actions_declared", detail: "" }
+    }
+    for i in 0u64..m.capabilities.len() {
+        let cap = m.capabilities[i].trim()
+        if (!extension_capability_allowed(cap)) {
+            return ExtensionValidation {
+                ok: false
+                error_code: "unknown_capability"
+                detail: cap
+            }
+        }
+    }
+    let eff_timeout = if (m.timeout_ms == 0) { EXT_DEFAULT_TIMEOUT_MS } else { m.timeout_ms }
+    if (eff_timeout > EXT_MAX_TIMEOUT_MS) {
+        return ExtensionValidation {
+            ok: false
+            error_code: "timeout_exceeds_cap"
+            detail: "${eff_timeout}"
+        }
+    }
+    let eff_mem = if (m.memory_limit_mib == 0) { EXT_DEFAULT_MEMORY_MIB } else { m.memory_limit_mib }
+    if (eff_mem > EXT_MAX_MEMORY_MIB) {
+        return ExtensionValidation {
+            ok: false
+            error_code: "memory_exceeds_cap"
+            detail: "${eff_mem}"
+        }
+    }
+    ExtensionValidation { ok: true, error_code: "", detail: "" }
+}
+
+pub fn extension_record_new(id: str) -> ExtensionRecord {
+    ExtensionRecord {
+        id: id.clone()
+        enabled: true
+        crash_count: 0
+        timeout_count: 0
+        disabled_reason: ""
+    }
+}
+
+pub fn extension_record_failure(mut rec: ExtensionRecord, is_timeout: bool) {
+    if (is_timeout) {
+        rec.timeout_count += 1
+    } else {
+        rec.crash_count += 1
+    }
+    if (rec.crash_count + rec.timeout_count >= EXT_MAX_CONSECUTIVE_FAILURES) {
+        rec.enabled = false
+        rec.disabled_reason = if (is_timeout) { "auto_disabled_timeout" } else { "auto_disabled_crash" }
+    }
+}
+
+pub fn extension_record_disable(mut rec: ExtensionRecord, reason: str) {
+    rec.enabled = false
+    rec.disabled_reason = reason.clone()
+}
+
+pub fn extension_encode_rpc_request(req: ExtensionRpcRequest) -> str {
+    std.json.encode(req)
+}
+
+pub fn extension_decode_rpc_response(raw: str) -> Option<ExtensionRpcResponse> {
+    let parsed: Option<ExtensionRpcResponse> = try std.json.decode(raw)
+    if (parsed is .Some(resp)) {
+        if (resp.sdk_version == EXT_SDK_VERSION) {
+            return .Some(resp)
+        }
+    }
+    .None
+}
+
+// Built-in action isolation invariant: disabling/crashing any extension never removes built-ins.
+pub fn extension_builtins_isolated(reg: [ActionDef], _ext: ExtensionRecord) -> bool {
+    legacy_forge_ids_round_trip(reg) && legacy_state_ids_round_trip(reg)
+}

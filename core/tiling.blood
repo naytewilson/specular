@@ -1,11 +1,14 @@
 namespace specular_core
 
-// Apple 8-point spatial grid tiling constants and golden-ratio / center-stage layout solver.
+// Apple 8-point spatial grid tiling constants and hierarchical split/group layout solver.
 pub const TILE_GUTTER_PT: f64 = 16.0
 pub const SNAP_ZONE_PT: f64 = 64.0
 pub const RELEASE_ZONE_PT: f64 = 112.0
 pub const MIN_PANE_SHARE: f64 = 0.20
 pub const GOLDEN_PRIMARY_SHARE: f64 = 0.618
+pub const DEFAULT_MIN_PANE_W: f64 = 64.0
+pub const DEFAULT_MIN_PANE_H: f64 = 64.0
+pub const MAX_TREE_DEPTH: u64 = 64
 
 @derive(Copy, Eq, Show)
 pub enum TileTopology {
@@ -13,6 +16,9 @@ pub enum TileTopology {
     QuadMatrix
     GoldenFocus
     CenterStage
+    Halves
+    Stack
+    Focus
 }
 
 @derive(Copy, Eq, Show)
@@ -21,6 +27,98 @@ pub enum SnapState {
     Approaching
     Snapped
     Detached
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LayoutNodeKind {
+    Leaf
+    SplitRow
+    SplitCol
+    StackGroup
+    FocusGroup
+}
+
+@derive(Copy, std.Json)
+pub struct SizeConstraints {
+    pub min_w: f64
+    pub min_h: f64
+}
+
+@derive(Copy)
+pub struct SnapTracker {
+    pub state: SnapState
+    pub anchor_id: u32
+    pub enter_pt: f64
+    pub exit_pt: f64
+}
+
+@derive(std.Json)
+pub struct LayoutNode {
+    pub id: u32
+    pub kind: LayoutNodeKind
+    pub weight: f64
+    pub min_w: f64
+    pub min_h: f64
+    pub minimized: bool
+    pub active_child: u32
+    pub window_id: u32
+    pub bundle_id: str
+    pub app_title: str
+    pub window_hint: str
+    pub children: Vec<u32>
+}
+
+@derive(std.Json)
+pub struct LayoutTree {
+    pub root_id: u32
+    pub next_id: u32
+    pub gutter_pt: f64
+    pub nodes: Vec<LayoutNode>
+}
+
+@derive(Copy)
+pub struct TreePlacement {
+    pub node_id: u32
+    pub window_id: u32
+    pub frame: BoxRect
+    pub visible: bool
+    pub minimized: bool
+}
+
+pub fn topology_from_id(id: u32) -> TileTopology {
+    match (id) {
+        1 => .QuadMatrix
+        2 => .GoldenFocus
+        3 => .CenterStage
+        4 => .Halves
+        5 => .Stack
+        6 => .Focus
+        _ => .SplitColumns
+    }
+}
+
+pub fn topology_to_id(topology: TileTopology) -> u32 {
+    match (topology) {
+        .SplitColumns => 0
+        .QuadMatrix => 1
+        .GoldenFocus => 2
+        .CenterStage => 3
+        .Halves => 4
+        .Stack => 5
+        .Focus => 6
+    }
+}
+
+pub fn topology_label(topology: TileTopology) -> str {
+    match (topology) {
+        .SplitColumns => "columns"
+        .QuadMatrix => "quarters"
+        .GoldenFocus => "golden"
+        .CenterStage => "center_stage"
+        .Halves => "halves"
+        .Stack => "stack"
+        .Focus => "focus"
+    }
 }
 
 pub fn display_pane_limit(display_w: f64, display_h: f64) -> u64 {
@@ -50,6 +148,40 @@ pub fn evaluate_snap_state(moving: BoxRect, anchor: BoxRect, currently_snapped: 
     } else {
         .Separate
     }
+}
+
+pub fn snap_tracker_new(enter_pt: f64, exit_pt: f64) -> SnapTracker {
+    let safe_enter = std.f64.max(enter_pt, 0.0)
+    let safe_exit = std.f64.max(exit_pt, safe_enter + 1.0)
+    SnapTracker {
+        state: .Separate
+        anchor_id: 0
+        enter_pt: safe_enter
+        exit_pt: safe_exit
+    }
+}
+
+// Stateful Schmitt-trigger hysteresis preventing flicker across enter/exit boundaries.
+pub fn snap_tracker_update(
+    mut tracker: SnapTracker,
+    anchor_id: u32,
+    moving: BoxRect,
+    anchor: BoxRect,
+) -> SnapState {
+    let d = box_distance(moving, anchor)
+    let was_snapped = tracker.state == .Snapped && tracker.anchor_id == anchor_id
+    let next: SnapState = if (was_snapped) {
+        if (d > tracker.exit_pt) { .Detached } else { .Snapped }
+    } else if (d <= tracker.enter_pt) {
+        .Snapped
+    } else if (d <= tracker.exit_pt) {
+        .Approaching
+    } else {
+        .Separate
+    }
+    tracker.state = next
+    tracker.anchor_id = anchor_id
+    next
 }
 
 pub fn normalize_weights(weights: [f64], count: u64) -> Vec<f64> {
@@ -91,11 +223,11 @@ pub fn adjust_divider_weight(weights: [f64], seam_idx: u64, delta: f64) -> Vec<f
 
 priv fn layout_split_columns(stage: BoxRect, norm: [f64], count: u64) -> Vec<BoxRect> {
     let out: Vec<BoxRect> = []
-    let avail_w = std.f64.max(stage.w - TILE_GUTTER_PT * (count - 1).to_f64(), count.to_f64() * 64.0)
+    let avail_w = std.f64.max(stage.w - TILE_GUTTER_PT * (count - 1).to_f64(), count.to_f64() * DEFAULT_MIN_PANE_W)
     let x = stage.x
     for i in 0u64..count {
         let w = if (i + 1 == count) {
-            std.f64.max(stage.x + stage.w - x, 64.0)
+            std.f64.max(stage.x + stage.w - x, DEFAULT_MIN_PANE_W)
         } else {
             std.f64.round(avail_w * norm[i])
         }
@@ -105,12 +237,45 @@ priv fn layout_split_columns(stage: BoxRect, norm: [f64], count: u64) -> Vec<Box
     out
 }
 
+priv fn layout_halves(stage: BoxRect, norm: [f64], count: u64) -> Vec<BoxRect> {
+    let out: Vec<BoxRect> = []
+    let ratio = if (norm.len > 0 && norm[0] >= MIN_PANE_SHARE && norm[0] <= (1.0 - MIN_PANE_SHARE)) {
+        norm[0]
+    } else {
+        0.5
+    }
+    let avail_w = std.f64.max(stage.w - TILE_GUTTER_PT, DEFAULT_MIN_PANE_W * 2.0)
+    let left_w = std.f64.round(avail_w * ratio)
+    let right_w = std.f64.max(avail_w - left_w, DEFAULT_MIN_PANE_W)
+    out.push(BoxRect { x: stage.x, y: stage.y, w: left_w, h: stage.h })
+
+    let rx = stage.x + left_w + TILE_GUTTER_PT
+    let right_n = count - 1
+    if (right_n == 1) {
+        out.push(BoxRect { x: rx, y: stage.y, w: right_w, h: stage.h })
+        return out
+    }
+    let avail_h = std.f64.max(stage.h - TILE_GUTTER_PT * (right_n - 1).to_f64(), right_n.to_f64() * DEFAULT_MIN_PANE_H)
+    let cell_h = std.f64.floor(avail_h / right_n.to_f64())
+    let ry = stage.y
+    for i in 0u64..right_n {
+        let h = if (i + 1 == right_n) {
+            std.f64.max(stage.y + stage.h - ry, DEFAULT_MIN_PANE_H)
+        } else {
+            cell_h
+        }
+        out.push(BoxRect { x: rx, y: ry, w: right_w, h: h })
+        ry += h + TILE_GUTTER_PT
+    }
+    out
+}
+
 priv fn layout_quad_matrix(stage: BoxRect, norm: [f64], count: u64) -> Vec<BoxRect> {
     let out: Vec<BoxRect> = []
     if (count == 2) {
-        let avail_h = std.f64.max(stage.h - TILE_GUTTER_PT, 128.0)
+        let avail_h = std.f64.max(stage.h - TILE_GUTTER_PT, DEFAULT_MIN_PANE_H * 2.0)
         let h0 = std.f64.round(avail_h * norm[0])
-        let h1 = std.f64.max(stage.h - TILE_GUTTER_PT - h0, 64.0)
+        let h1 = std.f64.max(stage.h - TILE_GUTTER_PT - h0, DEFAULT_MIN_PANE_H)
         out.push(BoxRect { x: stage.x, y: stage.y, w: stage.w, h: h0 })
         out.push(BoxRect { x: stage.x, y: stage.y + h0 + TILE_GUTTER_PT, w: stage.w, h: h1 })
         return out
@@ -145,12 +310,12 @@ priv fn layout_golden_focus(stage: BoxRect, norm: [f64], count: u64) -> Vec<BoxR
     out.push(BoxRect { x: stage.x, y: stage.y, w: left_w, h: stage.h })
 
     let rail_count = count - 1
-    let avail_h = std.f64.max(stage.h - TILE_GUTTER_PT * (rail_count - 1).to_f64(), rail_count.to_f64() * 64.0)
+    let avail_h = std.f64.max(stage.h - TILE_GUTTER_PT * (rail_count - 1).to_f64(), rail_count.to_f64() * DEFAULT_MIN_PANE_H)
     let cell_h = std.f64.floor(avail_h / rail_count.to_f64())
     let rx = stage.x + left_w + TILE_GUTTER_PT
     let ry = stage.y
     for i in 0u64..rail_count {
-        let h = if (i + 1 == rail_count) { std.f64.max(stage.y + stage.h - ry, 64.0) } else { cell_h }
+        let h = if (i + 1 == rail_count) { std.f64.max(stage.y + stage.h - ry, DEFAULT_MIN_PANE_H) } else { cell_h }
         out.push(BoxRect { x: rx, y: ry, w: rail_w, h: h })
         ry += h + TILE_GUTTER_PT
     }
@@ -165,7 +330,7 @@ priv fn layout_center_stage(stage: BoxRect, norm: [f64], count: u64) -> Vec<BoxR
     let avail_w = std.f64.max(stage.w - TILE_GUTTER_PT * 2.0, 240.0)
     let center_w = std.f64.round(avail_w * 0.56)
     let wing_w = std.f64.floor((avail_w - center_w) * 0.5)
-    let right_w = std.f64.max(avail_w - center_w - wing_w, 64.0)
+    let right_w = std.f64.max(avail_w - center_w - wing_w, DEFAULT_MIN_PANE_W)
 
     let left_x = stage.x
     let center_x = left_x + wing_w + TILE_GUTTER_PT
@@ -176,13 +341,21 @@ priv fn layout_center_stage(stage: BoxRect, norm: [f64], count: u64) -> Vec<BoxR
     out.push(BoxRect { x: left_x, y: stage.y, w: wing_w, h: stage.h })
 
     let right_n = count - 2
-    let avail_h = std.f64.max(stage.h - TILE_GUTTER_PT * (right_n - 1).to_f64(), right_n.to_f64() * 64.0)
+    let avail_h = std.f64.max(stage.h - TILE_GUTTER_PT * (right_n - 1).to_f64(), right_n.to_f64() * DEFAULT_MIN_PANE_H)
     let rh = std.f64.floor(avail_h / right_n.to_f64())
     let cy = stage.y
     for i in 0u64..right_n {
-        let h = if (i + 1 == right_n) { std.f64.max(stage.y + stage.h - cy, 64.0) } else { rh }
+        let h = if (i + 1 == right_n) { std.f64.max(stage.y + stage.h - cy, DEFAULT_MIN_PANE_H) } else { rh }
         out.push(BoxRect { x: right_x, y: cy, w: right_w, h: h })
         cy += h + TILE_GUTTER_PT
+    }
+    out
+}
+
+priv fn layout_deck(stage: BoxRect, count: u64) -> Vec<BoxRect> {
+    let out: Vec<BoxRect> = []
+    for _i in 0u64..count {
+        out.push(stage)
     }
     out
 }
@@ -208,5 +381,566 @@ pub fn compute_tile_frames(
         .QuadMatrix => layout_quad_matrix(stage, nv, count)
         .GoldenFocus => layout_golden_focus(stage, nv, count)
         .CenterStage => layout_center_stage(stage, nv, count)
+        .Halves => layout_halves(stage, nv, count)
+        .Stack => layout_deck(stage, count)
+        .Focus => layout_deck(stage, count)
+    }
+}
+
+// ---------- Hierarchical nested split/group window tree ----------
+
+pub fn tree_find_index(tree: LayoutTree, node_id: u32) -> Option<u64> {
+    for i in 0u64..tree.nodes.len() {
+        if (tree.nodes[i].id == node_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn layout_tree_new(root_kind: LayoutNodeKind, gutter_pt: f64) -> LayoutTree {
+    let children: Vec<u32> = []
+    let root = LayoutNode {
+        id: 1
+        kind: root_kind
+        weight: 1.0
+        min_w: 0.0
+        min_h: 0.0
+        minimized: false
+        active_child: 0
+        window_id: 0
+        bundle_id: ""
+        app_title: ""
+        window_hint: ""
+        children: move children
+    }
+    let nodes: Vec<LayoutNode> = [move root]
+    LayoutTree {
+        root_id: 1
+        next_id: 2
+        gutter_pt: std.f64.max(gutter_pt, 0.0)
+        nodes: move nodes
+    }
+}
+
+pub fn tree_add_group(
+    mut tree: LayoutTree,
+    parent_id: u32,
+    kind: LayoutNodeKind,
+    weight: f64,
+    min_w: f64,
+    min_h: f64,
+) -> Option<u32> {
+    let pidx = match (tree_find_index(tree, parent_id)) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let id = tree.next_id
+    tree.next_id += 1
+    let children: Vec<u32> = []
+    let node = LayoutNode {
+        id: id
+        kind: kind
+        weight: std.f64.max(weight, 0.02)
+        min_w: std.f64.max(min_w, 0.0)
+        min_h: std.f64.max(min_h, 0.0)
+        minimized: false
+        active_child: 0
+        window_id: 0
+        bundle_id: ""
+        app_title: ""
+        window_hint: ""
+        children: move children
+    }
+    tree.nodes.push(move node)
+    tree.nodes[pidx].children.push(id)
+    .Some(id)
+}
+
+pub fn tree_add_leaf(
+    mut tree: LayoutTree,
+    parent_id: u32,
+    weight: f64,
+    min_w: f64,
+    min_h: f64,
+    window_id: u32,
+    bundle_id: str,
+    app_title: str,
+    window_hint: str,
+) -> Option<u32> {
+    let pidx = match (tree_find_index(tree, parent_id)) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let id = tree.next_id
+    tree.next_id += 1
+    let children: Vec<u32> = []
+    let node = LayoutNode {
+        id: id
+        kind: .Leaf
+        weight: std.f64.max(weight, 0.02)
+        min_w: std.f64.max(min_w, 0.0)
+        min_h: std.f64.max(min_h, 0.0)
+        minimized: false
+        active_child: 0
+        window_id: window_id
+        bundle_id: bundle_id.clone()
+        app_title: app_title.clone()
+        window_hint: window_hint.clone()
+        children: move children
+    }
+    tree.nodes.push(move node)
+    tree.nodes[pidx].children.push(id)
+    .Some(id)
+}
+
+pub fn tree_set_minimized(mut tree: LayoutTree, node_id: u32, minimized: bool) -> bool {
+    if (tree_find_index(tree, node_id) is .Some(idx)) {
+        tree.nodes[idx].minimized = minimized
+        true
+    } else {
+        false
+    }
+}
+
+pub fn tree_set_active_child(mut tree: LayoutTree, group_id: u32, child_idx: u32) -> bool {
+    if (tree_find_index(tree, group_id) is .Some(idx)) {
+        let count = tree.nodes[idx].children.len()
+        if (count == 0 || child_idx.to_u64() >= count) {
+            return false
+        }
+        tree.nodes[idx].active_child = child_idx
+        true
+    } else {
+        false
+    }
+}
+
+priv fn constraints_depth(tree: LayoutTree, node_id: u32, depth: u64) -> SizeConstraints {
+    if (depth >= MAX_TREE_DEPTH) {
+        return SizeConstraints { min_w: 0.0, min_h: 0.0 }
+    }
+    let idx = match (tree_find_index(tree, node_id)) {
+        .Some(i) => i
+        .None => return SizeConstraints { min_w: 0.0, min_h: 0.0 }
+    }
+    let kind = tree.nodes[idx].kind
+    let own_w = tree.nodes[idx].min_w
+    let own_h = tree.nodes[idx].min_h
+    if (kind == .Leaf) {
+        return SizeConstraints { min_w: own_w, min_h: own_h }
+    }
+    let nchildren = tree.nodes[idx].children.len()
+    let active_count: u64 = 0
+    let sum_w = 0.0
+    let sum_h = 0.0
+    let max_w = 0.0
+    let max_h = 0.0
+    for c in 0u64..nchildren {
+        let cid = tree.nodes[idx].children[c]
+        if (tree_find_index(tree, cid) is .Some(cidx)) {
+            if (!tree.nodes[cidx].minimized) {
+                let cc = constraints_depth(tree, cid, depth + 1)
+                sum_w += cc.min_w
+                sum_h += cc.min_h
+                max_w = std.f64.max(max_w, cc.min_w)
+                max_h = std.f64.max(max_h, cc.min_h)
+                active_count += 1
+            }
+        }
+    }
+    let gap = if (active_count > 1) {
+        tree.gutter_pt * (active_count - 1).to_f64()
+    } else {
+        0.0
+    }
+    match (kind) {
+        .SplitRow => SizeConstraints {
+            min_w: std.f64.max(own_w, sum_w + gap)
+            min_h: std.f64.max(own_h, max_h)
+        }
+        .SplitCol => SizeConstraints {
+            min_w: std.f64.max(own_w, max_w)
+            min_h: std.f64.max(own_h, sum_h + gap)
+        }
+        _ => SizeConstraints {
+            min_w: std.f64.max(own_w, max_w)
+            min_h: std.f64.max(own_h, max_h)
+        }
+    }
+}
+
+pub fn tree_effective_constraints(tree: LayoutTree, node_id: u32) -> SizeConstraints {
+    constraints_depth(tree, node_id, 0)
+}
+
+// Water-filling allocator: distributes `avail` proportionally by `weights` while enforcing
+// every entry's `mins[i]`. When sum(mins) > avail, scales proportionally to mins so total == avail.
+priv fn allocate_spans(avail: f64, weights: [f64], mins: [f64]) -> Vec<f64> {
+    let n = weights.len
+    if (n == 0) {
+        let empty: Vec<f64> = []
+        return empty
+    }
+    let safe_avail = std.f64.max(avail, 0.0)
+    let out = Vec.filled(n, 0.0)
+    if (n == 1) {
+        out[0] = safe_avail
+        return out
+    }
+    let min_sum = 0.0
+    for i in 0u64..n {
+        min_sum += std.f64.max(mins[i], 0.0)
+    }
+    if (min_sum > safe_avail && min_sum > 0.000001) {
+        for i in 0u64..n {
+            out[i] = safe_avail * (std.f64.max(mins[i], 0.0) / min_sum)
+        }
+        return out
+    }
+    let locked = Vec.filled(n, false)
+    let rem_avail = safe_avail
+    for _iter in 0u64..n {
+        let rem_w = 0.0
+        for i in 0u64..n {
+            if (!locked[i]) {
+                rem_w += std.f64.max(weights[i], 0.02)
+            }
+        }
+        if (rem_w <= 0.000001) {
+            break
+        }
+        let changed = false
+        for i in 0u64..n {
+            if (!locked[i]) {
+                let share = rem_avail * (std.f64.max(weights[i], 0.02) / rem_w)
+                let floor_i = std.f64.max(mins[i], 0.0)
+                if (share < floor_i - 0.0001) {
+                    out[i] = floor_i
+                    locked[i] = true
+                    rem_avail = std.f64.max(rem_avail - floor_i, 0.0)
+                    changed = true
+                }
+            }
+        }
+        if (!changed) {
+            for i in 0u64..n {
+                if (!locked[i]) {
+                    out[i] = rem_avail * (std.f64.max(weights[i], 0.02) / rem_w)
+                }
+            }
+            break
+        }
+    }
+    out
+}
+
+// Draggable elastic seam rebalancing across active siblings in a SplitRow or SplitCol group.
+// `seam_idx` is the boundary between active sibling `seam_idx` and `seam_idx + 1`.
+// Positive `delta_px` pushes the seam right/down; negative pushes left/up.
+// Excess pressure beyond an immediate neighbor propagates elastically to further siblings
+// on that side while strictly respecting every sibling's propagated minimum constraint.
+pub fn tree_resize_seam(
+    mut tree: LayoutTree,
+    parent_id: u32,
+    seam_idx: u64,
+    delta_px: f64,
+    stage_extent: f64,
+) -> bool {
+    let pidx = match (tree_find_index(tree, parent_id)) {
+        .Some(i) => i
+        .None => return false
+    }
+    let kind = tree.nodes[pidx].kind
+    if (kind != .SplitRow && kind != .SplitCol) {
+        return false
+    }
+    let active_indices: Vec<u64> = []
+    let weights: Vec<f64> = []
+    let mins: Vec<f64> = []
+    let nchildren = tree.nodes[pidx].children.len()
+    for c in 0u64..nchildren {
+        let cid = tree.nodes[pidx].children[c]
+        if (tree_find_index(tree, cid) is .Some(cidx)) {
+            if (!tree.nodes[cidx].minimized) {
+                let cc = tree_effective_constraints(tree, cid)
+                active_indices.push(cidx)
+                weights.push(std.f64.max(tree.nodes[cidx].weight, 0.02))
+                let m = if (kind == .SplitRow) { cc.min_w } else { cc.min_h }
+                mins.push(std.f64.max(m, 0.0))
+            }
+        }
+    }
+    let n = active_indices.len()
+    if (n < 2 || seam_idx + 1 >= n || stage_extent <= 0.0) {
+        return false
+    }
+    let gap_total = tree.gutter_pt * (n - 1).to_f64()
+    let avail = std.f64.max(stage_extent - gap_total, 1.0)
+    let spans = allocate_spans(avail, weights.view_of(), mins.view_of())
+
+    // Compute maximum compressible room on left [0..=seam_idx] and right [seam_idx+1..n].
+    let left_room = 0.0
+    for i in 0u64..(seam_idx + 1) {
+        left_room += std.f64.max(spans[i] - mins[i], 0.0)
+    }
+    let right_room = 0.0
+    for i in (seam_idx + 1)..n {
+        right_room += std.f64.max(spans[i] - mins[i], 0.0)
+    }
+    let clamped_delta = std.f64.clamp(delta_px, -left_room, right_room)
+    if (std.f64.abs(clamped_delta) <= 0.0001) {
+        return true
+    }
+
+    if (clamped_delta > 0.0) {
+        // Grow immediate left sibling; compress right siblings elastically starting at seam_idx + 1.
+        spans[seam_idx] += clamped_delta
+        let rem = clamped_delta
+        for i in (seam_idx + 1)..n {
+            if (rem <= 0.0001) {
+                break
+            }
+            let take = std.f64.min(std.f64.max(spans[i] - mins[i], 0.0), rem)
+            spans[i] -= take
+            rem -= take
+        }
+    } else {
+        // Grow immediate right sibling; compress left siblings elastically walking backward from seam_idx.
+        let grow = -clamped_delta
+        spans[seam_idx + 1] += grow
+        let rem = grow
+        let i: u64 = seam_idx + 1
+        while (i > 0 && rem > 0.0001) {
+            i -= 1
+            let take = std.f64.min(std.f64.max(spans[i] - mins[i], 0.0), rem)
+            spans[i] -= take
+            rem -= take
+        }
+    }
+
+    // Write back normalized proportional weights matching the new spans.
+    let total_weight = 0.0
+    for i in 0u64..n {
+        total_weight += weights[i]
+    }
+    for i in 0u64..n {
+        let idx = active_indices[i]
+        tree.nodes[idx].weight = std.f64.max((spans[i] / avail) * total_weight, 0.02)
+    }
+    true
+}
+
+priv fn solve_split_children(
+    tree: LayoutTree,
+    kind: LayoutNodeKind,
+    frame: BoxRect,
+    is_vis: bool,
+    depth: u64,
+    active_ids: [u32],
+    active_weights: [f64],
+    active_mins: [f64],
+    mut out: Vec<TreePlacement>,
+) {
+    let n = active_ids.len
+    if (n == 0) {
+        return
+    }
+    let gap_total = tree.gutter_pt * (n - 1).to_f64()
+    let is_row = kind == .SplitRow
+    let avail = std.f64.max((if (is_row) { frame.w } else { frame.h }) - gap_total, 0.0)
+    let spans = allocate_spans(avail, active_weights, active_mins)
+    let pos = if (is_row) { frame.x } else { frame.y }
+    let limit = if (is_row) { frame.x + frame.w } else { frame.y + frame.h }
+    for i in 0u64..n {
+        let size = if (i + 1 == n) {
+            std.f64.max(limit - pos, 0.0)
+        } else {
+            spans[i]
+        }
+        let cframe = if (is_row) {
+            BoxRect { x: pos, y: frame.y, w: size, h: frame.h }
+        } else {
+            BoxRect { x: frame.x, y: pos, w: frame.w, h: size }
+        }
+        solve_node_depth(tree, active_ids[i], cframe, is_vis, false, depth + 1, mut out)
+        pos += size + tree.gutter_pt
+    }
+}
+
+priv fn solve_node_depth(
+    tree: LayoutTree,
+    node_id: u32,
+    frame: BoxRect,
+    visible: bool,
+    minimized: bool,
+    depth: u64,
+    mut out: Vec<TreePlacement>,
+) {
+    if (depth >= MAX_TREE_DEPTH) {
+        return
+    }
+    let idx = match (tree_find_index(tree, node_id)) {
+        .Some(i) => i
+        .None => return
+    }
+    let is_min = minimized || tree.nodes[idx].minimized
+    let is_vis = visible && !is_min
+    let kind = tree.nodes[idx].kind
+    if (kind == .Leaf) {
+        out.push(TreePlacement {
+            node_id: node_id
+            window_id: tree.nodes[idx].window_id
+            frame: frame
+            visible: is_vis
+            minimized: is_min
+        })
+        return
+    }
+
+    let nchildren = tree.nodes[idx].children.len()
+    if (nchildren == 0) {
+        return
+    }
+
+    if (kind == .StackGroup || kind == .FocusGroup) {
+        let active_idx = tree.nodes[idx].active_child.to_u64()
+        let clamped_active = if (active_idx < nchildren) { active_idx } else { 0u64 }
+        for c in 0u64..nchildren {
+            let cid = tree.nodes[idx].children[c]
+            let child_vis = is_vis && (c == clamped_active)
+            solve_node_depth(tree, cid, frame, child_vis, is_min, depth + 1, mut out)
+        }
+        return
+    }
+
+    // Collect active (non-minimized) vs minimized children.
+    let active_ids: Vec<u32> = []
+    let active_weights: Vec<f64> = []
+    let active_mins: Vec<f64> = []
+    let min_ids: Vec<u32> = []
+
+    for c in 0u64..nchildren {
+        let cid = tree.nodes[idx].children[c]
+        if (tree_find_index(tree, cid) is .Some(cidx)) {
+            if (tree.nodes[cidx].minimized || is_min) {
+                min_ids.push(cid)
+            } else {
+                let cc = constraints_depth(tree, cid, depth + 1)
+                active_ids.push(cid)
+                active_weights.push(std.f64.max(tree.nodes[cidx].weight, 0.02))
+                let m = if (kind == .SplitRow) { cc.min_w } else { cc.min_h }
+                active_mins.push(std.f64.max(m, 0.0))
+            }
+        }
+    }
+
+    // Emit hidden placements for minimized children so callers know their state.
+    for m in 0u64..min_ids.len() {
+        solve_node_depth(tree, min_ids[m], frame, false, true, depth + 1, mut out)
+    }
+
+    solve_split_children(
+        tree,
+        kind,
+        frame,
+        is_vis,
+        depth,
+        active_ids.view_of(),
+        active_weights.view_of(),
+        active_mins.view_of(),
+        mut out,
+    )
+}
+
+pub fn solve_layout_tree(tree: LayoutTree, stage: BoxRect) -> Vec<TreePlacement> {
+    let out: Vec<TreePlacement> = []
+    solve_node_depth(tree, tree.root_id, stage, true, false, 0, mut out)
+    out
+}
+
+priv fn add_numbered_leaves(mut tree: LayoutTree, parent_id: u32, start_idx: u64, end_idx: u64) {
+    for i in start_idx..end_idx {
+        let _ = tree_add_leaf(
+            mut tree,
+            parent_id,
+            1.0,
+            DEFAULT_MIN_PANE_W,
+            DEFAULT_MIN_PANE_H,
+            (i + 1).to_u32(),
+            "",
+            "",
+            "",
+        )
+    }
+}
+
+priv fn build_primary_rail_tree(primary_share: f64, count: u64, gutter_pt: f64) -> LayoutTree {
+    let tree = layout_tree_new(.SplitRow, gutter_pt)
+    let root = tree.root_id
+    let _ = tree_add_leaf(mut tree, root, primary_share, DEFAULT_MIN_PANE_W, DEFAULT_MIN_PANE_H, 1, "", "", "")
+    if (count == 2) {
+        let _ = tree_add_leaf(mut tree, root, 1.0 - primary_share, DEFAULT_MIN_PANE_W, DEFAULT_MIN_PANE_H, 2, "", "", "")
+    } else if (count > 2) {
+        if (tree_add_group(mut tree, root, .SplitCol, 1.0 - primary_share, DEFAULT_MIN_PANE_W, DEFAULT_MIN_PANE_H) is .Some(rail_id)) {
+            add_numbered_leaves(mut tree, rail_id, 1, count)
+        }
+    }
+    tree
+}
+
+priv fn build_quad_tree(count: u64, gutter_pt: f64) -> LayoutTree {
+    let tree = layout_tree_new(.SplitCol, gutter_pt)
+    let root = tree.root_id
+    let cols = std.f64.ceil(std.f64.sqrt(count.to_f64())).to_u64()
+    let rows = (count + cols - 1) / cols
+    for r in 0u64..rows {
+        if (tree_add_group(mut tree, root, .SplitRow, 1.0, DEFAULT_MIN_PANE_W, DEFAULT_MIN_PANE_H) is .Some(row_id)) {
+            let start = r * cols
+            let end = std.num.min(start + cols, count)
+            add_numbered_leaves(mut tree, row_id, start, end)
+        }
+    }
+    tree
+}
+
+priv fn build_center_stage_tree(count: u64, gutter_pt: f64) -> LayoutTree {
+    if (count <= 2) {
+        return build_primary_rail_tree(GOLDEN_PRIMARY_SHARE, count, gutter_pt)
+    }
+    let tree = layout_tree_new(.SplitRow, gutter_pt)
+    let root = tree.root_id
+    let _ = tree_add_leaf(mut tree, root, 0.22, DEFAULT_MIN_PANE_W, DEFAULT_MIN_PANE_H, 2, "", "", "")
+    let _ = tree_add_leaf(mut tree, root, 0.56, DEFAULT_MIN_PANE_W, DEFAULT_MIN_PANE_H, 1, "", "", "")
+    if (tree_add_group(mut tree, root, .SplitCol, 0.22, DEFAULT_MIN_PANE_W, DEFAULT_MIN_PANE_H) is .Some(right_id)) {
+        add_numbered_leaves(mut tree, right_id, 2, count)
+    }
+    tree
+}
+
+pub fn tree_from_topology(topology: TileTopology, count: u64, gutter_pt: f64) -> LayoutTree {
+    if (count == 0) {
+        return layout_tree_new(.SplitRow, gutter_pt)
+    }
+    match (topology) {
+        .SplitColumns => {
+            let tree = layout_tree_new(.SplitRow, gutter_pt)
+            add_numbered_leaves(mut tree, tree.root_id, 0, count)
+            tree
+        }
+        .Halves => build_primary_rail_tree(0.5, count, gutter_pt)
+        .GoldenFocus => build_primary_rail_tree(GOLDEN_PRIMARY_SHARE, count, gutter_pt)
+        .QuadMatrix => build_quad_tree(count, gutter_pt)
+        .CenterStage => build_center_stage_tree(count, gutter_pt)
+        .Stack => {
+            let tree = layout_tree_new(.StackGroup, gutter_pt)
+            add_numbered_leaves(mut tree, tree.root_id, 0, count)
+            tree
+        }
+        .Focus => {
+            let tree = layout_tree_new(.FocusGroup, gutter_pt)
+            add_numbered_leaves(mut tree, tree.root_id, 0, count)
+            tree
+        }
     }
 }

@@ -1,4 +1,4 @@
-.PHONY: all check test lint app dmg bench selftest clean
+.PHONY: all check test lint app dmg bench selftest verify clean
 
 BLOOD_ENV := PATH="$(HOME)/.local/bin:$(HOME)/.blood/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -23,6 +23,10 @@ dmg: app
 
 selftest: app
 	./build/Specular.app/Contents/MacOS/Specular --self-test
+
+verify:
+	./scripts/ci-check.sh
+	./scripts/verify-coverage.sh
 
 bench: app
 	./benchmarks/run-benchmark.sh

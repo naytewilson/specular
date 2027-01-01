@@ -1,0 +1,75 @@
+namespace specular_core
+
+test "h04_screenshot_pipeline_compiles_via_h03" {
+    let g = build_screenshot_studio_pipeline()
+    match (validate_and_compile(g)) {
+        .Err(_) => assert(false)
+        .Ok(plan) => {
+            assert(plan.pipeline_id == "screenshot-to-shelf")
+            assert(plan.steps.len() == 5)
+            assert(plan.total_waves == 5)
+            assert(plan.steps[0].node_id == "screenshot")
+            assert(plan.steps[1].node_id == "ocr")
+            assert(plan.steps[2].node_id == "privacy_review")
+            assert(plan.steps[3].node_id == "optimize")
+            assert(plan.steps[4].node_id == "shelf_copy")
+            let dry = emit_dry_run_plan_text(plan)
+            assert(dry.contains("screenshot-to-shelf"))
+            assert(dry.contains("privacy_review"))
+            assert(dry.contains("shelf_copy"))
+        }
+    }
+}
+
+test "h04_trigger_self_write_suppression_and_restart_dedup" {
+    let rule = TriggerRule {
+        rule_id: "watch-desktop-screenshots"
+        kind: .FolderWatch
+        watch_dir: "/Users/test/Desktop"
+        pipeline_id: "screenshot-to-shelf"
+        enabled: true
+        suppress_self_writes: true
+    }
+    let ledger = trigger_ledger_new()
+
+    // 1. Fresh external screenshot triggers Fire
+    let ev1 = TriggerEvent {
+        kind: .FolderWatch
+        path: "/Users/test/Desktop/ScreenShot-01.png"
+        inode: 10042
+        content_digest: "sha256:aaa111"
+        timestamp_ms: 1000
+    }
+    assert(evaluate_trigger(rule, ev1, mut ledger) == .Fire)
+    assert(ledger.fired_count == 1)
+
+    // 2. Specular records its own output write; watcher sees it -> SuppressSelfWrite
+    trigger_ledger_record_self_write(
+        mut ledger,
+        "/Users/test/Desktop/ScreenShot-01-clean.png",
+        10043,
+        "sha256:bbb222"
+    )
+    let ev_self = TriggerEvent {
+        kind: .FolderWatch
+        path: "/Users/test/Desktop/ScreenShot-01-clean.png"
+        inode: 10043
+        content_digest: "sha256:bbb222"
+        timestamp_ms: 1200
+    }
+    assert(evaluate_trigger(rule, ev_self, mut ledger) == .SuppressSelfWrite)
+    assert(ledger.own_write_suppressed_count == 1)
+
+    // 3. Simulate daemon restart via JSON round-trip -> duplicate event suppressed
+    let persisted = trigger_ledger_encode(ledger)
+    let restored = match (trigger_ledger_decode(persisted)) {
+        .Err(_) => {
+            assert(false)
+            trigger_ledger_new()
+        }
+        .Ok(l) => l
+    }
+    assert(evaluate_trigger(rule, ev1, mut restored) == .SuppressDuplicate)
+    assert(restored.duplicate_suppressed_count == 1)
+    assert(restored.fired_count == 1)
+}

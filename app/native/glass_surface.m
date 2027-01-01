@@ -1,4 +1,5 @@
 #import "specular_shared.h"
+#import "worker_supervisor.h"
 
 // ============================================================================
 // Runloop Guard Atomics (250 ms lock-free hook bypass, 8 s hang termination)
@@ -186,6 +187,10 @@ static BOOL SpecularReduceTransparency(void) {
     return [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceTransparency];
 }
 
+static BOOL SpecularIncreaseContrast(void) {
+    return [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldIncreaseContrast];
+}
+
 static NSColor *SpecularDaylightOpaqueColor(void) {
     SpecularMaterialTokens day = SpecularQueryMaterial(3, NO);
     uint32_t rgba = (day.fill_rgba | 0xFFu);
@@ -199,10 +204,11 @@ static NSColor *SpecularDaylightOpaqueColor(void) {
         self.wantsLayer = YES;
         self.layer.masksToBounds = NO;
         BOOL reduceTransparency = SpecularReduceTransparency();
-        SpecularMaterialTokens tok = reduceTransparency
+        BOOL increaseContrast = SpecularIncreaseContrast();
+        SpecularMaterialTokens tok = (reduceTransparency || increaseContrast)
             ? SpecularQueryMaterial(3, NO)
             : SpecularQueryMaterial(presetId, dark);
-        BOOL useGlass = (!reduceTransparency && tok.uses_native_glass);
+        BOOL useGlass = (!reduceTransparency && !increaseContrast && tok.uses_native_glass);
         CGFloat rad = tok.corner_radius_pt;
 
         // Deep soft ambient elevation shadow
@@ -285,8 +291,10 @@ static NSColor *SpecularDaylightOpaqueColor(void) {
             rimGrad.mask = rimMask;
             [self.layer addSublayer:rimGrad];
         } else {
-            clip.layer.borderWidth = fmax(tok.border_width_pt, reduceTransparency ? 1.5 : 0.0);
-            clip.layer.borderColor = SpecularSRGBA(reduceTransparency ? (tok.border_rgba | 0xFFu) : tok.border_rgba).CGColor;
+            clip.layer.borderWidth = fmax(tok.border_width_pt, increaseContrast ? 2.0 : (reduceTransparency ? 1.5 : 0.0));
+            clip.layer.borderColor = increaseContrast
+                ? [NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:1.0].CGColor
+                : SpecularSRGBA(reduceTransparency ? (tok.border_rgba | 0xFFu) : tok.border_rgba).CGColor;
         }
 
         _bodyView = [[NSView alloc] initWithFrame:clip.bounds];
@@ -297,17 +305,35 @@ static NSColor *SpecularDaylightOpaqueColor(void) {
 }
 @end
 
-NSTextField *SpecularText(NSRect frame, NSString *str, NSFont *font, NSColor *color, NSTextAlignment align) {
-    NSTextField *tf = [NSTextField labelWithString:(str ?: @"")];
+NSTextField *SpecularTextWithWrap(
+    NSRect frame,
+    NSString *str,
+    NSFont *font,
+    NSColor *color,
+    NSTextAlignment align,
+    NSLineBreakMode lineBreakMode,
+    NSUInteger maxLines
+) {
+    NSString *text = str ?: @"";
+    BOOL wraps = (lineBreakMode == NSLineBreakByWordWrapping ||
+                  lineBreakMode == NSLineBreakByCharWrapping ||
+                  maxLines != 1);
+
+    NSTextField *tf = [NSTextField labelWithString:text];
     tf.frame = frame;
-    tf.lineBreakMode = NSLineBreakByTruncatingTail;
+    tf.usesSingleLineMode = !wraps;
+    tf.cell.wraps = wraps;
+    tf.cell.scrollable = NO;
+    tf.lineBreakMode = lineBreakMode;
+    tf.maximumNumberOfLines = maxLines;
+
     NSColor *c = color ?: [NSColor whiteColor];
     NSColor *srgb = [c colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
     CGFloat brightness = srgb ? (0.299 * srgb.redComponent + 0.587 * srgb.greenComponent + 0.114 * srgb.blueComponent) : 1.0;
 
     NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
     ps.alignment = align;
-    ps.lineBreakMode = NSLineBreakByTruncatingTail;
+    ps.lineBreakMode = lineBreakMode;
     NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithDictionary:@{
         NSFontAttributeName: font ?: [NSFont systemFontOfSize:13.0],
         NSForegroundColorAttributeName: c,
@@ -320,8 +346,12 @@ NSTextField *SpecularText(NSRect frame, NSString *str, NSFont *font, NSColor *co
         sh.shadowColor = [NSColor colorWithWhite:0.0 alpha:0.34];
         attrs[NSShadowAttributeName] = sh;
     }
-    tf.attributedStringValue = [[NSAttributedString alloc] initWithString:(str ?: @"") attributes:attrs];
+    tf.attributedStringValue = [[NSAttributedString alloc] initWithString:text attributes:attrs];
     return tf;
+}
+
+NSTextField *SpecularText(NSRect frame, NSString *str, NSFont *font, NSColor *color, NSTextAlignment align) {
+    return SpecularTextWithWrap(frame, str, font, color, align, NSLineBreakByTruncatingTail, 1);
 }
 
 
@@ -480,6 +510,13 @@ NSButton *SpecularButtonPill(
     size_t _lastLinkCount;
     BOOL _wasPinchedState;
     CFTimeInterval _lastHapticTs;
+    double _frameDeltasMs[256];
+    size_t _frameDeltaCount;
+    size_t _frameDeltaCursor;
+    uint64_t _frameMissCount;
+    uint64_t _idleCallbackCount;
+    double _targetHz;
+    BOOL _springSettled;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame material:(uint32_t)presetId dark:(BOOL)dark {
@@ -571,11 +608,15 @@ NSButton *SpecularButtonPill(
         [self addSubview:_bodyView];
 
         [self setMaterial:presetId dark:dark];
-        [[[NSWorkspace sharedWorkspace] notificationCenter]
-            addObserver:self
-               selector:@selector(handleAccessibilityOptionsChanged:)
-                   name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
-                 object:nil];
+        NSNotificationCenter *wsnc = [[NSWorkspace sharedWorkspace] notificationCenter];
+        [wsnc addObserver:self
+                 selector:@selector(handleAccessibilityOptionsChanged:)
+                     name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                   object:nil];
+        [wsnc addObserver:self
+                 selector:@selector(handleSystemDidWake:)
+                     name:NSWorkspaceDidWakeNotification
+                   object:nil];
     }
     return self;
 }
@@ -588,6 +629,76 @@ NSButton *SpecularButtonPill(
 - (void)handleAccessibilityOptionsChanged:(NSNotification *)note {
     (void)note;
     [self setMaterial:_presetId dark:_dark];
+}
+
+- (void)handleSystemDidWake:(NSNotification *)note {
+    (void)note;
+    [self resetAfterWakeOrInterrupt];
+}
+
+- (void)resetAfterWakeOrInterrupt {
+    _lastTs = CACurrentMediaTime();
+    _wasPinchedState = NO;
+    _targetHz = [self queryDisplayRefreshRateHz];
+    if (_springSettled) {
+        [self stopDisplayLink];
+    }
+}
+
+- (double)queryDisplayRefreshRateHz {
+    NSScreen *scr = self.window.screen ?: [NSScreen mainScreen];
+    if (scr && [scr respondsToSelector:@selector(maximumFramesPerSecond)]) {
+        NSInteger fps = scr.maximumFramesPerSecond;
+        if (fps > 0) {
+            return (double)fps;
+        }
+    }
+    return 60.0;
+}
+
+- (BOOL)isDisplayLinkActive {
+    return (_displayLink != nil && !_displayLink.paused);
+}
+
+static int SpecularCmpDouble(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da < db) ? -1 : ((da > db) ? 1 : 0);
+}
+
+- (NSDictionary *)motionTelemetrySnapshot {
+    double hz = (_targetHz >= 1.0) ? _targetHz : [self queryDisplayRefreshRateHz];
+    double budgetMs = 1000.0 / hz;
+    double p50 = 0.0, p95 = 0.0, p99 = 0.0;
+    size_t n = _frameDeltaCount;
+    if (n > 0) {
+        double sorted[256];
+        memcpy(sorted, _frameDeltasMs, n * sizeof(double));
+        qsort(sorted, n, sizeof(double), SpecularCmpDouble);
+        size_t i50 = (size_t)llround(0.50 * (double)(n - 1));
+        size_t i95 = (size_t)llround(0.95 * (double)(n - 1));
+        size_t i99 = (size_t)llround(0.99 * (double)(n - 1));
+        p50 = sorted[i50];
+        p95 = sorted[i95];
+        p99 = sorted[i99];
+    }
+    NSScreen *scr = self.window.screen ?: [NSScreen mainScreen];
+    double scale = scr ? scr.backingScaleFactor : 1.0;
+    return @{
+        @"target_hz": @(hz),
+        @"budget_ms": @(budgetMs),
+        @"sample_count": @((uint64_t)n),
+        @"p50_ms": @(p50),
+        @"p95_ms": @(p95),
+        @"p99_ms": @(p99),
+        @"miss_count": @(_frameMissCount),
+        @"idle_callbacks": @(_idleCallbackCount),
+        @"display_link_active": @([self isDisplayLinkActive]),
+        @"reduce_motion": @(SpecularReduceMotion()),
+        @"reduce_transparency": @(SpecularReduceTransparency()),
+        @"increase_contrast": @(SpecularIncreaseContrast()),
+        @"backing_scale": @(scale)
+    };
 }
 
 - (void)updateTrackingAreas {
@@ -657,10 +768,11 @@ NSButton *SpecularButtonPill(
     _presetId = presetId;
     _dark = dark;
     BOOL reduceTransparency = SpecularReduceTransparency();
-    SpecularMaterialTokens tok = reduceTransparency
+    BOOL increaseContrast = SpecularIncreaseContrast();
+    SpecularMaterialTokens tok = (reduceTransparency || increaseContrast)
         ? SpecularQueryMaterial(3, NO)
         : SpecularQueryMaterial(presetId, dark);
-    if (!reduceTransparency && tok.uses_native_glass && _glassView) {
+    if (!reduceTransparency && !increaseContrast && tok.uses_native_glass && _glassView) {
         _glassView.hidden = NO;
         _clipHost.layer.backgroundColor = [NSColor clearColor].CGColor;
         if ([_glassView respondsToSelector:NSSelectorFromString(@"setStyle:")]) {
@@ -870,6 +982,13 @@ NSButton *SpecularButtonPill(
     }
     _builder = [builder copy];
     _lastTs = CACurrentMediaTime();
+    _targetHz = [self queryDisplayRefreshRateHz];
+    _frameDeltaCount = 0;
+    _frameDeltaCursor = 0;
+    _frameMissCount = 0;
+    _idleCallbackCount = 0;
+    _springSettled = NO;
+    _wasPinchedState = NO;
 
     if (SpecularReduceMotion()) {
         for (size_t i = 0; i < _oscCount; i++) {
@@ -934,21 +1053,40 @@ NSButton *SpecularButtonPill(
         return;
     }
     _lastTs = CACurrentMediaTime();
-    if (_displayLink) {
-        _displayLink.paused = NO;
-    } else if ([self respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
+    _targetHz = [self queryDisplayRefreshRateHz];
+    _springSettled = NO;
+    _wasPinchedState = NO;
+    if (!_displayLink && [self respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
         _displayLink = [self displayLinkWithTarget:self selector:@selector(stepFluidSpring:)];
         [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    } else if (_displayLink) {
+        _displayLink.paused = NO;
     }
 }
 
 - (void)stepFluidSpring:(CADisplayLink *)link {
-    CFTimeInterval now = link.timestamp > 0 ? link.timestamp : CACurrentMediaTime();
-    double dt = now - _lastTs;
-    _lastTs = now;
-    if (dt <= 0.0 || dt > 0.05) {
-        dt = 1.0 / 60.0;
+    if (_springSettled) {
+        _idleCallbackCount++;
+        [self stopDisplayLink];
+        return;
     }
+    CFTimeInterval now = link.timestamp > 0 ? link.timestamp : CACurrentMediaTime();
+    double rawDt = now - _lastTs;
+    _lastTs = now;
+    double hz = (_targetHz >= 1.0) ? _targetHz : [self queryDisplayRefreshRateHz];
+    double budgetMs = 1000.0 / hz;
+    if (rawDt > 0.0 && rawDt < 0.25) {
+        double dtMs = rawDt * 1000.0;
+        _frameDeltasMs[_frameDeltaCursor] = dtMs;
+        _frameDeltaCursor = (_frameDeltaCursor + 1) % 256;
+        if (_frameDeltaCount < 256) {
+            _frameDeltaCount++;
+        }
+        if (dtMs > budgetMs + 0.05) {
+            _frameMissCount++;
+        }
+    }
+    double dt = (rawDt <= 0.0 || rawDt > 0.05) ? (1.0 / hz) : rawDt;
     if (SpecularReduceMotion()) {
         for (size_t i = 0; i < _oscCount; i++) {
             _osc[i * 5 + 0] = _osc[i * 5 + 2];
@@ -962,7 +1100,8 @@ NSButton *SpecularButtonPill(
             [self applyContourBoxes:boxes count:bc links:links linkCount:lc];
         }
         [self applyRimDispersionForPeakVelocity:0.0];
-        link.paused = YES;
+        _springSettled = YES;
+        [self stopDisplayLink];
         if (self.onSpringSettle) {
             void (^cb)(void) = self.onSpringSettle;
             self.onSpringSettle = nil;
@@ -999,7 +1138,8 @@ NSButton *SpecularButtonPill(
 
     if (active == 0) {
         [self applyRimDispersionForPeakVelocity:0.0];
-        link.paused = YES;
+        _springSettled = YES;
+        [self stopDisplayLink];
         if (self.onSpringSettle) {
             void (^cb)(void) = self.onSpringSettle;
             self.onSpringSettle = nil;
@@ -1047,15 +1187,10 @@ static void SpecularRunStateCommandAsync(NSArray<NSString *> *args) {
         return;
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        @try {
-            NSTask *task = [[NSTask alloc] init];
-            task.executableURL = [NSURL fileURLWithPath:exe];
-            task.arguments = args;
-            task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-            task.standardError = [NSFileHandle fileHandleWithNullDevice];
-            [task launchAndReturnError:nil];
-        } @catch (NSException *ex) {
-            (void)ex;
+        @autoreleasepool {
+            SpecularSupervisorOptions *opts = [[SpecularSupervisorOptions alloc] init];
+            opts.timeoutSeconds = 30.0;
+            (void)SpecularSupervisorRun(exe, args, opts);
         }
     });
 }
@@ -1212,7 +1347,7 @@ static SpecularUndoDropletController *gActiveUndoDroplet = nil;
         ? _resultPath.lastPathComponent
         : @"Undo available";
 
-    BOOL highContrastLight = SpecularReduceTransparency() || (materialId == 3);
+    BOOL highContrastLight = SpecularReduceTransparency() || SpecularIncreaseContrast() || (materialId == 3);
     NSColor *fg = highContrastLight
         ? [NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.14 alpha:1.0]
         : [NSColor whiteColor];

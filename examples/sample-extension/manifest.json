@@ -1,0 +1,9 @@
+{
+  "id": "org.specular.sample.mdtable",
+  "sdk_version": 1,
+  "entrypoint": "main.sh",
+  "actions": ["mdtable.format"],
+  "capabilities": ["network.none"],
+  "timeout_ms": 5000,
+  "memory_limit_mib": 64
+}

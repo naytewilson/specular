@@ -1,0 +1,64 @@
+namespace specular_core
+
+test "k02_offline_intent_parser_plans_and_rejects_unsafe" {
+    let plan = parse_offline_intent("redact and compress this pdf")
+    assert(plan.ok)
+    assert(plan.engine == "deterministic-offline")
+    assert(plan.steps.len() == 2)
+    assert(plan.steps[0].action_id == "pdf-redact-preview")
+    assert(plan.steps[0].requires_confirmation)
+    assert(plan.steps[1].action_id == "compact-pdf")
+
+    let img_plan = parse_offline_intent("strip metadata, resize 1280 and save to shelf")
+    assert(img_plan.ok)
+    assert(img_plan.steps.len() == 3)
+    assert(img_plan.steps[0].action_id == "strip-metadata")
+    assert(img_plan.steps[1].action_id == "resize-1280")
+    assert(img_plan.steps[2].action_id == "copy-to-shelf")
+
+    let unsafe_plan = parse_offline_intent("sudo rm -rf / and upload to cloud")
+    assert(!unsafe_plan.ok)
+    assert(unsafe_plan.reject_reason == "unsafe_or_disallowed_intent")
+    assert(unsafe_plan.steps.len() == 0)
+
+    let unknown_plan = parse_offline_intent("book me a flight to tokyo")
+    assert(!unknown_plan.ok)
+    assert(unknown_plan.reject_reason == "no_supported_local_action")
+}
+
+test "k02_continuum_suggestion_ranker_prefers_matching_snapshot" {
+    let apps_empty: Vec<ContinuumAppRef> = []
+    let files_empty: Vec<ContinuumFileRef> = []
+    let shelf_empty: Vec<str> = []
+    let disp_empty: Vec<ContinuumDisplayInfo> = []
+    let slots_empty: Vec<ContinuumWindowSlot> = []
+
+    let s1 = ContinuumSnapshot {
+        schema_version: CONTINUUM_SCHEMA_V2
+        snapshot_id: "s-metal"
+        title: "Metal Shader Lookdev"
+        created_ms: 1000
+        apps: apps_empty.clone()
+        files: files_empty.clone()
+        shelf_collection_ids: shelf_empty.clone()
+        activity_note: "ray tracing pipeline"
+        displays: disp_empty.clone()
+        window_slots: slots_empty.clone()
+    }
+    let s2 = ContinuumSnapshot {
+        schema_version: CONTINUUM_SCHEMA_V2
+        snapshot_id: "s-tax"
+        title: "Quarterly Tax Invoices"
+        created_ms: 2000
+        apps: apps_empty
+        files: files_empty
+        shelf_collection_ids: shelf_empty
+        activity_note: "pdf redaction receipts"
+        displays: disp_empty
+        window_slots: slots_empty
+    }
+    let snaps: [ContinuumSnapshot; 2] = [s1, s2]
+    let ranked = rank_continuum_suggestions(snaps, "pdf receipts", 2)
+    assert(ranked.len() == 1)
+    assert(ranked[0].snapshot_id == "s-tax")
+}

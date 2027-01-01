@@ -19,13 +19,31 @@ pub const MODIFIER_OPTION: u32 = 2
 pub const MODIFIER_SHIFT: u32 = 3
 pub const MODIFIER_COMMAND: u32 = 4
 
-pub fn modifier_label(id: u32) -> str {
-    match (id) {
-        2 => "option"
-        3 => "shift"
-        4 => "command"
-        _ => "control"
+pub fn normalize_modifier(id: u32) -> u32 {
+    if (id == MODIFIER_OPTION) {
+        return MODIFIER_OPTION
     }
+    if (id == MODIFIER_SHIFT) {
+        return MODIFIER_SHIFT
+    }
+    if (id == MODIFIER_COMMAND) {
+        return MODIFIER_COMMAND
+    }
+    MODIFIER_CONTROL
+}
+
+pub fn modifier_label(id: u32) -> str {
+    let norm = normalize_modifier(id)
+    if (norm == MODIFIER_OPTION) {
+        return "option"
+    }
+    if (norm == MODIFIER_SHIFT) {
+        return "shift"
+    }
+    if (norm == MODIFIER_COMMAND) {
+        return "command"
+    }
+    "control"
 }
 
 @derive(Copy)

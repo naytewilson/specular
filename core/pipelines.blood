@@ -1,0 +1,689 @@
+namespace specular_core
+
+// H03: Typed conditional DAG workflow compiler in pure Blood.
+// Provides strongly-typed pipeline graphs, port compatibility checking,
+// cycle & disconnected-input rejection, deterministic topological sorting,
+// dry-run plan emission, conditional branch evaluation, fan-out annotations,
+// and checkpoint-ledger resume / reverse-order failure compensation.
+
+@derive(std.Json, Eq, Show)
+pub struct NodeId {
+    pub id: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PortType {
+    Path
+    Image
+    Video
+    Audio
+    Pdf
+    Text
+    Json
+    Archive
+    Model
+    Bool
+    Receipt
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NodeKind {
+    Action
+    Branch
+    FanOutMap
+}
+
+// Conditional edge guard evaluated before scheduling the target node.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BranchCond {
+    Always
+    IfPiiState(bool)
+    IfSizeGt(u64)
+    IfExitOk(bool)
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TypedPort {
+    pub name: str
+    pub port_type: PortType
+    pub required: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PipelineNode {
+    pub id: NodeId
+    pub action_id: str
+    pub kind: NodeKind
+    pub resource_class: ResourceClass
+    pub inputs: Vec<TypedPort>
+    pub outputs: Vec<TypedPort>
+    pub fanout_limit: u32
+    pub reversible: bool
+    pub compensation_action: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PipelineEdge {
+    pub from_node: NodeId
+    pub from_port: str
+    pub to_node: NodeId
+    pub to_port: str
+    pub condition: BranchCond
+}
+
+@derive(std.Json)
+pub struct PipelineGraph {
+    pub id: str
+    pub version: u32
+    pub nodes: Vec<PipelineNode>
+    pub edges: Vec<PipelineEdge>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PipelineError {
+    EmptyPipeline
+    DuplicateNodeId { node_id: str }
+    SelfLoop { node_id: str }
+    UnknownNodeRef { edge_index: u64, node_id: str }
+    UnknownPortRef { node_id: str, port_name: str, is_input: bool }
+    PortTypeMismatch {
+        from_node: str
+        from_port: str
+        from_type: PortType
+        to_node: str
+        to_port: str
+        to_type: PortType
+    }
+    DuplicateInputBinding { node_id: str, port_name: str }
+    DisconnectedRequiredInput { node_id: str, port_name: str }
+    InvalidFanOutLimit { node_id: str }
+    CycleDetected { node_id: str }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlanStep {
+    pub step_index: u32
+    pub step_id: str
+    pub node_id: str
+    pub action_id: str
+    pub kind: NodeKind
+    pub resource_class: ResourceClass
+    pub wave: u32
+    pub fanout_limit: u32
+    pub reversible: bool
+    pub compensation_action: str
+    pub depends_on: Vec<str>
+    pub branch_guards: Vec<BranchCond>
+}
+
+@derive(std.Json)
+pub struct ExecutionPlan {
+    pub pipeline_id: str
+    pub pipeline_version: u32
+    pub total_waves: u32
+    pub steps: Vec<PlanStep>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StepStatus {
+    Pending
+    Running
+    Committed
+    SkippedBranch
+    Failed
+    Compensated
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StepRuntimeInput {
+    pub has_pii: bool
+    pub size_bytes: u64
+    pub prev_exit_ok: bool
+    pub fanout_items: u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CheckpointEntry {
+    pub step_id: str
+    pub node_id: str
+    pub status: StepStatus
+    pub exit_code: i32
+    pub artifact_hash: str
+    pub detail: str
+    pub attempt: u32
+}
+
+@derive(std.Json)
+pub struct CheckpointLedger {
+    pub pipeline_id: str
+    pub run_id: str
+    pub entries: Vec<CheckpointEntry>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ResumeDecisionKind {
+    Execute
+    SkipCommitted
+    SkipBranch
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ResumeAction {
+    pub step_id: str
+    pub node_id: str
+    pub action_id: str
+    pub decision: ResumeDecisionKind
+    pub effective_fanout: u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompensationStep {
+    pub step_id: str
+    pub node_id: str
+    pub compensation_action: str
+}
+
+pub fn node_id_new(id: str) -> NodeId {
+    NodeId { id: id.clone() }
+}
+
+pub fn port_type_label(pt: PortType) -> str {
+    match (pt) {
+        .Path => "Path"
+        .Image => "Image"
+        .Video => "Video"
+        .Audio => "Audio"
+        .Pdf => "Pdf"
+        .Text => "Text"
+        .Json => "Json"
+        .Archive => "Archive"
+        .Model => "Model"
+        .Bool => "Bool"
+        .Receipt => "Receipt"
+    }
+}
+
+pub fn resource_class_label(rc: ResourceClass) -> str {
+    match (rc) {
+        .Light => "Light"
+        .Media => "Media"
+        .Heavy => "Heavy"
+        .Index => "Index"
+        .ANE => "ANE"
+    }
+}
+
+pub fn node_kind_label(kind: NodeKind) -> str {
+    match (kind) {
+        .Action => "Action"
+        .Branch => "Branch"
+        .FanOutMap => "FanOutMap"
+    }
+}
+
+pub fn branch_cond_label(cond: BranchCond) -> str {
+    match (cond) {
+        .Always => "always"
+        .IfPiiState(expected) => if (expected) { "if_pii_state:true" } else { "if_pii_state:false" }
+        .IfSizeGt(limit) => "if_size_gt:$limit"
+        .IfExitOk(expected) => if (expected) { "if_exit_ok:true" } else { "if_exit_ok:false" }
+    }
+}
+
+pub fn pipeline_error_label(err: PipelineError) -> str {
+    match (err) {
+        .EmptyPipeline => "empty pipeline graph"
+        .DuplicateNodeId { node_id } => "duplicate node id: $node_id"
+        .SelfLoop { node_id } => "self-loop on node: $node_id"
+        .UnknownNodeRef { edge_index, node_id } => "edge $edge_index references unknown node: $node_id"
+        .UnknownPortRef { node_id, port_name, is_input } => {
+            let dir = if (is_input) { "input" } else { "output" }
+            "unknown $dir port $port_name on node $node_id"
+        }
+        .PortTypeMismatch { from_node, from_port, from_type, to_node, to_port, to_type } => {
+            let ft = port_type_label(from_type)
+            let tt = port_type_label(to_type)
+            "port type mismatch: $from_node.$from_port ($ft) -> $to_node.$to_port ($tt)"
+        }
+        .DuplicateInputBinding { node_id, port_name } => "duplicate binding for input port $node_id.$port_name"
+        .DisconnectedRequiredInput { node_id, port_name } => "disconnected required input port $node_id.$port_name"
+        .InvalidFanOutLimit { node_id } => "fan-out node requires fanout_limit > 0: $node_id"
+        .CycleDetected { node_id } => "cycle detected involving node: $node_id"
+    }
+}
+
+pub fn branch_cond_matches(cond: BranchCond, runtime: StepRuntimeInput) -> bool {
+    match (cond) {
+        .Always => true
+        .IfPiiState(expected) => runtime.has_pii == expected
+        .IfSizeGt(limit) => runtime.size_bytes > limit
+        .IfExitOk(expected) => runtime.prev_exit_ok == expected
+    }
+}
+
+priv fn find_node_index(nodes: Vec<PipelineNode>, target_id: str) -> i64 {
+    for i in 0u64..nodes.len() {
+        if (nodes[i].id.id == target_id) {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn find_port_index(ports: Vec<TypedPort>, name: str) -> i64 {
+    for i in 0u64..ports.len() {
+        if (ports[i].name == name) {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn make_step_id(pipeline_id: str, node_id: str) -> str {
+    "${pipeline_id}::$node_id"
+}
+
+priv fn validate_nodes(graph: PipelineGraph) -> Result<bool, PipelineError> {
+    if (graph.nodes.len() == 0) {
+        return .Err(.EmptyPipeline)
+    }
+    for i in 0u64..graph.nodes.len() {
+        let node = graph.nodes[i]
+        for j in (i + 1)..graph.nodes.len() {
+            if (graph.nodes[j].id.id == node.id.id) {
+                return .Err(.DuplicateNodeId { node_id: node.id.id.clone() })
+            }
+        }
+        if (node.kind == .FanOutMap && node.fanout_limit == 0) {
+            return .Err(.InvalidFanOutLimit { node_id: node.id.id.clone() })
+        }
+    }
+    .Ok(true)
+}
+
+priv fn validate_edges_and_ports(graph: PipelineGraph) -> Result<bool, PipelineError> {
+    let bound_inputs: Vec<str> = []
+    for ei in 0u64..graph.edges.len() {
+        let e = graph.edges[ei]
+        if (e.from_node.id == e.to_node.id) {
+            return .Err(.SelfLoop { node_id: e.from_node.id.clone() })
+        }
+        let fi = find_node_index(graph.nodes, e.from_node.id)
+        if (fi < 0) {
+            return .Err(.UnknownNodeRef { edge_index: ei, node_id: e.from_node.id.clone() })
+        }
+        let ti = find_node_index(graph.nodes, e.to_node.id)
+        if (ti < 0) {
+            return .Err(.UnknownNodeRef { edge_index: ei, node_id: e.to_node.id.clone() })
+        }
+        let from_node = graph.nodes[fi.to_u64()]
+        let to_node = graph.nodes[ti.to_u64()]
+        let fpi = find_port_index(from_node.outputs, e.from_port)
+        if (fpi < 0) {
+            return .Err(.UnknownPortRef { node_id: from_node.id.id.clone(), port_name: e.from_port.clone(), is_input: false })
+        }
+        let tpi = find_port_index(to_node.inputs, e.to_port)
+        if (tpi < 0) {
+            return .Err(.UnknownPortRef { node_id: to_node.id.id.clone(), port_name: e.to_port.clone(), is_input: true })
+        }
+        let from_type = from_node.outputs[fpi.to_u64()].port_type
+        let to_type = to_node.inputs[tpi.to_u64()].port_type
+        if (from_type != to_type) {
+            return .Err(.PortTypeMismatch {
+                from_node: from_node.id.id.clone()
+                from_port: e.from_port.clone()
+                from_type: from_type
+                to_node: to_node.id.id.clone()
+                to_port: e.to_port.clone()
+                to_type: to_type
+            })
+        }
+        let tnid = to_node.id.id
+        let tport = e.to_port
+        let binding_key = "$tnid.$tport"
+        if (str_slice_contains(bound_inputs.view_of(), binding_key)) {
+            return .Err(.DuplicateInputBinding { node_id: to_node.id.id.clone(), port_name: e.to_port.clone() })
+        }
+        bound_inputs.push(move binding_key)
+    }
+
+    // Verify all required input ports are connected.
+    for ni in 0u64..graph.nodes.len() {
+        let node = graph.nodes[ni]
+        for pi in 0u64..node.inputs.len() {
+            let port = node.inputs[pi]
+            if (port.required) {
+                let nid = node.id.id
+                let pname = port.name
+                let binding_key = "$nid.$pname"
+                if (!str_slice_contains(bound_inputs.view_of(), binding_key)) {
+                    return .Err(.DisconnectedRequiredInput { node_id: node.id.id.clone(), port_name: port.name.clone() })
+                }
+            }
+        }
+    }
+    .Ok(true)
+}
+
+priv fn relax_outgoing_edges(
+    graph: PipelineGraph,
+    u: u64,
+    mut indegree: Vec<u32>,
+    mut wave: Vec<u32>
+) {
+    let uid = graph.nodes[u].id.id
+    for ei in 0u64..graph.edges.len() {
+        let e = graph.edges[ei]
+        if (e.from_node.id != uid) {
+            continue
+        }
+        let ti = find_node_index(graph.nodes, e.to_node.id)
+        if (ti < 0) {
+            continue
+        }
+        let v = ti.to_u64()
+        if (indegree[v] > 0) {
+            indegree[v] = indegree[v] - 1
+        }
+        let next_wave = wave[u] + 1
+        if (next_wave > wave[v]) {
+            wave[v] = next_wave
+        }
+    }
+}
+
+priv fn find_first_ready(visited: Vec<bool>, indegree: Vec<u32>) -> i64 {
+    for i in 0u64..visited.len() {
+        if (!visited[i] && indegree[i] == 0) {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn first_unvisited_node_id(graph: PipelineGraph, visited: Vec<bool>) -> str {
+    for i in 0u64..visited.len() {
+        if (!visited[i]) {
+            return graph.nodes[i].id.id.clone()
+        }
+    }
+    graph.nodes[0].id.id.clone()
+}
+
+priv fn build_execution_plan(
+    graph: PipelineGraph,
+    order: Vec<u64>,
+    wave: Vec<u32>
+) -> ExecutionPlan {
+    let steps: Vec<PlanStep> = []
+    let max_wave: u32 = 0
+    for idx in 0u64..order.len() {
+        let ni = order[idx]
+        let node = graph.nodes[ni]
+        let deps: Vec<str> = []
+        let guards: Vec<BranchCond> = []
+        for ei in 0u64..graph.edges.len() {
+            let e = graph.edges[ei]
+            if (e.to_node.id == node.id.id) {
+                if (!str_slice_contains(deps.view_of(), e.from_node.id)) {
+                    deps.push(e.from_node.id.clone())
+                }
+                guards.push(e.condition)
+            }
+        }
+        let w = wave[ni]
+        if (w > max_wave) {
+            max_wave = w
+        }
+        steps.push(PlanStep {
+            step_index: idx.to_u32()
+            step_id: make_step_id(graph.id, node.id.id)
+            node_id: node.id.id.clone()
+            action_id: node.action_id.clone()
+            kind: node.kind
+            resource_class: node.resource_class
+            wave: w
+            fanout_limit: node.fanout_limit
+            reversible: node.reversible
+            compensation_action: node.compensation_action.clone()
+            depends_on: move deps
+            branch_guards: move guards
+        })
+    }
+    ExecutionPlan {
+        pipeline_id: graph.id.clone()
+        pipeline_version: graph.version
+        total_waves: max_wave + 1
+        steps: move steps
+    }
+}
+
+pub fn validate_and_compile(graph: PipelineGraph) -> Result<ExecutionPlan, PipelineError> {
+    match (validate_nodes(graph)) {
+        .Err(e) => { return .Err(e) }
+        .Ok(_) => {}
+    }
+    match (validate_edges_and_ports(graph)) {
+        .Err(e) => { return .Err(e) }
+        .Ok(_) => {}
+    }
+
+    let n = graph.nodes.len()
+    let indegree: Vec<u32> = []
+    let wave: Vec<u32> = []
+    let visited: Vec<bool> = []
+    for _i in 0u64..n {
+        indegree.push(0)
+        wave.push(0)
+        visited.push(false)
+    }
+    for ei in 0u64..graph.edges.len() {
+        let ti = find_node_index(graph.nodes, graph.edges[ei].to_node.id)
+        if (ti >= 0) {
+            let u = ti.to_u64()
+            indegree[u] = indegree[u] + 1
+        }
+    }
+
+    // Deterministic Kahn topological sort (lowest declaration index among ready nodes).
+    let order: Vec<u64> = []
+    for _step in 0u64..n {
+        let pick = find_first_ready(visited, indegree)
+        if (pick < 0) {
+            return .Err(.CycleDetected { node_id: first_unvisited_node_id(graph, visited) })
+        }
+        let u = pick.to_u64()
+        visited[u] = true
+        order.push(u)
+        relax_outgoing_edges(graph, u, mut indegree, mut wave)
+    }
+
+    .Ok(build_execution_plan(graph, order, wave))
+}
+
+pub fn emit_dry_run_plan_text(plan: ExecutionPlan) -> str {
+    let pid = plan.pipeline_id
+    let pver = plan.pipeline_version
+    let waves = plan.total_waves
+    let nsteps = plan.steps.len()
+    let out = "DRY-RUN PLAN $pid v$pver (waves=$waves, steps=$nsteps)\n"
+    for i in 0u64..plan.steps.len() {
+        let s = plan.steps[i]
+        let sw = s.wave
+        let si = s.step_index
+        let sn = s.node_id
+        let sa = s.action_id
+        let sk = node_kind_label(s.kind)
+        let sr = resource_class_label(s.resource_class)
+        out = "$out  [wave $sw step $si] $sn action=$sa kind=$sk res=$sr"
+        if (s.kind == .FanOutMap) {
+            let sf = s.fanout_limit
+            out = "$out fanout<=$sf"
+        }
+        if (s.depends_on.len() > 0) {
+            out = "${out} deps="
+            for di in 0u64..s.depends_on.len() {
+                let d = s.depends_on[di]
+                if (di > 0) { out = "$out," }
+                out = "$out$d"
+            }
+        }
+        if (s.branch_guards.len() > 0) {
+            out = "${out} guards="
+            for gi in 0u64..s.branch_guards.len() {
+                let g = branch_cond_label(s.branch_guards[gi])
+                if (gi > 0) { out = "$out," }
+                out = "$out$g"
+            }
+        }
+        if (s.reversible && s.compensation_action != "") {
+            let ca = s.compensation_action
+            out = "${out} undo=$ca"
+        }
+        out = "$out\n"
+    }
+    out
+}
+
+pub fn emit_dry_run_plan_json(plan: ExecutionPlan) -> str {
+    std.json.encode(plan)
+}
+
+pub fn ledger_new(pipeline_id: str, run_id: str) -> CheckpointLedger {
+    let entries: Vec<CheckpointEntry> = []
+    CheckpointLedger {
+        pipeline_id: pipeline_id.clone()
+        run_id: run_id.clone()
+        entries: move entries
+    }
+}
+
+pub fn ledger_status_of(ledger: CheckpointLedger, step_id: str) -> StepStatus {
+    for i in 0u64..ledger.entries.len() {
+        if (ledger.entries[i].step_id == step_id) {
+            return ledger.entries[i].status
+        }
+    }
+    .Pending
+}
+
+pub fn ledger_is_committed(ledger: CheckpointLedger, step_id: str) -> bool {
+    ledger_status_of(ledger, step_id) == .Committed
+}
+
+pub fn ledger_record(mut ledger: CheckpointLedger, entry: CheckpointEntry) {
+    for i in 0u64..ledger.entries.len() {
+        if (ledger.entries[i].step_id == entry.step_id) {
+            ledger.entries[i] = entry.clone()
+            return
+        }
+    }
+    ledger.entries.push(entry.clone())
+}
+
+pub fn ledger_committed_count(ledger: CheckpointLedger) -> u64 {
+    let count: u64 = 0
+    for i in 0u64..ledger.entries.len() {
+        if (ledger.entries[i].status == .Committed) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn ledger_mark_compensated(mut ledger: CheckpointLedger, step_id: str, detail: str) -> bool {
+    for i in 0u64..ledger.entries.len() {
+        if (ledger.entries[i].step_id == step_id && ledger.entries[i].status == .Committed) {
+            let sid = ledger.entries[i].step_id.clone()
+            let nid = ledger.entries[i].node_id.clone()
+            let ec = ledger.entries[i].exit_code
+            let ah = ledger.entries[i].artifact_hash.clone()
+            let att = ledger.entries[i].attempt
+            ledger.entries[i] = CheckpointEntry {
+                step_id: move sid
+                node_id: move nid
+                status: .Compensated
+                exit_code: ec
+                artifact_hash: move ah
+                detail: detail.clone()
+                attempt: att
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn step_guards_pass(step: PlanStep, runtime: StepRuntimeInput) -> bool {
+    if (step.branch_guards.len() == 0) {
+        return true
+    }
+    for i in 0u64..step.branch_guards.len() {
+        if (!branch_cond_matches(step.branch_guards[i], runtime)) {
+            return false
+        }
+    }
+    true
+}
+
+// Compute per-step resume actions: already-committed step IDs are skipped
+// without repeating side effects; failed branch guards emit SkipBranch.
+pub fn plan_resume_steps(
+    plan: ExecutionPlan,
+    ledger: CheckpointLedger,
+    runtime: StepRuntimeInput
+) -> Vec<ResumeAction> {
+    let out: Vec<ResumeAction> = []
+    for i in 0u64..plan.steps.len() {
+        let s = plan.steps[i]
+        if (ledger_is_committed(ledger, s.step_id)) {
+            out.push(ResumeAction {
+                step_id: s.step_id.clone()
+                node_id: s.node_id.clone()
+                action_id: s.action_id.clone()
+                decision: .SkipCommitted
+                effective_fanout: 0
+            })
+        } else if (!step_guards_pass(s, runtime)) {
+            out.push(ResumeAction {
+                step_id: s.step_id.clone()
+                node_id: s.node_id.clone()
+                action_id: s.action_id.clone()
+                decision: .SkipBranch
+                effective_fanout: 0
+            })
+        } else {
+            let fanout: u32 = if (s.kind == .FanOutMap) {
+                std.num.min(s.fanout_limit, std.num.max(runtime.fanout_items, 1))
+            } else {
+                1
+            }
+            out.push(ResumeAction {
+                step_id: s.step_id.clone()
+                node_id: s.node_id.clone()
+                action_id: s.action_id.clone()
+                decision: .Execute
+                effective_fanout: fanout
+            })
+        }
+    }
+    out
+}
+
+// Build reverse-topological compensation plan for committed reversible steps.
+pub fn plan_compensation_steps(plan: ExecutionPlan, ledger: CheckpointLedger) -> Vec<CompensationStep> {
+    let out: Vec<CompensationStep> = []
+    let n = plan.steps.len()
+    for offset in 0u64..n {
+        let idx = (n - 1) - offset
+        let s = plan.steps[idx]
+        if (ledger_is_committed(ledger, s.step_id) && s.reversible && s.compensation_action != "") {
+            out.push(CompensationStep {
+                step_id: s.step_id.clone()
+                node_id: s.node_id.clone()
+                compensation_action: s.compensation_action.clone()
+            })
+        }
+    }
+    out
+}

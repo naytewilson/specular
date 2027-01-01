@@ -25,6 +25,13 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#import "worker_supervisor.h"
+#import "interaction_a11y.h"
+#import "prism_and_silicon.h"
+#import "forge_media.h"
+#import "forge_docs_native.h"
+#import "forge_studio.h"
+
 // ============================================================================
 // Blood 0.0.28 C-ABI Exports (@export in app/callbacks.blood)
 // ============================================================================
@@ -120,6 +127,11 @@ extern uint32_t specular_cb_unique_name(
 extern uint32_t specular_cb_scrub_clipboard(
     const uint8_t *raw,
     size_t raw_len,
+    uint8_t *out_buf,
+    size_t out_cap
+);
+extern uint32_t specular_cb_modifier_label(
+    uint32_t mod_id,
     uint8_t *out_buf,
     size_t out_cap
 );
@@ -250,6 +262,15 @@ NSString *SpecularActiveAudioRoute(void);
 SpecularMaterialTokens SpecularQueryMaterial(uint32_t presetId, BOOL dark);
 NSFont *SpecularHeadingFont(CGFloat size, NSFontWeight weight, BOOL mono);
 NSTextField *SpecularText(NSRect frame, NSString *str, NSFont *font, NSColor *color, NSTextAlignment align);
+NSTextField *SpecularTextWithWrap(
+    NSRect frame,
+    NSString *str,
+    NSFont *font,
+    NSColor *color,
+    NSTextAlignment align,
+    NSLineBreakMode lineBreakMode,
+    NSUInteger maxLines
+);
 NSButton *SpecularButtonPill(
     NSRect frame,
     NSString *title,
@@ -298,6 +319,17 @@ SpecularFluidClusterView *SpecularBuildHUDClusterView(
 
 void SpecularLoadFramework(NSString *fw);
 void SpecularDispatchFileWorker(NSString *p);
+
+// B02 Context Event Coalescer (app/native/context_events.m)
+typedef void (^SpecularCoalescedEventBatchBlock)(NSArray<NSDictionary *> *events, uint64_t displayGeneration, uint64_t seqGapCount, BOOL needsReconcile);
+void SpecularStartContextEvents(NSArray<NSString *> *watchDirs, uint64_t windowMs, SpecularCoalescedEventBatchBlock handler);
+void SpecularStopContextEvents(void);
+void SpecularRevokeContextSource(NSString *bundleOrKey);
+
+// B04 Durable WAL Storage Transactions (app/native/storage_tx.m)
+BOOL SpecularTxExecuteCopy(NSString *journalPath, uint64_t txId, NSString *srcPath, NSString *destDir, NSString *stem, NSString *ext, BOOL simulateEnospc, NSString **outCommittedPath, NSString **outError);
+NSUInteger SpecularTxRecoverJournal(NSString *journalPath);
+BOOL SpecularTxUndo(NSString *journalPath, uint64_t txId, NSString **outError);
 
 // ============================================================================
 // Cross-Module Hooks (Frozen for Wave 1-4 parallel builders)

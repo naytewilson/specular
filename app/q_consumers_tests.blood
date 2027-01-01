@@ -1,0 +1,232 @@
+namespace specular
+
+// Q02-Q04 unit & integration tests proving real persistence, idempotency dedup,
+// pipeline checkpoint resume (zero duplicate step execution), compensation rollback,
+// policy revocation, automation self-write/duplicate suppression, and zero masquerades.
+
+priv fn qc_mktemp(tag: str) -> str needs { std.sys.Fs } {
+    let dir = "/tmp/specular-qc-${tag}"
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => assert(false)
+    }
+    dir
+}
+
+priv fn qc_write_str(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let b = std.bytes.of_str(content)
+    (try std.sys.Fs.write_atomic(path, b.view_of())).is_ok()
+}
+
+priv fn qc_exists(path: str) -> bool needs { std.sys.Fs } {
+    let opt: Option<bool> = try std.sys.Fs.exists(path)
+    opt ?? false
+}
+
+test "qc_policy_and_journal_persist_across_reloads" {
+    provide { std.sys.Host } {
+        let dir = qc_mktemp("policy-journal")
+        let pol = load_policy_state(dir)
+        specular_core.policy_revoke_source(mut pol, "com.example.revoked")
+        assert(save_policy_state(dir, pol))
+        let pol2 = load_policy_state(dir)
+        assert(pol2.revoked_sources.len() >= 1)
+
+        let j = load_tx_journal(dir)
+        let tx_id = specular_core.tx_prepare(mut j, specular_core.TxPrepareSpec {
+            op: "format-json"
+            src_path: "/tmp/a.json"
+            stage_path: ""
+            dst_path: "/tmp/b.json"
+            backup_path: ""
+            expected_sha256: ""
+            bytes: 12
+            cross_volume: false
+            ts_ms: 100
+        })
+        assert(specular_core.tx_advance(mut j, tx_id, .Staged, "", 101))
+        assert(save_tx_journal(dir, j))
+
+        let j2 = load_tx_journal(dir)
+        let recovered = specular_core.tx_apply_recovery_pass(mut j2, 200)
+        assert(recovered >= 1)
+        assert(save_tx_journal(dir, j2))
+    }
+}
+
+test "qc_all_47_actions_registry_and_state_window_exec" {
+    provide { std.sys.Host } {
+        let reg = specular_core.build_action_registry()
+        assert(reg.len() == 47)
+        let dir = qc_mktemp("actions-47")
+
+        let win_req = specular_core.ActionCallRequest {
+            schema_version: specular_core.ACTION_SCHEMA_VERSION
+            action_id: "window.tile-golden"
+            params: []
+        }
+        let wres = ar_exec_window(dir, win_req)
+        assert(wres.0)
+        assert(wres.1.contains("\"executed\":true"))
+
+        let pin_params: Vec<specular_core.ActionParamValue> = [specular_core.ActionParamValue {
+            name: "path"
+            param_type: .Path
+            raw_value: "/tmp/qc-demo-asset.png"
+        }]
+        let pin_res = ar_exec_ascension(dir, specular_core.ActionCallRequest {
+            schema_version: specular_core.ACTION_SCHEMA_VERSION
+            action_id: "shelf.pin"
+            params: move pin_params
+        })
+        assert(pin_res.0)
+        assert(load_stash(dir).entries.len() >= 1)
+
+        let snap_params: Vec<specular_core.ActionParamValue> = [specular_core.ActionParamValue {
+            name: "label"
+            param_type: .Str
+            raw_value: "qc-checkpoint"
+        }]
+        let snap_res = ar_exec_ascension(dir, specular_core.ActionCallRequest {
+            schema_version: specular_core.ACTION_SCHEMA_VERSION
+            action_id: "continuum.snapshot"
+            params: move snap_params
+        })
+        assert(snap_res.0)
+        assert(qc_exists(std.path.join(dir, "continuum.json")))
+
+        let in_json = std.path.join(dir, "in.json")
+        let out_json = std.path.join(dir, "out.json")
+        assert(qc_write_str(in_json, "{\"a\":1,\"b\":[2,3]}"))
+        assert(format_json_atomic(in_json, out_json))
+        let formatted_opt: Option<str> = try std.sys.Fs.read_text(out_json)
+        let formatted = formatted_opt ?? ""
+        assert(formatted.contains("\n"))
+    }
+}
+
+test "qc_pipeline_checkpoint_resume_and_compensation" {
+    provide { std.sys.Host } {
+        let dir = qc_mktemp("pipe-resume")
+        let out_dir = std.path.join(dir, "out")
+        std.sys.Fs.make_dir_all(out_dir) catch {
+            std.sys.IoError { .. } => assert(false)
+        }
+        let f1 = std.path.join(out_dir, "pipe-r1-01-capture.png")
+        let f5 = std.path.join(out_dir, "pipe-r1-05-shelf.png")
+        assert(qc_write_str(f1, "PNG_BYTES"))
+        assert(qc_write_str(f5, "SHELF_BYTES"))
+
+        let graph = specular_core.build_screenshot_studio_pipeline()
+        let plan = match (specular_core.validate_and_compile(graph)) {
+            .Ok(p) => p
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        let ledger = specular_core.ledger_new(plan.pipeline_id, "pipe-r1")
+        specular_core.ledger_record(mut ledger, specular_core.CheckpointEntry {
+            step_id: "screenshot-to-shelf::screenshot"
+            node_id: "screenshot"
+            status: .Committed
+            exit_code: 0
+            artifact_hash: f1.clone()
+            detail: "captured"
+            attempt: 1
+        })
+        specular_core.ledger_record(mut ledger, specular_core.CheckpointEntry {
+            step_id: "screenshot-to-shelf::shelf_copy"
+            node_id: "shelf_copy"
+            status: .Committed
+            exit_code: 0
+            artifact_hash: f5.clone()
+            detail: "shelf_pinned"
+            attempt: 1
+        })
+        let st = PipelineRunState {
+            run_id: "pipe-r1"
+            pipeline_id: plan.pipeline_id.clone()
+            input_path: f1.clone()
+            output_dir: out_dir.clone()
+            status: "failed"
+            ledger: ledger
+            artifacts: [
+                PipelineStepArtifact { step_id: "screenshot-to-shelf::screenshot", node_id: "screenshot", output_path: f1.clone(), reversible: true },
+                PipelineStepArtifact { step_id: "screenshot-to-shelf::shelf_copy", node_id: "shelf_copy", output_path: f5.clone(), reversible: true }
+            ]
+            last_executed_steps: []
+            last_skipped_steps: []
+            last_error: "injected_fault_after_step_2"
+        }
+        assert(save_pipeline_run(dir, st))
+
+        let reloaded = match (load_pipeline_run(dir, "pipe-r1")) {
+            .Some(r) => r
+            .None => {
+                assert(false)
+                return
+            }
+        }
+        let decs = specular_core.plan_resume_steps(
+            plan,
+            reloaded.ledger,
+            specular_core.StepRuntimeInput { has_pii: true, size_bytes: 10, prev_exit_ok: true, fanout_items: 1 },
+        )
+        assert(decs[0].decision == .SkipCommitted)
+        assert(decs[4].decision == .SkipCommitted)
+
+        let comp = compensate_pipeline_run(dir, "pipe-r1")
+        assert(comp.0)
+        assert(comp.1.contains("\"status\":\"compensated\""))
+        assert(!qc_exists(f1))
+        assert(!qc_exists(f5))
+    }
+}
+
+test "qc_automation_self_write_and_duplicate_suppression" {
+    provide { std.sys.Host } {
+        let dir = qc_mktemp("auto-dedup")
+        let store = AutomationStore {
+            rules: [specular_core.TriggerRule {
+                rule_id: "watch-shots"
+                kind: .FolderWatch
+                watch_dir: "/tmp/shots"
+                pipeline_id: "screenshot-to-shelf"
+                enabled: true
+                suppress_self_writes: true
+            }]
+            ledger: specular_core.trigger_ledger_new()
+        }
+        let ev = specular_core.TriggerEvent {
+            kind: .FolderWatch
+            path: "/tmp/shots/s1.png"
+            inode: 42
+            content_digest: "abc123"
+            timestamp_ms: 1
+        }
+        assert(specular_core.evaluate_trigger(store.rules[0], ev, mut store.ledger) == .Fire)
+        specular_core.trigger_ledger_record_self_write(mut store.ledger, "/tmp/shots/out.png", 99, "outdig")
+        assert(save_automation_store(dir, store))
+
+        let store2 = load_automation_store(dir)
+        assert(specular_core.evaluate_trigger(store2.rules[0], ev, mut store2.ledger) == .SuppressDuplicate)
+        let self_ev = specular_core.TriggerEvent {
+            kind: .FolderWatch
+            path: "/tmp/shots/out.png"
+            inode: 99
+            content_digest: "outdig"
+            timestamp_ms: 2
+        }
+        assert(specular_core.evaluate_trigger(store2.rules[0], self_ev, mut store2.ledger) == .SuppressSelfWrite)
+    }
+}
+
+test "qc_docs_yaml_base64_and_zip_traversal_guard" {
+    let y = specular_core.yaml_to_json_str("name: specular\nactive: true\n")
+    assert(y is .Ok(_))
+    let b64 = specular_core.base64_encode_bytes(std.bytes.of_str("specular").view_of())
+    let dec = specular_core.base64_decode_str(b64)
+    assert(dec is .Ok(_))
+    let bad = specular_core.validate_archive_entry_path("../etc/passwd")
+    assert(bad is .Err(_))
+}

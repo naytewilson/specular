@@ -85,7 +85,7 @@ test "hotkey_cadence_and_runloop_guard" {
     assert(tap_detector_check_guard(mut det, 1340) == .PendingGuard)
     assert(tap_detector_check_guard(mut det, 1380) == .Fired)
 
-    // Intervening key cancels pending guard
+    // Intervening key cancels pending guard (step 4)
     let _ = tap_detector_on_modifier(mut det, 2000, 1)
     let _ = tap_detector_on_modifier(mut det, 2080, 0)
     let _ = tap_detector_on_modifier(mut det, 2180, 1)
@@ -93,10 +93,68 @@ test "hotkey_cadence_and_runloop_guard" {
     tap_detector_cancel_on_key(mut det)
     assert(tap_detector_check_guard(mut det, 2400) == .Waiting)
 
+    // Focus loss / key cancel while holding first tap (step 1) poisons until release
+    assert(tap_detector_on_modifier(mut det, 3000, 1) == .Waiting)
+    tap_detector_cancel_on_key(mut det)
+    assert(det.step == 5)
+    assert(tap_detector_on_modifier(mut det, 3050, 0) == .Waiting)
+    assert(det.step == 0)
+
+    // Focus loss / key cancel while holding second tap (step 3) poisons until release
+    assert(tap_detector_on_modifier(mut det, 3200, 1) == .Waiting)
+    assert(tap_detector_on_modifier(mut det, 3280, 0) == .Waiting)
+    assert(tap_detector_on_modifier(mut det, 3380, 1) == .Waiting)
+    tap_detector_cancel_on_key(mut det)
+    assert(det.step == 5)
+    assert(tap_detector_on_modifier(mut det, 3440, 0) == .Waiting)
+    assert(det.step == 0)
+
+    // Multi-modifier chord aborts and stays poisoned until release
+    assert(tap_detector_on_modifier(mut det, 4000, 1) == .Waiting)
+    assert(tap_detector_on_modifier(mut det, 4040, 2) == .Aborted)
+    assert(det.step == 5)
+    assert(tap_detector_on_modifier(mut det, 4080, 0) == .Waiting)
+    assert(det.step == 0)
+
+    // Hold-limit expiry on tap 1 and tap 2 aborts
+    assert(tap_detector_on_modifier(mut det, 5000, 1) == .Waiting)
+    assert(tap_detector_on_modifier(mut det, 5000 + TAP_HOLD_LIMIT_MS + 1, 0) == .Aborted)
+    assert(det.step == 0)
+    assert(tap_detector_on_modifier(mut det, 5500, 1) == .Waiting)
+    assert(tap_detector_on_modifier(mut det, 5580, 0) == .Waiting)
+    assert(tap_detector_on_modifier(mut det, 5680, 1) == .Waiting)
+    assert(tap_detector_on_modifier(mut det, 5680 + TAP_HOLD_LIMIT_MS + 1, 0) == .Aborted)
+    assert(det.step == 0)
+
+    // Interval-limit expiry restarts detector at step 1 instead of firing
+    assert(tap_detector_on_modifier(mut det, 6000, 1) == .Waiting)
+    assert(tap_detector_on_modifier(mut det, 6080, 0) == .Waiting)
+    assert(tap_detector_on_modifier(mut det, 6080 + TAP_INTERVAL_LIMIT_MS + 1, 1) == .Waiting)
+    assert(det.step == 1)
+    assert(tap_detector_on_modifier(mut det, 6080 + TAP_INTERVAL_LIMIT_MS + 80, 0) == .Waiting)
+    assert(det.step == 2)
+    tap_detector_clear(mut det)
+
+    // Modifier normalization covers all 4 IDs plus out-of-range fallback
+    assert(normalize_modifier(MODIFIER_CONTROL) == MODIFIER_CONTROL)
+    assert(normalize_modifier(MODIFIER_OPTION) == MODIFIER_OPTION)
+    assert(normalize_modifier(MODIFIER_SHIFT) == MODIFIER_SHIFT)
+    assert(normalize_modifier(MODIFIER_COMMAND) == MODIFIER_COMMAND)
+    assert(normalize_modifier(0) == MODIFIER_CONTROL)
+    assert(normalize_modifier(99) == MODIFIER_CONTROL)
+    assert(modifier_label(0) == "control")
+    assert(modifier_label(99) == "control")
+
+    // Runloop guard including wake / clock-jump cases
+    assert(check_runloop_guard(1000, 1000, 0, 0) == .Nominal)
+    assert(check_runloop_guard(2000, 1000, 0, 5) == .Nominal)
     assert(check_runloop_guard(1000, 1100, 0, 0) == .Nominal)
     assert(check_runloop_guard(1000, 1300, 0, 1) == .BypassHooks)
+    assert(check_runloop_guard(1000, 9500, 0, 1) == .BypassHooks)
+    assert(check_runloop_guard(1000, 9500, 0, 2) == .TerminateCleanly)
     assert(check_runloop_guard(1000, 9500, 0, 3) == .TerminateCleanly)
     assert(check_runloop_guard(1000, 9500, 1, 3) == .BypassHooks)
+    assert(check_runloop_guard(1000, 1000 + GUARD_BATCH_MS + 1, 1, 2) == .TerminateCleanly)
 
     let disp = BoxRect { x: 0.0, y: 0.0, w: 1512.0, h: 982.0 }
     assert(in_dock_band(600.0, 48.0, disp, 0))
@@ -222,7 +280,7 @@ test "capillary_physics_incompressible_squash_and_underdamped_ripple" {
 }
 
 test "version_and_smart_clipboard_scrubber" {
-    assert(version() == "2.0.0")
+    assert(version() == "3.0.0")
     assert(modifier_label(MODIFIER_CONTROL) == "control")
     assert(modifier_label(MODIFIER_OPTION) == "option")
     assert(modifier_label(MODIFIER_SHIFT) == "shift")

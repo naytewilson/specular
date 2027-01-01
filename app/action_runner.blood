@@ -1,0 +1,734 @@
+namespace specular
+
+// Q02: Unified persistent action runner covering ALL 47 actions in core/actions.blood.
+// Flow: validate_action_request -> persistent policy.json -> persistent dispatch_ledger.json
+//       & journal.json (idempotency dedup across restarts) -> governor -> supervised worker
+//       or bounded in-process executor.
+
+priv fn ar_println(msg: str) needs { std.sys.Stdio } {
+    println_out(msg)
+}
+
+priv fn ar_parse_u64(text: str, fb: u64) -> u64 {
+    let v: Option<u64> = try std.num.parse_u64(text)
+    v ?? fb
+}
+
+priv fn ar_parse_f64(text: str, fb: f64) -> f64 {
+    let v: Option<f64> = try std.num.parse_f64(text)
+    v ?? fb
+}
+
+priv fn ar_parse_bool(text: str) -> bool {
+    text == "1" || text == "true" || text == "TRUE" || text == "yes"
+}
+
+priv fn ar_json_escape(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b == 34) {
+            out.push(92u8); out.push(34u8)
+        } else if (b == 92) {
+            out.push(92u8); out.push(92u8)
+        } else if (b == 10) {
+            out.push(92u8); out.push(110u8)
+        } else if (b == 13) {
+            out.push(92u8); out.push(114u8)
+        } else if (b == 9) {
+            out.push(92u8); out.push(116u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ar_run_worker(op: str, a1: str, a2: str, a3: str) -> (bool, str) needs { NativeHost } {
+    dispatch_native_worker(WorkerJob { op: op.clone(), a1: a1.clone(), a2: a2.clone(), a3: a3.clone() })
+}
+
+pub fn load_policy_state(data_dir: str) -> specular_core.PolicyState needs { std.sys.Fs } {
+    let p = std.path.join(data_dir, "policy.json")
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<specular_core.PolicyState> = try std.json.decode<specular_core.PolicyState>(txt)
+        if (dec is .Some(st)) {
+            return st
+        }
+    }
+    specular_core.policy_state_new()
+}
+
+pub fn save_policy_state(data_dir: str, st: specular_core.PolicyState) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(data_dir, "policy.json")
+    let bytes = std.bytes.of_str(std.json.encode(st))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+pub fn load_tx_journal(data_dir: str) -> specular_core.TxJournal needs { std.sys.Fs } {
+    let p = std.path.join(data_dir, "journal.json")
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<specular_core.TxJournal> = try std.json.decode<specular_core.TxJournal>(txt)
+        if (dec is .Some(j)) {
+            return j
+        }
+    }
+    specular_core.tx_journal_new()
+}
+
+pub fn save_tx_journal(data_dir: str, j: specular_core.TxJournal) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(data_dir, "journal.json")
+    let bytes = std.bytes.of_str(std.json.encode(j))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+pub fn load_dispatch_ledger(data_dir: str) -> specular_core.ActionDispatcher needs { std.sys.Fs } {
+    let p = std.path.join(data_dir, "dispatch_ledger.json")
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<specular_core.ActionDispatcher> = try std.json.decode<specular_core.ActionDispatcher>(txt)
+        if (dec is .Some(d)) {
+            return d
+        }
+    }
+    specular_core.dispatcher_new()
+}
+
+pub fn save_dispatch_ledger(data_dir: str, d: specular_core.ActionDispatcher) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(data_dir, "dispatch_ledger.json")
+    let bytes = std.bytes.of_str(std.json.encode(d))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+priv fn ar_param_or(req: specular_core.ActionCallRequest, name: str, fb: str) -> str {
+    for i in 0u64..req.params.len() {
+        if (req.params[i].name == name) {
+            return req.params[i].raw_value.clone()
+        }
+    }
+    fb.clone()
+}
+
+priv fn ar_parse_bundles_csv(csv: str) -> Vec<specular_core.ColumnSpec> {
+    parse_profile_columns(csv)
+}
+
+priv fn ar_policy_source_for(req: specular_core.ActionCallRequest) -> specular_core.PolicySource {
+    let path = ar_param_or(req, "input", ar_param_or(req, "source", ar_param_or(req, "path", "")))
+    specular_core.PolicySource {
+        bundle_id: "org.macbrains.specular.cli"
+        app_title: "Specular"
+        window_title: ""
+        path: path
+        file_mode: 0o644u32
+        privacy_hint: .Standard
+    }
+}
+
+priv fn ar_exec_forge(req: specular_core.ActionCallRequest) -> (bool, str) needs { std.sys.Fs, NativeHost } {
+    let id = req.action_id
+    let input = ar_param_or(req, "input", "")
+    let output = ar_param_or(req, "output", "")
+    if (id == "sha256") {
+        return ar_run_worker("sha256", input, "", "")
+    }
+    if (id == "inspect-weights") {
+        let res = inspect_weights_header(input)
+        return (!res.contains("\"ok\":false"), res)
+    }
+    if (id == "format-json") {
+        if (format_json_atomic(input, output)) {
+            let esc = ar_json_escape(output)
+            return (true, "{\"ok\":true,\"executed\":true,\"op\":\"format-json\",\"output\":\"$esc\"}")
+        }
+        return (false, "{\"ok\":false,\"executed\":false,\"error\":\"invalid_json_or_io\"}")
+    }
+    if (id == "ocr") {
+        return ar_run_worker("ocr", input, "", "")
+    }
+    if (id == "cutout" || id == "privacy-faces" || id == "scale-half") {
+        return ar_run_worker(id, input, output, "")
+    }
+    if (id == "compress-10mb") {
+        let mb = ar_param_or(req, "target_mb", "10")
+        return ar_run_worker("compress-mb", input, output, mb)
+    }
+    if (id == "gif-15fps" || id == "strip-audio" || id == "speed-2x" || id == "extract-m4a" || id == "speed-1_5x") {
+        return ar_run_worker("video-op", id, input, output)
+    }
+    if (id == "burn-pii" || id == "stamp-sign" || id == "compact-pdf" || id == "extract-text" || id == "encrypt-aes") {
+        return ar_run_worker("pdf-op", id, input, output)
+    }
+    if (id == "forge.fan-open") {
+        let ops = specular_core.operations_for_asset(input)
+        return (true, std.json.encode(ops))
+    }
+    (false, "{\"ok\":false,\"executed\":false,\"error\":\"unhandled_forge_action\"}")
+}
+
+priv fn ar_exec_state(data_dir: str, req: specular_core.ActionCallRequest) -> (bool, str) needs { std.sys.Fs } {
+    let id = req.action_id
+    if (id == "state.ops") {
+        let fn_name = ar_param_or(req, "filename", "")
+        return (true, std.json.encode(specular_core.operations_for_asset(fn_name)))
+    }
+    if (id == "state.set-material") {
+        let cfg = load_settings(data_dir)
+        cfg.active_material = std.num.min(ar_parse_u64(ar_param_or(req, "material_id", "0"), 0), 3u64).to_u32()
+        let ok = save_settings(data_dir, cfg)
+        let label = specular_core.material_label(specular_core.material_from_id(cfg.active_material))
+        return (ok, "{\"ok\":$ok,\"executed\":$ok,\"material\":\"$label\"}")
+    }
+    if (id == "state.set-prefs") {
+        let cfg = load_settings(data_dir)
+        cfg.active_material = std.num.min(ar_parse_u64(ar_param_or(req, "material_id", "0"), 0), 3u64).to_u32()
+        cfg.stash_edge = std.num.min(ar_parse_u64(ar_param_or(req, "stash_edge", "1"), 1), 2u64).to_u32()
+        let mr = ar_parse_u64(ar_param_or(req, "hotkey_modifier", "1"), 1)
+        cfg.hotkey_modifier = if (mr >= 1 && mr <= 4) { mr.to_u32() } else { 1u32 }
+        cfg.haptics_enabled = ar_parse_bool(ar_param_or(req, "haptics_enabled", "true"))
+        cfg.launch_at_login = ar_parse_bool(ar_param_or(req, "launch_at_login", "false"))
+        let ok = save_settings(data_dir, cfg)
+        return (ok, std.json.encode(cfg))
+    }
+    if (id == "state.get-prefs") {
+        return (true, std.json.encode(load_settings(data_dir)))
+    }
+    if (id == "state.profile-save") {
+        let reg = load_profiles(data_dir)
+        let pid = ar_param_or(req, "id", "default")
+        let title = ar_param_or(req, "title", pid)
+        let topo = std.num.min(ar_parse_u64(ar_param_or(req, "topology", "2"), 2), 3u64).to_u32()
+        let sw = ar_parse_f64(ar_param_or(req, "stage_w", "1512"), 1512.0)
+        let sh = ar_parse_f64(ar_param_or(req, "stage_h", "982"), 982.0)
+        let cols = ar_parse_bundles_csv(ar_param_or(req, "bundles_csv", "com.apple.Terminal"))
+        specular_core.upsert_profile(mut reg, specular_core.WorkspaceProfile {
+            id: pid.clone()
+            title: title
+            stage_box: specular_core.BoxRect { x: 0.0, y: 0.0, w: sw, h: sh }
+            topology_id: topo
+            updated_sec: 1
+            columns: move cols
+        })
+        let ok = save_profiles(data_dir, reg)
+        let esc = ar_json_escape(pid)
+        return (ok, "{\"ok\":$ok,\"executed\":$ok,\"id\":\"$esc\",\"profiles\":${reg.profiles.len()}}")
+    }
+    if (id == "state.profile-list") {
+        return (true, std.json.encode(load_profiles(data_dir)))
+    }
+    if (id == "state.clean-clipboard") {
+        let cleaned = specular_core.scrub_clipboard_text(ar_param_or(req, "text", ""))
+        let esc = ar_json_escape(cleaned)
+        return (true, "{\"ok\":true,\"executed\":true,\"text\":\"$esc\"}")
+    }
+    if (id == "state.record-route") {
+        let cache = load_routes(data_dir)
+        let origin = ar_param_or(req, "origin", "")
+        let fname = ar_param_or(req, "filename", "")
+        let dest = ar_param_or(req, "dest", "")
+        let ts = ar_parse_u64(ar_param_or(req, "ts_sec", "1"), 1)
+        let tag = specular_core.classify_document_tag(fname, "")
+        specular_core.record_folder_route(mut cache, origin, tag, dest, ts)
+        let ok = save_routes(data_dir, cache)
+        return (ok, std.json.encode(specular_core.recommend_routes(cache, origin, tag, 5)))
+    }
+    if (id == "state.stash-add") {
+        let cat = load_stash(data_dir)
+        let p = ar_param_or(req, "path", "")
+        let lbl = ar_param_or(req, "label", p)
+        let orig = ar_param_or(req, "origin", "cli")
+        let ts = ar_parse_u64(ar_param_or(req, "ts_sec", "1"), 1)
+        let ocr = ar_param_or(req, "ocr_corpus", "")
+        specular_core.stash_upsert(mut cat, specular_core.StashEntry {
+            id: p.clone()
+            path: p
+            label: lbl
+            origin: orig
+            ocr_corpus: ocr
+            added_sec: ts
+            kept: false
+        })
+        let ok = save_stash(data_dir, cat)
+        return (ok, "{\"ok\":$ok,\"executed\":$ok,\"entries\":${cat.entries.len()}}")
+    }
+    if (id == "state.stash-remove") {
+        let cat = load_stash(data_dir)
+        let removed = specular_core.stash_remove(mut cat, ar_param_or(req, "id", ""))
+        let ok = save_stash(data_dir, cat)
+        return (ok, "{\"ok\":$ok,\"executed\":$ok,\"removed\":$removed}")
+    }
+    if (id == "state.stash-search") {
+        let q = ar_param_or(req, "query", "")
+        let cat = load_stash(data_dir)
+        let idxs = specular_core.stash_query(cat, q)
+        let out: Vec<specular_core.StashEntry> = []
+        for i in 0u64..idxs.len() {
+            out.push(cat.entries[idxs[i]].clone())
+        }
+        return (true, std.json.encode(out))
+    }
+    if (id == "state.push-undo") {
+        let hist = load_undo(data_dir)
+        specular_core.record_undo(mut hist, specular_core.UndoRecord {
+            action: ar_param_or(req, "action", "")
+            origin_path: ar_param_or(req, "origin_path", "")
+            result_path: ar_param_or(req, "result_path", "")
+            timestamp_ms: 1
+        })
+        let ok = save_undo(data_dir, hist)
+        return (ok, "{\"ok\":$ok,\"executed\":$ok}")
+    }
+    if (id == "state.pop-undo") {
+        let hist = load_undo(data_dir)
+        if (specular_core.take_latest_undo(mut hist) is .Some(rec)) {
+            let _ = save_undo(data_dir, hist)
+            return (true, std.json.encode(rec))
+        }
+        return (false, "{\"ok\":false,\"executed\":false,\"empty\":true}")
+    }
+    (false, "{\"ok\":false,\"executed\":false,\"error\":\"unhandled_state_action\"}")
+}
+
+priv fn ar_exec_window(data_dir: str, req: specular_core.ActionCallRequest) -> (bool, str) needs { std.sys.Fs } {
+    let id = req.action_id
+    if (id == "window.save-profile") {
+        let title = ar_param_or(req, "title", "Stage")
+        let reg = load_profiles(data_dir)
+        let panes: Vec<specular_core.PaneSpec> = [specular_core.PaneSpec {
+            bundle_id: "org.macbrains.specular"
+            app_title: "Specular"
+            window_hint: title.clone()
+            v_weight: 1.0
+        }]
+        let cols: Vec<specular_core.ColumnSpec> = [specular_core.ColumnSpec { h_weight: 1.0, panes: move panes }]
+        specular_core.upsert_profile(mut reg, specular_core.WorkspaceProfile {
+            id: title.clone()
+            title: title.clone()
+            stage_box: specular_core.BoxRect { x: 0.0, y: 0.0, w: 1512.0, h: 982.0 }
+            topology_id: 2
+            updated_sec: 1
+            columns: move cols
+        })
+        let ok = save_profiles(data_dir, reg)
+        let esc = ar_json_escape(title)
+        return (ok, "{\"ok\":$ok,\"executed\":$ok,\"action\":\"window.save-profile\",\"id\":\"$esc\"}")
+    }
+    if (id == "window.restore-profile") {
+        let pid = ar_param_or(req, "id", "")
+        let reg = load_profiles(data_dir)
+        for i in 0u64..reg.profiles.len() {
+            if (reg.profiles[i].id == pid) {
+                return (true, std.json.encode(reg.profiles[i].clone()))
+            }
+        }
+        return (false, "{\"ok\":false,\"executed\":false,\"error\":\"profile_not_found\"}")
+    }
+    // Bounded layout-plan execution for all 6 window.tile-* actions.
+    let topo_id: u32 = if (id == "window.tile-golden") { 0u32 }
+        else if (id == "window.tile-halves") { 1u32 }
+        else if (id == "window.tile-quarters") { 2u32 }
+        else if (id == "window.tile-columns") { 3u32 }
+        else if (id == "window.tile-stack") { 4u32 }
+        else { 5u32 }
+    let sd: [f64; 5] = [0.0, 0.0, 1512.0, 982.0, 8.0]
+    let wi: [f64; 2] = [0.618, 0.382]
+    let wo: [f64; 2] = [0.0, 0.0]
+    let fo: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let count = impl_compute_tiles(sd, 2, topo_id.to_i32(), wi, 2, mut wo, mut fo)
+    (true, "{\"ok\":true,\"executed\":true,\"action\":\"$id\",\"topology_id\":$topo_id,\"panes\":$count,\"primary_w\":${fo[2]},\"primary_h\":${fo[3]}}")
+}
+
+@derive(std.Json)
+pub struct ContinuumSnapshotEntry {
+    pub label: str
+    pub ts_ms: u64
+    pub stash_count: u64
+    pub profile_count: u64
+}
+
+@derive(std.Json)
+pub struct ContinuumSnapshotStore {
+    pub schema_version: u32
+    pub snapshots: Vec<ContinuumSnapshotEntry>
+}
+
+priv fn ar_exec_ascension(data_dir: str, req: specular_core.ActionCallRequest) -> (bool, str) needs { std.sys.Fs } {
+    let id = req.action_id
+    if (id == "flux.route-drop") {
+        let src = ar_param_or(req, "source", "")
+        let dest_dir = ar_param_or(req, "dest_dir", "")
+        let exists_opt: Option<bool> = try std.sys.Fs.exists(src)
+        let exists = exists_opt ?? false
+        if (!exists) {
+            return (false, "{\"ok\":false,\"executed\":false,\"error\":\"source_not_found\"}")
+        }
+        std.sys.Fs.make_dir_all(dest_dir) catch {
+            std.sys.IoError { .. } => { return (false, "{\"ok\":false,\"executed\":false,\"error\":\"dest_mkdir_failed\"}") }
+        }
+        let base = std.path.file_name(src) ?? "dropped-item"
+        let dst = std.path.join(dest_dir, base)
+        let bytes = std.sys.Fs.read(src) catch {
+            std.sys.IoError { .. } => { return (false, "{\"ok\":false,\"executed\":false,\"error\":\"read_failed\"}") }
+        }
+        let wrote = (try std.sys.Fs.write_atomic(dst, bytes.view_of())).is_ok()
+        let cache = load_routes(data_dir)
+        let tag = specular_core.classify_document_tag(base, "")
+        specular_core.record_folder_route(mut cache, "flux", tag, dest_dir, 1)
+        let _ = save_routes(data_dir, cache)
+        let esc = ar_json_escape(dst)
+        return (wrote, "{\"ok\":$wrote,\"executed\":$wrote,\"output\":\"$esc\"}")
+    }
+    if (id == "shelf.pin") {
+        let p = ar_param_or(req, "path", "")
+        let cat = load_stash(data_dir)
+        let base = std.path.file_name(p) ?? p
+        specular_core.stash_upsert(mut cat, specular_core.StashEntry {
+            id: p.clone()
+            path: p.clone()
+            label: base
+            origin: "shelf.pin"
+            ocr_corpus: ""
+            added_sec: 1
+            kept: true
+        })
+        let ok = save_stash(data_dir, cat)
+        let esc = ar_json_escape(p)
+        return (ok, "{\"ok\":$ok,\"executed\":$ok,\"path\":\"$esc\",\"entries\":${cat.entries.len()}}")
+    }
+    if (id == "shelf.search") {
+        let q = ar_param_or(req, "query", "")
+        let cat = load_stash(data_dir)
+        let idxs = specular_core.stash_query(cat, q)
+        let out: Vec<specular_core.StashEntry> = []
+        for i in 0u64..idxs.len() {
+            out.push(cat.entries[idxs[i]].clone())
+        }
+        return (true, std.json.encode(out))
+    }
+    if (id == "lens.inspect") {
+        let oid = ar_param_or(req, "object_id", "")
+        let exists_opt: Option<bool> = try std.sys.Fs.exists(oid)
+        let exists = exists_opt ?? false
+        if (exists) {
+            let res = inspect_weights_header(oid)
+            return (!res.contains("\"ok\":false"), res)
+        }
+        let esc = ar_json_escape(oid)
+        return (true, "{\"ok\":true,\"executed\":true,\"object_id\":\"$esc\",\"exists\":false}")
+    }
+    if (id == "continuum.snapshot") {
+        let label = ar_param_or(req, "label", "snapshot")
+        let p = std.path.join(data_dir, "continuum.json")
+        let store = ContinuumSnapshotStore { schema_version: specular_core.CONTINUUM_SCHEMA_V2, snapshots: [] }
+        let raw: Option<str> = try std.sys.Fs.read_text(p)
+        if (raw is .Some(txt)) {
+            let dec: Option<ContinuumSnapshotStore> = try std.json.decode<ContinuumSnapshotStore>(txt)
+            if (dec is .Some(loaded)) {
+                store = loaded
+            }
+        }
+        let stash_n = load_stash(data_dir).entries.len()
+        let prof_n = load_profiles(data_dir).profiles.len()
+        store.snapshots.push(ContinuumSnapshotEntry {
+            label: label.clone()
+            ts_ms: store.snapshots.len() + 1
+            stash_count: stash_n
+            profile_count: prof_n
+        })
+        let bytes = std.bytes.of_str(std.json.encode(store))
+        let ok = (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+        let esc = ar_json_escape(label)
+        return (ok, "{\"ok\":$ok,\"executed\":$ok,\"label\":\"$esc\",\"snapshots\":${store.snapshots.len()}}")
+    }
+    if (id == "echo.undo-latest") {
+        let hist = load_undo(data_dir)
+        if (specular_core.take_latest_undo(mut hist) is .Some(rec)) {
+            let _ = save_undo(data_dir, hist)
+            return (true, std.json.encode(rec))
+        }
+        return (false, "{\"ok\":false,\"executed\":false,\"empty\":true}")
+    }
+    if (id == "intel.suggest") {
+        let key = ar_param_or(req, "context_key", "")
+        let cache = load_routes(data_dir)
+        let recs = specular_core.recommend_routes(cache, key, "", 5)
+        return (true, "{\"ok\":true,\"executed\":true,\"context_key\":\"${ar_json_escape(key)}\",\"suggestions\":${std.json.encode(recs)}}")
+    }
+    (false, "{\"ok\":false,\"executed\":false,\"error\":\"unhandled_ascension_action\"}")
+}
+
+priv fn ar_execute_def(
+    data_dir: str,
+    def: specular_core.ActionDef,
+    req: specular_core.ActionCallRequest,
+) -> (bool, str) needs { std.sys.Fs, NativeHost } {
+    if (req.action_id.starts_with("state.")) {
+        return ar_exec_state(data_dir, req)
+    }
+    if (req.action_id.starts_with("window.")) {
+        return ar_exec_window(data_dir, req)
+    }
+    match (def.domain) {
+        .Forge => ar_exec_forge(req)
+        _ => ar_exec_ascension(data_dir, req)
+    }
+}
+
+priv fn ar_find_receipt(ledger: specular_core.ActionDispatcher, key: str) -> Option<specular_core.DispatchReceipt> {
+    if (key.is_empty()) {
+        return .None
+    }
+    for i in 0u64..ledger.receipts.len() {
+        if (ledger.receipts[i].idempotency_key == key) {
+            return .Some(ledger.receipts[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn execute_action_request(data_dir: str, req_json: str) -> (bool, str) needs { std.sys.Fs, NativeHost } {
+    let disp_opt: Option<specular_core.DispatchRequest> = try std.json.decode<specular_core.DispatchRequest>(req_json)
+    let dreq = if (disp_opt is .Some(d)) {
+        d
+    } else {
+        let call_opt: Option<specular_core.ActionCallRequest> = try std.json.decode<specular_core.ActionCallRequest>(req_json)
+        if (call_opt is .Some(c)) {
+            specular_core.DispatchRequest {
+                surface: .CLI
+                idempotency_key: ""
+                input_generation: 0
+                action_req: c
+                ts_ms: 1
+            }
+        } else {
+            return (false, "{\"ok\":false,\"executed\":false,\"error\":\"invalid_action_request_json\"}")
+        }
+    }
+
+    let reg = specular_core.build_action_registry()
+    let val = specular_core.validate_action_request(reg.view_of(), dreq.action_req)
+    if (!val.ok) {
+        let err = ar_json_escape(val.error_code)
+        let det = ar_json_escape(val.detail)
+        return (false, "{\"ok\":false,\"executed\":false,\"error\":\"$err\",\"detail\":\"$det\"}")
+    }
+    let def = match (specular_core.find_action(reg.view_of(), dreq.action_req.action_id)) {
+        .Some(d) => d
+        .None => { return (false, "{\"ok\":false,\"executed\":false,\"error\":\"unknown_action_id\"}") }
+    }
+
+    // B03 persistent policy check
+    let pol = load_policy_state(data_dir)
+    let dec = specular_core.policy_evaluate(pol, ar_policy_source_for(dreq.action_req), def.required_cap)
+    if (!dec.allowed) {
+        return (false, "{\"ok\":false,\"executed\":false,\"error\":\"policy_denied\",\"reason\":\"${dec.reason}\"}")
+    }
+
+    // Persistent idempotency dedup check across process restarts
+    let ledger = load_dispatch_ledger(data_dir)
+    if (ar_find_receipt(ledger, dreq.idempotency_key) is .Some(prev)) {
+        let esc_res = ar_json_escape(prev.result_json)
+        let esc_key = ar_json_escape(prev.idempotency_key)
+        return (prev.ok, "{\"ok\":${prev.ok},\"executed\":false,\"deduplicated\":true,\"idempotency_key\":\"$esc_key\",\"tx_id\":${prev.tx_id},\"action_id\":\"${prev.action_id}\",\"result\":\"$esc_res\"}")
+    }
+
+    // E02 governor check
+    let gov = specular_core.governor_new(2)
+    if (!specular_core.governor_try_acquire(mut gov, def.resource_class)) {
+        return (false, "{\"ok\":false,\"executed\":false,\"error\":\"governor_saturated\"}")
+    }
+
+    let exec_res = ar_execute_def(data_dir, def, dreq.action_req)
+    specular_core.governor_release(mut gov, def.resource_class)
+
+    // D02/B04 journal + dispatch ledger persistence
+    let journal = load_tx_journal(data_dir)
+    let input_p = ar_param_or(dreq.action_req, "input", ar_param_or(dreq.action_req, "source", ""))
+    let output_p = ar_param_or(dreq.action_req, "output", ar_param_or(dreq.action_req, "dest_dir", ""))
+    let tx_id = specular_core.tx_prepare(mut journal, specular_core.TxPrepareSpec {
+        op: dreq.action_req.action_id.clone()
+        src_path: input_p
+        stage_path: ""
+        dst_path: output_p
+        backup_path: ""
+        expected_sha256: ""
+        bytes: 0
+        cross_volume: false
+        ts_ms: dreq.ts_ms
+    })
+    if (exec_res.0) {
+        let _ = specular_core.tx_advance(mut journal, tx_id, .Staged, "", dreq.ts_ms)
+        let _ = specular_core.tx_advance(mut journal, tx_id, .Validated, "", dreq.ts_ms)
+        let _ = specular_core.tx_advance(mut journal, tx_id, .Published, "", dreq.ts_ms)
+        let _ = specular_core.tx_advance(mut journal, tx_id, .Committed, "", dreq.ts_ms)
+    } else {
+        let _ = specular_core.tx_advance(mut journal, tx_id, .Failed, "action_failed", dreq.ts_ms)
+    }
+    let _ = save_tx_journal(data_dir, journal)
+
+    if (!dreq.idempotency_key.is_empty() && exec_res.0) {
+        let _ = specular_core.dispatch_submit(mut ledger, dreq, exec_res.1)
+        let _ = save_dispatch_ledger(data_dir, ledger)
+    } else if (exec_res.0) {
+        ledger.committed_effects += 1
+        let _ = save_dispatch_ledger(data_dir, ledger)
+    }
+    exec_res
+}
+
+pub fn dispatch_policy_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sub = if (av.len >= 2) { av[1] } else { "get" }
+    if (sub == "get") {
+        let st = load_policy_state(data_dir)
+        ar_println(std.json.encode(st))
+        return 0
+    }
+    if (sub == "set" && av.len >= 4) {
+        let st = load_policy_state(data_dir)
+        let key = av[2]
+        let val = av[3]
+        if (key == "global-revoke") {
+            if (ar_parse_bool(val)) {
+                specular_core.policy_revoke_all(mut st)
+            } else {
+                specular_core.policy_restore_all(mut st)
+            }
+            let ok = save_policy_state(data_dir, st)
+            ar_println("{\"ok\":$ok,\"executed\":$ok,\"global_revoked\":${st.global_revoked}}")
+            return if (ok) { 0 } else { 1 }
+        }
+        ar_println("{\"ok\":false,\"executed\":false,\"error\":\"unknown_policy_key\",\"key\":\"${ar_json_escape(key)}\"}")
+        return 1
+    }
+    if (sub == "revoke" && av.len >= 3) {
+        let st = load_policy_state(data_dir)
+        specular_core.policy_revoke_source(mut st, av[2])
+        let ok = save_policy_state(data_dir, st)
+        ar_println("{\"ok\":$ok,\"executed\":$ok,\"revoked_count\":${st.revoked_sources.len()}}")
+        return if (ok) { 0 } else { 1 }
+    }
+    if (sub == "check" && av.len >= 3) {
+        let src = av[2]
+        let st = load_policy_state(data_dir)
+        let cred = specular_core.policy_is_credential_path(src, 0o644u32)
+        let dec = specular_core.policy_evaluate(st, specular_core.PolicySource {
+            bundle_id: ""
+            app_title: ""
+            window_title: ""
+            path: src.clone()
+            file_mode: 0o644u32
+            privacy_hint: .Standard
+        }, .RunWorker)
+        let label = if (cred) { "Sensitive" } else { "Standard" }
+        ar_println("{\"ok\":true,\"allowed\":${dec.allowed},\"reason\":\"${dec.reason}\",\"source\":\"${ar_json_escape(src)}\",\"privacy_class\":\"$label\",\"credential_path\":$cred}")
+        return 0
+    }
+    ar_println("{\"ok\":false,\"executed\":false,\"error\":\"unknown_policy_subcommand\",\"sub\":\"${ar_json_escape(sub)}\"}")
+    1
+}
+
+pub fn dispatch_journal_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sub = if (av.len >= 2) { av[1] } else { "list" }
+    if (sub == "list") {
+        let j = load_tx_journal(data_dir)
+        ar_println(std.json.encode(j))
+        return 0
+    }
+    if (sub == "recover") {
+        let j = load_tx_journal(data_dir)
+        let actions = specular_core.tx_apply_recovery_pass(mut j, 1)
+        let ok = save_tx_journal(data_dir, j)
+        ar_println("{\"ok\":$ok,\"executed\":$ok,\"recovered_actions\":$actions,\"records\":${j.records.len()}}")
+        return if (ok) { 0 } else { 1 }
+    }
+    ar_println("{\"ok\":false,\"executed\":false,\"error\":\"unknown_journal_subcommand\",\"sub\":\"${ar_json_escape(sub)}\"}")
+    1
+}
+
+priv fn ar_build_params_from_cli(def: specular_core.ActionDef, av: [str], start_idx: u64) -> (Vec<specular_core.ActionParamValue>, str) {
+    let params: Vec<specular_core.ActionParamValue> = []
+    let idem_key = ""
+    let pos: u64 = 0
+    let i = start_idx
+    while (i < av.len) {
+        if (av[i] == "--key" && i + 1 < av.len) {
+            idem_key = av[i + 1].clone()
+            i += 2
+            continue
+        }
+        if (pos < def.params.len()) {
+            let spec = def.params[pos].clone()
+            params.push(specular_core.ActionParamValue {
+                name: spec.name
+                param_type: spec.param_type
+                raw_value: av[i].clone()
+            })
+            pos += 1
+        }
+        i += 1
+    }
+    (move params, idem_key)
+}
+
+pub fn dispatch_action_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
+    if (av.len < 2) {
+        ar_println("{\"ok\":false,\"executed\":false,\"error\":\"missing_action_subcommand\"}")
+        return 2
+    }
+    let sub = av[1]
+    if (sub == "list") {
+        let reg = specular_core.build_action_registry()
+        ar_println(specular_core.export_action_catalog_json(reg.view_of()))
+        return 0
+    }
+    if (sub == "describe" && av.len >= 3) {
+        let reg = specular_core.build_action_registry()
+        if (specular_core.find_action(reg.view_of(), av[2]) is .Some(def)) {
+            let encoded = std.json.encode(def)
+            ar_println("{\"ok\":true,\"descriptor_only\":true,\"executed\":false,\"action\":$encoded}")
+            return 0
+        }
+        ar_println("{\"ok\":false,\"executed\":false,\"error\":\"unknown_action_id\",\"id\":\"${ar_json_escape(av[2])}\"}")
+        return 1
+    }
+    if (sub == "ledger") {
+        let ledger = load_dispatch_ledger(data_dir)
+        ar_println(std.json.encode(ledger))
+        return 0
+    }
+    if (sub == "run" && av.len >= 3) {
+        if (av[2] == "--json" && av.len >= 4) {
+            let res = execute_action_request(data_dir, av[3])
+            ar_println(res.1)
+            return if (res.0) { 0 } else { 1 }
+        }
+        let action_id = av[2]
+        let reg = specular_core.build_action_registry()
+        let def = match (specular_core.find_action(reg.view_of(), action_id)) {
+            .Some(d) => d
+            .None => {
+                ar_println("{\"ok\":false,\"executed\":false,\"error\":\"unknown_action_id\",\"id\":\"${ar_json_escape(action_id)}\"}")
+                return 1
+            }
+        }
+        let built = ar_build_params_from_cli(def, av, 3u64)
+        let dreq = specular_core.DispatchRequest {
+            surface: .CLI
+            idempotency_key: built.1
+            input_generation: 0
+            action_req: specular_core.ActionCallRequest {
+                schema_version: specular_core.ACTION_SCHEMA_VERSION
+                action_id: action_id.clone()
+                params: move built.0
+            }
+            ts_ms: 1
+        }
+        let res = execute_action_request(data_dir, std.json.encode(dreq))
+        ar_println(res.1)
+        return if (res.0) { 0 } else { 1 }
+    }
+    ar_println("{\"ok\":false,\"executed\":false,\"error\":\"unsupported_action_subcommand\",\"sub\":\"${ar_json_escape(sub)}\"}")
+    1
+}

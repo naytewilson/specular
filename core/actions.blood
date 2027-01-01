@@ -1,0 +1,386 @@
+namespace specular_core
+
+pub const ACTION_SCHEMA_VERSION: u32 = 1
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ResourceClass {
+    Light
+    Media
+    Heavy
+    Index
+    ANE
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ActionDomain {
+    Forge
+    State
+    Window
+    Flux
+    Shelf
+    Lens
+    Continuum
+    Echo
+    Intel
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ParamType {
+    Str
+    Path
+    Int
+    Float
+    Bool
+    Enum
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ParamSpec {
+    pub name: str
+    pub param_type: ParamType
+    pub required: bool
+    pub min_int: i64
+    pub max_int: i64
+}
+
+@derive(std.Json)
+pub struct ActionDef {
+    pub id: str
+    pub schema_version: u32
+    pub domain: ActionDomain
+    pub title: str
+    pub tag: str
+    pub required_cap: PolicyAction
+    pub resource_class: ResourceClass
+    pub supports_progress: bool
+    pub supports_cancel: bool
+    pub reversible: bool
+    pub reversal_kind: str
+    pub legacy: bool
+    pub params: Vec<ParamSpec>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActionParamValue {
+    pub name: str
+    pub param_type: ParamType
+    pub raw_value: str
+}
+
+@derive(std.Json)
+pub struct ActionCallRequest {
+    pub schema_version: u32
+    pub action_id: str
+    pub params: Vec<ActionParamValue>
+}
+
+@derive(Eq, Show)
+pub struct ActionValidation {
+    pub ok: bool
+    pub error_code: str
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct ActionCatalog {
+    pub schema_version: u32
+    pub actions: Vec<ActionDef>
+}
+
+priv fn req_path(name: str) -> ParamSpec {
+    ParamSpec { name: name.clone(), param_type: .Path, required: true, min_int: 0, max_int: 0 }
+}
+
+priv fn req_str(name: str) -> ParamSpec {
+    ParamSpec { name: name.clone(), param_type: .Str, required: true, min_int: 0, max_int: 0 }
+}
+
+priv fn opt_str(name: str) -> ParamSpec {
+    ParamSpec { name: name.clone(), param_type: .Str, required: false, min_int: 0, max_int: 0 }
+}
+
+priv fn req_int(name: str, lo: i64, hi: i64) -> ParamSpec {
+    ParamSpec { name: name.clone(), param_type: .Int, required: true, min_int: lo, max_int: hi }
+}
+
+priv fn opt_int(name: str, lo: i64, hi: i64) -> ParamSpec {
+    ParamSpec { name: name.clone(), param_type: .Int, required: false, min_int: lo, max_int: hi }
+}
+
+priv fn req_bool(name: str) -> ParamSpec {
+    ParamSpec { name: name.clone(), param_type: .Bool, required: true, min_int: 0, max_int: 1 }
+}
+
+priv fn req_float(name: str) -> ParamSpec {
+    ParamSpec { name: name.clone(), param_type: .Float, required: true, min_int: 0, max_int: 0 }
+}
+
+priv fn forge_def(id: str, title: str, tag: str, res: ResourceClass, rev: bool, params: [ParamSpec]) -> ActionDef {
+    let pv: Vec<ParamSpec> = []
+    for i in 0u64..params.len {
+        pv.push(params[i].clone())
+    }
+    ActionDef {
+        id: id.clone()
+        schema_version: ACTION_SCHEMA_VERSION
+        domain: .Forge
+        title: title.clone()
+        tag: tag.clone()
+        required_cap: .RunWorker
+        resource_class: res
+        supports_progress: true
+        supports_cancel: true
+        reversible: rev
+        reversal_kind: if (rev) { "trash_output" } else { "none" }
+        legacy: true
+        params: move pv
+    }
+}
+
+priv fn state_def(id: str, title: str, rev: bool, params: [ParamSpec]) -> ActionDef {
+    let pv: Vec<ParamSpec> = []
+    for i in 0u64..params.len {
+        pv.push(params[i].clone())
+    }
+    ActionDef {
+        id: id.clone()
+        schema_version: ACTION_SCHEMA_VERSION
+        domain: .State
+        title: title.clone()
+        tag: "State"
+        required_cap: .RecordHistory
+        resource_class: .Light
+        supports_progress: false
+        supports_cancel: false
+        reversible: rev
+        reversal_kind: if (rev) { "restore_state" } else { "none" }
+        legacy: true
+        params: move pv
+    }
+}
+
+priv fn ext_def(
+    id: str,
+    domain: ActionDomain,
+    title: str,
+    tag: str,
+    cap: PolicyAction,
+    res: ResourceClass,
+    rev: bool,
+    params: [ParamSpec],
+) -> ActionDef {
+    let pv: Vec<ParamSpec> = []
+    for i in 0u64..params.len {
+        pv.push(params[i].clone())
+    }
+    ActionDef {
+        id: id.clone()
+        schema_version: ACTION_SCHEMA_VERSION
+        domain: domain
+        title: title.clone()
+        tag: tag.clone()
+        required_cap: cap
+        resource_class: res
+        supports_progress: res == .Media || res == .Heavy || res == .Index
+        supports_cancel: res != .Light
+        reversible: rev
+        reversal_kind: if (rev) { "journal_undo" } else { "none" }
+        legacy: false
+        params: move pv
+    }
+}
+
+pub fn build_action_registry() -> Vec<ActionDef> {
+    let reg: Vec<ActionDef> = []
+
+    // --- All 18 legacy core/forge.blood operations ---
+    reg.push(forge_def("cutout", "Isolate Foreground Subject (PNG)", "Vision", .Heavy, true, [req_path("input"), req_path("output")]))
+    reg.push(forge_def("privacy-faces", "Mosaic Faces & Strip EXIF/GPS", "Privacy", .Heavy, true, [req_path("input"), req_path("output")]))
+    reg.push(forge_def("ocr", "Extract Text to Clipboard (OCR)", "Vision", .Heavy, false, [req_path("input")]))
+    reg.push(forge_def("scale-half", "Downscale 50% (Lanczos PNG)", "ImageIO", .Media, true, [req_path("input"), req_path("output")]))
+    reg.push(forge_def("sha256", "Copy SHA-256 Checksum", "Verify", .Light, false, [req_path("input")]))
+    reg.push(forge_def("gif-15fps", "Export 15 fps Animated GIF (640 px)", "GIF", .Media, true, [req_path("input"), req_path("output")]))
+    reg.push(forge_def("compress-10mb", "Fit Video Under Target MB (H.264)", "Bitrate", .Media, true, [req_path("input"), req_path("output"), opt_int("target_mb", 1, 500)]))
+    reg.push(forge_def("strip-audio", "Remove Audio Track", "Clean", .Media, true, [req_path("input"), req_path("output")]))
+    reg.push(forge_def("speed-2x", "2x Playback (Spectral Pitch)", "Tempo", .Media, true, [req_path("input"), req_path("output")]))
+    reg.push(forge_def("extract-m4a", "Extract AAC Audio (.m4a)", "Audio", .Media, true, [req_path("input"), req_path("output")]))
+    reg.push(forge_def("speed-1_5x", "1.5x Playback (Spectral Pitch)", "Tempo", .Media, true, [req_path("input"), req_path("output")]))
+    reg.push(forge_def("burn-pii", "Burn PII at 300 DPI (Zero-PII Verified)", "Redact", .Heavy, true, [req_path("input"), req_path("output")]))
+    reg.push(forge_def("stamp-sign", "Apply Vector Approval Signature", "Sign", .Media, true, [req_path("input"), req_path("output"), req_path("signature")]))
+    reg.push(forge_def("compact-pdf", "Compact Quartz PDF Stream", "Quartz", .Media, true, [req_path("input"), req_path("output")]))
+    reg.push(forge_def("extract-text", "Copy Full Document Text", "Text", .Light, false, [req_path("input")]))
+    reg.push(forge_def("encrypt-aes", "Encrypt PDF (Vault Password)", "Vault", .Media, true, [req_path("input"), req_path("output")]))
+    reg.push(forge_def("inspect-weights", "Inspect GGUF / Safetensors / CoreML Header", "Weights", .Light, false, [req_path("input")]))
+    reg.push(forge_def("format-json", "Validate & Pretty-Print JSON", "JSON", .Light, true, [req_path("input"), req_path("output")]))
+
+    // --- All 13 --state subcommands ---
+    reg.push(state_def("state.ops", "List Forge Ops for Asset", false, [req_str("filename")]))
+    reg.push(state_def("state.set-material", "Set Active Glass Material", true, [req_int("material_id", 0, 3)]))
+    reg.push(state_def("state.set-prefs", "Update Preferences", true, [
+        req_int("material_id", 0, 3),
+        req_int("stash_edge", 0, 2),
+        req_int("hotkey_modifier", 1, 4),
+        req_bool("haptics_enabled"),
+        req_bool("launch_at_login"),
+    ]))
+    reg.push(state_def("state.get-prefs", "Read Preferences", false, []))
+    reg.push(state_def("state.profile-save", "Save Workspace Profile", true, [
+        req_str("id"), req_str("title"), req_int("topology", 0, 5),
+        req_float("stage_w"), req_float("stage_h"), req_str("bundles_csv"),
+    ]))
+    reg.push(state_def("state.profile-list", "List Workspace Profiles", false, []))
+    reg.push(state_def("state.clean-clipboard", "Scrub Clipboard Text", false, [req_str("text")]))
+    reg.push(state_def("state.record-route", "Record Folder Route", true, [req_str("origin"), req_str("filename"), req_str("dest"), req_int("ts_sec", 0, 9999999999)]))
+    reg.push(state_def("state.stash-add", "Add Stash Entry", true, [req_path("path"), req_str("label"), req_str("origin"), req_int("ts_sec", 0, 9999999999), opt_str("ocr_corpus")]))
+    reg.push(state_def("state.stash-remove", "Remove Stash Entry", true, [req_str("id")]))
+    reg.push(state_def("state.stash-search", "Search Stash Entries", false, [opt_str("query")]))
+    reg.push(state_def("state.push-undo", "Push Undo Record", false, [req_str("action"), req_path("origin_path"), req_path("result_path")]))
+    reg.push(state_def("state.pop-undo", "Pop Latest Undo Record", false, []))
+
+    // --- Window / Tiling ---
+    reg.push(ext_def("window.tile-golden", .Window, "Tile Golden 62/38", "Tile", .CollectContext, .Light, true, []))
+    reg.push(ext_def("window.tile-halves", .Window, "Tile Halves 50/50", "Tile", .CollectContext, .Light, true, []))
+    reg.push(ext_def("window.tile-quarters", .Window, "Tile Quarters", "Tile", .CollectContext, .Light, true, []))
+    reg.push(ext_def("window.tile-columns", .Window, "Tile Columns", "Tile", .CollectContext, .Light, true, []))
+    reg.push(ext_def("window.tile-stack", .Window, "Tile Stack", "Tile", .CollectContext, .Light, true, []))
+    reg.push(ext_def("window.tile-focus", .Window, "Tile Focus", "Tile", .CollectContext, .Light, true, []))
+    reg.push(ext_def("window.save-profile", .Window, "Save Stage Profile", "Stage", .RecordHistory, .Light, true, [req_str("title")]))
+    reg.push(ext_def("window.restore-profile", .Window, "Restore Stage Profile", "Stage", .CollectContext, .Light, true, [req_str("id")]))
+
+    // --- Ascension Domains ---
+    reg.push(ext_def("flux.route-drop", .Flux, "Route Dropped File Safely", "Flux", .WatchDirectory, .Light, true, [req_path("source"), req_path("dest_dir")]))
+    reg.push(ext_def("shelf.pin", .Shelf, "Pin Item to Shelf", "Shelf", .RecordHistory, .Light, true, [req_path("path")]))
+    reg.push(ext_def("shelf.search", .Shelf, "Search Shelf Index", "Shelf", .CollectContext, .Index, false, [req_str("query")]))
+    reg.push(ext_def("lens.inspect", .Lens, "Inspect Context Entity", "Lens", .CollectContext, .Light, false, [req_str("object_id")]))
+    reg.push(ext_def("forge.fan-open", .Forge, "Open Action Fan for Path", "Forge", .RunWorker, .Light, false, [req_path("input")]))
+    reg.push(ext_def("continuum.snapshot", .Continuum, "Capture Continuity Snapshot", "Continuum", .RecordHistory, .Light, true, [req_str("label")]))
+    reg.push(ext_def("echo.undo-latest", .Echo, "Undo Latest Journaled Op", "Echo", .RecordHistory, .Light, false, []))
+    reg.push(ext_def("intel.suggest", .Intel, "Rank Local Suggestions", "Intel", .SuggestAction, .ANE, false, [req_str("context_key")]))
+
+    reg
+}
+
+pub fn find_action(reg: [ActionDef], action_id: str) -> Option<ActionDef> {
+    for i in 0u64..reg.len {
+        if (reg[i].id == action_id) {
+            return .Some(reg[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn validate_param_value(spec: ParamSpec, val: ActionParamValue) -> Option<str> {
+    if (val.param_type != spec.param_type) {
+        return .Some("param_type_mismatch:${spec.name}")
+    }
+    match (spec.param_type) {
+        .Int => {
+            let parsed: Option<i64> = try std.num.parse_i64(val.raw_value)
+            if (parsed is .Some(n)) {
+                if (n < spec.min_int || n > spec.max_int) {
+                    return .Some("int_out_of_range:${spec.name}")
+                }
+            } else {
+                return .Some("invalid_int:${spec.name}")
+            }
+        }
+        .Float => {
+            let parsed: Option<f64> = try std.num.parse_f64(val.raw_value)
+            if (parsed is .None) {
+                return .Some("invalid_float:${spec.name}")
+            }
+        }
+        .Bool => {
+            let ok = val.raw_value == "true" || val.raw_value == "false" || val.raw_value == "1" || val.raw_value == "0"
+            if (!ok) {
+                return .Some("invalid_bool:${spec.name}")
+            }
+        }
+        .Path => {
+            if (val.raw_value.trim().is_empty()) {
+                return .Some("empty_path:${spec.name}")
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+pub fn validate_action_request(reg: [ActionDef], req: ActionCallRequest) -> ActionValidation {
+    if (req.schema_version != ACTION_SCHEMA_VERSION) {
+        return ActionValidation {
+            ok: false
+            error_code: "unsupported_schema_version"
+            detail: "expected v${ACTION_SCHEMA_VERSION}, got v${req.schema_version}"
+        }
+    }
+    let found = find_action(reg, req.action_id)
+    if (found is .Some(def)) {
+        for p in 0u64..def.params.len() {
+            let spec = def.params[p].clone()
+            let matched: Option<ActionParamValue> = .None
+            for j in 0u64..req.params.len() {
+                if (req.params[j].name == spec.name) {
+                    matched = .Some(req.params[j].clone())
+                    break
+                }
+            }
+            if (matched is .Some(val)) {
+                if (validate_param_value(spec, val) is .Some(err)) {
+                    return ActionValidation { ok: false, error_code: err, detail: def.id.clone() }
+                }
+            } else if (spec.required) {
+                return ActionValidation {
+                    ok: false
+                    error_code: "missing_required_param"
+                    detail: spec.name.clone()
+                }
+            }
+        }
+        return ActionValidation { ok: true, error_code: "", detail: "" }
+    }
+    ActionValidation {
+        ok: false
+        error_code: "unknown_action_id"
+        detail: req.action_id.clone()
+    }
+}
+
+pub fn export_action_catalog_json(reg: [ActionDef]) -> str {
+    let items: Vec<ActionDef> = []
+    for i in 0u64..reg.len {
+        items.push(reg[i].clone())
+    }
+    let cat = ActionCatalog { schema_version: ACTION_SCHEMA_VERSION, actions: move items }
+    std.json.encode(cat)
+}
+
+pub fn legacy_forge_ids_round_trip(reg: [ActionDef]) -> bool {
+    let required: [str; 18] = [
+        "cutout", "privacy-faces", "ocr", "scale-half", "sha256",
+        "gif-15fps", "compress-10mb", "strip-audio", "speed-2x", "extract-m4a",
+        "speed-1_5x", "burn-pii", "stamp-sign", "compact-pdf", "extract-text",
+        "encrypt-aes", "inspect-weights", "format-json",
+    ]
+    for i in 0u64..18u64 {
+        if (find_action(reg, required[i]) is .None) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn legacy_state_ids_round_trip(reg: [ActionDef]) -> bool {
+    let required: [str; 13] = [
+        "state.ops", "state.set-material", "state.set-prefs", "state.get-prefs",
+        "state.profile-save", "state.profile-list", "state.clean-clipboard",
+        "state.record-route", "state.stash-add", "state.stash-remove",
+        "state.stash-search", "state.push-undo", "state.pop-undo",
+    ]
+    for i in 0u64..13u64 {
+        if (find_action(reg, required[i]) is .None) {
+            return false
+        }
+    }
+    true
+}

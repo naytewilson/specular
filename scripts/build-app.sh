@@ -57,9 +57,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.0</string>
+    <string>3.0.0</string>
     <key>CFBundleVersion</key>
-    <string>200</string>
+    <string>300</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
@@ -82,5 +82,6 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 PLIST
 
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
-codesign --force --deep --sign - "$APP_DIR"
-echo "Built and signed: $APP_DIR"
+SIGN_ID="${SPECULAR_CODESIGN_IDENTITY:--}"
+codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+echo "Built and signed ($SIGN_ID): $APP_DIR"

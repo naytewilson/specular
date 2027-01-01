@@ -1,0 +1,762 @@
+namespace specular_core
+
+// K01: Frozen consented 250-document + 60-held-out-query retrieval evaluation harness
+// (45 answerable single/multi-doc + 15 negative out-of-corpus queries).
+// Compares I01 lexical BM25 vs local hybrid (0.65*BM25 + 0.35*hashed char-3-gram cosine).
+// Rule: keep "lexical" as default on tie or regression.
+
+pub const EVAL_VEC_DIMS: u64 = 64
+pub const EVAL_CORPUS_LEN: u64 = 250
+pub const EVAL_QUERY_LEN: u64 = 60
+pub const EVAL_ANSWERABLE_LEN: u64 = 45
+pub const EVAL_NEGATIVE_LEN: u64 = 15
+
+// Calibrated minimum relevance thresholds to prevent padding top-5 with noise.
+pub const EVAL_BM25_MIN_SCORE: f64 = 10.0
+pub const EVAL_HYBRID_MIN_SCORE: f64 = 0.50
+pub const EVAL_FTS5_MIN_SCORE: f64 = 2.0
+
+@derive(std.Json)
+pub struct EvalQueryCase {
+    pub query: str
+    pub relevant_ids: Vec<u64>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct EvalMetrics {
+    pub doc_count: u64
+    pub query_count: u64
+    pub recall_at_5_bps: u64
+    pub false_hit_bps: u64
+    pub p95_latency_us: u64
+    pub index_bytes: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct EvalMetricsV2 {
+    pub doc_count: u64
+    pub query_count: u64
+    pub answerable_count: u64
+    pub negative_count: u64
+    pub recall_at_5_bps: u64
+    pub precision_at_1_bps: u64
+    pub mrr_bps: u64
+    pub top5_precision_bps: u64
+    pub negative_false_alarm_bps: u64
+    pub p95_latency_us: u64
+    pub index_bytes: u64
+}
+
+@derive(std.Json)
+pub struct EvalComparison {
+    pub lexical: EvalMetrics
+    pub hybrid: EvalMetrics
+    pub selected_default: str
+}
+
+@derive(std.Json)
+pub struct EvalComparisonV2 {
+    pub lexical: EvalMetricsV2
+    pub hybrid: EvalMetricsV2
+    pub selected_default: str
+}
+
+priv fn fnv1a_3gram(a: u8, b: u8, c: u8) -> u64 {
+    // Prime-modulus polynomial hash avoids trapping on Blood checked multiplication.
+    let m: u64 = 2147483647u64
+    let h: u64 = 1315423911u64 % m
+    h = (h * 131u64 + a.to_u64()) % m
+    h = (h * 131u64 + b.to_u64()) % m
+    h = (h * 131u64 + c.to_u64()) % m
+    h
+}
+
+priv fn eval_lower(b: u8) -> u8 {
+    if (b >= 65 && b <= 90) { b + 32 } else { b }
+}
+
+pub fn eval_char_ngram_vec(text: str) -> Vec<f64> {
+    let vec: Vec<f64> = []
+    for _d in 0u64..EVAL_VEC_DIMS {
+        vec.push(0.0)
+    }
+    let n = text.len()
+    if (n < 3) {
+        return vec
+    }
+    let i: u64 = 0
+    while (i + 3 <= n) {
+        let h = fnv1a_3gram(
+            eval_lower(text.byte(i)),
+            eval_lower(text.byte(i + 1)),
+            eval_lower(text.byte(i + 2))
+        )
+        let bucket = h % EVAL_VEC_DIMS
+        let sign = if (((h >> 7) & 1u64) == 0u64) { 1.0 } else { -1.0 }
+        vec[bucket] = vec[bucket] + sign
+        i += 1
+    }
+    vec
+}
+
+pub fn eval_cosine_sim(a: [f64], b: [f64]) -> f64 {
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    let n = std.num.min(a.len, b.len)
+    for i in 0u64..n {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    if (na <= 0.0 || nb <= 0.0) {
+        return 0.0
+    }
+    dot / (std.f64.sqrt(na) * std.f64.sqrt(nb))
+}
+
+pub fn eval_id_in(id: u64, rel: [u64]) -> bool {
+    for i in 0u64..rel.len {
+        if (rel[i] == id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn eval_corpus_entry(id: u64, title: str, body: str) -> MemoryIngestRecord {
+    MemoryIngestRecord {
+        object_ref: MemoryObjectRef { kind_code: 1, id: id, generation: 1 }
+        source_kind: "eval"
+        source_id: "consented-corpus"
+        title: title.clone()
+        body: body.clone()
+        created_ms: 1000u64 + id * 10u64
+        expires_ms: 0
+        privacy_class: .Public
+        revoked: false
+    }
+}
+
+priv fn add_corpus_1_to_50(mut c: Vec<MemoryIngestRecord>) {
+    c.push(eval_corpus_entry(1, "CoreML Compilation Guide", "neural engine quantization graph optimization latency"))
+    c.push(eval_corpus_entry(2, "Metal 4 Render Pipeline", "shader command buffer ray tracing half resolution"))
+    c.push(eval_corpus_entry(3, "Specular Glass Surface", "nsglasseffectview refractive frosted nocturne daylight"))
+    c.push(eval_corpus_entry(4, "Window Stage Tiling", "eight point grid split columns quad matrix golden focus"))
+    c.push(eval_corpus_entry(5, "Hotkey Tap Detector", "double tap modifier guard runloop timeout bypass"))
+    c.push(eval_corpus_entry(6, "Privacy Policy Gate", "sensitive excluded zero bytes retention ttl revocation"))
+    c.push(eval_corpus_entry(7, "BM25 Lexical Scorer", "inverse document frequency term saturation average length"))
+    c.push(eval_corpus_entry(8, "SQLite FTS5 Schema", "virtual table porter unicode61 triggers fallback tokens"))
+    c.push(eval_corpus_entry(9, "Continuum Workspace Restore", "display uuid disconnect remap missing app recoverable"))
+    c.push(eval_corpus_entry(10, "Echo Workflow Miner", "repeated action subsequence draft approval permission recheck"))
+    c.push(eval_corpus_entry(11, "Clipboard URL Scrubber", "strip utm source fbclid gclid ansi escape sequences"))
+    c.push(eval_corpus_entry(12, "PDF PII Redaction", "burn ocr spans rotation mixed pages zero surviving text"))
+    c.push(eval_corpus_entry(13, "AES Vault Encryption", "standard security 128 bit password fd reject wrong"))
+    c.push(eval_corpus_entry(14, "GGUF Header Inspector", "v2 v3 tensor count metadata architecture ram footprint"))
+    c.push(eval_corpus_entry(15, "Safetensors X-Ray", "little endian header json dtype bf16 f16 f32"))
+    c.push(eval_corpus_entry(16, "CoreML Bundle Manifest", "mlpackage mlmodelc metadata validation zero mmap"))
+    c.push(eval_corpus_entry(17, "Worker Pipe Supervisor", "nonblocking dispatch io stdout stderr flood reap waitpid"))
+    c.push(eval_corpus_entry(18, "Benchmark Harness Cold Idle", "phys footprint dylib count ready marker negative witness"))
+    c.push(eval_corpus_entry(19, "Action Registry Schema", "typed parameter capability flags resource class reversal"))
+    c.push(eval_corpus_entry(20, "Extension SDK Sandbox", "manifest allowlist json stdio timeout crash isolation"))
+    c.push(eval_corpus_entry(21, "Motion Spring Oscillator", "critically damped converge zero overshoot display link"))
+    c.push(eval_corpus_entry(22, "Reduce Motion Accessibility", "workspace accessibility reduce transparency increase contrast"))
+    c.push(eval_corpus_entry(23, "Flux Object Provenance", "content hash stale detection compatible actions transform"))
+    c.push(eval_corpus_entry(24, "Shelf Collection Manager", "quarantine airdrop epoch screen capture filter keep"))
+    c.push(eval_corpus_entry(25, "Folder Route Cache", "subsequence path scorer lru 256 sibling collision dash"))
+    c.push(eval_corpus_entry(26, "Undo Ring History", "32 entry action origin result path timestamp rollback"))
+    c.push(eval_corpus_entry(27, "LUT4 ANE Compute Plan", "mlcomputeplan placement hardware execution perplexity gate"))
+    c.push(eval_corpus_entry(28, "Schmitt Snap Hysteresis", "approaching snapped detached anchor gap jitter free"))
+    c.push(eval_corpus_entry(29, "Display Link Frame Budget", "120 hz 8.33 ms 60 hz 16.67 ms idle stop"))
+    c.push(eval_corpus_entry(30, "C2 Cubic SDF Contours", "pill box cutout smooth blend marching squares chaikin"))
+    c.push(eval_corpus_entry(31, "Blood Toolchain Release", "opt z lto full reproducible macho sha256 identical"))
+    c.push(eval_corpus_entry(32, "Bandage Complexity Gate", "cognitive complexity limit lint findings zero warnings"))
+    c.push(eval_corpus_entry(33, "Shunt Worktree Isolation", "parallel fork branch merge clean status main untouched"))
+    c.push(eval_corpus_entry(34, "Context Reducer Epochs", "object id generation source revision event transition"))
+    c.push(eval_corpus_entry(35, "Transaction Journal Prepare", "two phase prepare commit abort crash recovery log"))
+    c.push(eval_corpus_entry(36, "Audio Track Speed Forge", "m4a mp3 wav flac speed 1.5x transcode"))
+    c.push(eval_corpus_entry(37, "Video Stream SHA256", "checksum integrity verification export media stream"))
+    c.push(eval_corpus_entry(38, "Image Resize 1280 Pipeline", "strip metadata exif resize thumbnail aspect ratio"))
+    c.push(eval_corpus_entry(39, "OCR Vision Text Extract", "bounded pdf page raster recognize text json output"))
+    c.push(eval_corpus_entry(40, "JSON Pretty Formatter", "cursor parse validate indentation clipboard output"))
+    c.push(eval_corpus_entry(41, "Log Rotation Retention", "bounded ring size oldest eviction zero sensitive fields"))
+    c.push(eval_corpus_entry(42, "Notch Safe Area Layout", "macbook display cutout top inset menu bar clearance"))
+    c.push(eval_corpus_entry(43, "Mixed DPI Backing Scale", "1x external 2x retina coordinate conversion window"))
+    c.push(eval_corpus_entry(44, "Sleep Wake Reset Guard", "display reconfiguration timer drift oscillator reset"))
+    c.push(eval_corpus_entry(45, "Corrupt Index Recovery", "checksum mismatch refuse reads rebuild opt in sources"))
+    c.push(eval_corpus_entry(46, "TTL Expiration Sweep", "epoch millis purge expired l0 l1 memory documents"))
+    c.push(eval_corpus_entry(47, "Source Revocation Purge", "opt out delete all entries matching source id"))
+    c.push(eval_corpus_entry(48, "Haptics Preferences Config", "hotkey modifier launch at login settings json fallback"))
+    c.push(eval_corpus_entry(49, "Coverage Matrix Diff", "hud ops core forge state commands cb exports unmapped"))
+    c.push(eval_corpus_entry(50, "ANE Network First Load", "ssd write reduction remote tensor transfer verification"))
+}
+
+priv fn add_corpus_51_to_100(mut c: Vec<MemoryIngestRecord>) {
+    c.push(eval_corpus_entry(51, "CoreML Palettization 4bit", "weight clustering lookup table ane bandwidth savings"))
+    c.push(eval_corpus_entry(52, "SwiftMIL Graph Lowering", "intermediate representation transpose elimination fusion"))
+    c.push(eval_corpus_entry(53, "KV Cache Paged Blocks", "sliding window attention eviction quantized cache"))
+    c.push(eval_corpus_entry(54, "RoPE Rotary Embeddings", "sinusoidal frequency scaling long context interpolation"))
+    c.push(eval_corpus_entry(55, "Metal Heap Aliasing", "transient texture pool zero copy unified memory"))
+    c.push(eval_corpus_entry(56, "Indirect Command Buffers", "gpu driven culling argument buffer dispatch threads"))
+    c.push(eval_corpus_entry(57, "Half Precision Shader ALU", "fp16 vector dot product occupancy register pressure"))
+    c.push(eval_corpus_entry(58, "Temporal Anti Aliasing", "jittered camera motion vector history clamp sharpen"))
+    c.push(eval_corpus_entry(59, "Bilateral Depth Upsample", "edge aware half res occlusion normal discontinuity"))
+    c.push(eval_corpus_entry(60, "Radiance Cascade Probes", "multi level angular interval global illumination"))
+    c.push(eval_corpus_entry(61, "AppKit Window Leveling", "floating status panel nonactivating key mask"))
+    c.push(eval_corpus_entry(62, "CGEvent Tap Accessibility", "keyboard monitor secure input pause resume"))
+    c.push(eval_corpus_entry(63, "NSStatusItem Menu Anchor", "popover positioning screen edge clamping"))
+    c.push(eval_corpus_entry(64, "CoreAnimation Layer Backing", "wantslayer contents scale rasterization cache"))
+    c.push(eval_corpus_entry(65, "NSScreen Color Space", "display p3 extended linear gamut matching"))
+    c.push(eval_corpus_entry(66, "File Coordination Locks", "nsfilecoordinator safe rename atomic write"))
+    c.push(eval_corpus_entry(67, "Spotlight Quarantine Attr", "com apple quarantine xattr metadata parse"))
+    c.push(eval_corpus_entry(68, "LaunchAgent Plist Lifecycle", "launchctl bootstrap keepalive throttle interval"))
+    c.push(eval_corpus_entry(69, "SMAppService Login Helper", "register unregister login item authorization"))
+    c.push(eval_corpus_entry(70, "Darwin Notify IPC", "lightweight cross process flag broadcast"))
+    c.push(eval_corpus_entry(71, "SQLite WAL Checkpoint", "write ahead log busy timeout truncate passive"))
+    c.push(eval_corpus_entry(72, "SQLite Foreign Key Cascade", "pragma foreign keys on delete parent row"))
+    c.push(eval_corpus_entry(73, "FTS5 Tokenizer Diacritics", "unicode61 remove diacritics prefix index"))
+    c.push(eval_corpus_entry(74, "FTS5 Snippet Highlight", "match offset contextual extract ranking"))
+    c.push(eval_corpus_entry(75, "Inverted Index Postings", "variable byte gap encoding skip list intersection"))
+    c.push(eval_corpus_entry(76, "Query Expansion Synonyms", "stemming acronym mapping domain vocabulary"))
+    c.push(eval_corpus_entry(77, "Negative Query Rejection", "minimum score threshold abstain out of corpus"))
+    c.push(eval_corpus_entry(78, "Mean Reciprocal Rank", "first relevant position ranking quality evaluation"))
+    c.push(eval_corpus_entry(79, "Precision At One Metric", "top ranked document accuracy binary hit"))
+    c.push(eval_corpus_entry(80, "Latency Percentile P95", "sorted microsecond distribution tail regression"))
+    c.push(eval_corpus_entry(81, "Credential Path Classifier", "ssh pem keychain env token sensitive detection"))
+    c.push(eval_corpus_entry(82, "Zero Retention Enforcement", "deny before persist zero sqlite zero jsonl bytes"))
+    c.push(eval_corpus_entry(83, "HMAC Signature Verify", "constant time digest compare replay nonce"))
+    c.push(eval_corpus_entry(84, "TLS Certificate Pinning", "audit root store host verification handshake"))
+    c.push(eval_corpus_entry(85, "Zip Bomb Guard Limits", "max entries total expanded bytes compression ratio"))
+    c.push(eval_corpus_entry(86, "Path Traversal Rejection", "dot dot symlink escape containment canonical"))
+    c.push(eval_corpus_entry(87, "Subprocess Rlimit Bounds", "cpu seconds file descriptor cap clean kill"))
+    c.push(eval_corpus_entry(88, "Nonblocking Pipe Drain", "poll read ring buffer avoid deadlock stderr"))
+    c.push(eval_corpus_entry(89, "Process Group Reaping", "setsid sigterm sigkill zombie prevention waitpid"))
+    c.push(eval_corpus_entry(90, "Sandbox Allowlist Manifest", "declared capability filesystem network denial"))
+    c.push(eval_corpus_entry(91, "Vision Foreground Mask", "instance segmentation cutout alpha matte export"))
+    c.push(eval_corpus_entry(92, "PDF Page Rotation Matrix", "mediabox cropbox transform quadrant alignment"))
+    c.push(eval_corpus_entry(93, "OCR Bounding Box Merge", "line clustering baseline skew correction confidence"))
+    c.push(eval_corpus_entry(94, "Raster Burn Redaction", "flatten vector text glyphs irreversible black fill"))
+    c.push(eval_corpus_entry(95, "EXIF Metadata Stripper", "gps camera serial orientation tag scrub"))
+    c.push(eval_corpus_entry(96, "ICC Profile Conversion", "srgb p3 gamut mapping perceptual intent"))
+    c.push(eval_corpus_entry(97, "Animated GIF Palette Quant", "median cut dithering frame delay optimization"))
+    c.push(eval_corpus_entry(98, "H264 Bitrate Rate Control", "target file size two pass budget keyframe"))
+    c.push(eval_corpus_entry(99, "FLAC Lossless Compression", "linear prediction rice coding integrity md5"))
+    c.push(eval_corpus_entry(100, "CoreAudio Route Monitor", "output device switch sample rate latency"))
+}
+
+priv fn add_corpus_101_to_150(mut c: Vec<MemoryIngestRecord>) {
+    c.push(eval_corpus_entry(101, "Anvil Postgres Coordination", "task lease ownership claim heartbeat atomic"))
+    c.push(eval_corpus_entry(102, "MacBook Neo Thermal Envelope", "passive cooling throttling sustained workload"))
+    c.push(eval_corpus_entry(103, "Dell Execution Node Routing", "ssh key auth headless benchmark remote worker"))
+    c.push(eval_corpus_entry(104, "Tailscale Mesh Networking", "wireguard encrypted private subnet zero trust"))
+    c.push(eval_corpus_entry(105, "Git Worktree Branch Hygiene", "isolated checkout untracked artifacts merge queue"))
+    c.push(eval_corpus_entry(106, "MachO Code Signing Adhoc", "codesign entitlements hardened runtime verify"))
+    c.push(eval_corpus_entry(107, "DMG Disk Image Packaging", "hdiutil compressed read only sha256 manifest"))
+    c.push(eval_corpus_entry(108, "Dylib Dependency Audit", "otool load commands rpath minimal linkage"))
+    c.push(eval_corpus_entry(109, "Rusage Info V4 Footprint", "phys footprint peak memory kernel accounting"))
+    c.push(eval_corpus_entry(110, "Idle Wakeups Per Second", "energy impact dispatch timer suspend coalescing"))
+    c.push(eval_corpus_entry(111, "Blood Ownership Borrow Check", "move semantics mutable borrow linear safety"))
+    c.push(eval_corpus_entry(112, "Blood JSON Derive Codec", "encode decode cursor fallback schema migration"))
+    c.push(eval_corpus_entry(113, "Blood Native Effect System", "needs fs clock stdio capability explicit"))
+    c.push(eval_corpus_entry(114, "Blood Link Time Optimize", "llvm opt z lto full binary size strip"))
+    c.push(eval_corpus_entry(115, "Blood Test Verdict Cache", "no verdict cache release native determinism"))
+    c.push(eval_corpus_entry(116, "VoiceOver Accessibility Label", "ax role description keyboard focus ring"))
+    c.push(eval_corpus_entry(117, "High Contrast Border Token", "wcag aa luminance ratio text legibility"))
+    c.push(eval_corpus_entry(118, "Keyboard Navigation Tab Order", "focus loop escape dismiss return confirm"))
+    c.push(eval_corpus_entry(119, "Dynamic Type Scale Factor", "font metrics truncation ellipsis responsive"))
+    c.push(eval_corpus_entry(120, "Haptic Feedback Actuator", "nshapticfeedbackmanager alignment level change"))
+    c.push(eval_corpus_entry(121, "Markdown AST Parser", "heading fenced code blockquote inline link"))
+    c.push(eval_corpus_entry(122, "YAML Frontmatter Extractor", "key value metadata tags date validation"))
+    c.push(eval_corpus_entry(123, "CSV Dialect Sniffer", "quoted fields delimiter escaping utf8 bom"))
+    c.push(eval_corpus_entry(124, "Archive Tar Gzip Stream", "header checksum sparse file symlink safety"))
+    c.push(eval_corpus_entry(125, "Checksum SHA256 Streaming", "incremental chunk digest constant memory"))
+    c.push(eval_corpus_entry(126, "UUID Version 4 Generator", "random entropy canonical hex hyphen format"))
+    c.push(eval_corpus_entry(127, "ISO8601 Timestamp Parser", "timezone offset utc epoch milliseconds"))
+    c.push(eval_corpus_entry(128, "Semantic Version Comparator", "major minor patch prerelease precedence"))
+    c.push(eval_corpus_entry(129, "MIME Type Magic Sniffer", "png pdf zip macho header byte signature"))
+    c.push(eval_corpus_entry(130, "Diff Longest Common Subseq", "line patch unified context hunk header"))
+    c.push(eval_corpus_entry(131, "Llama GGUF Quant Q4KM", "mixed precision superblock scale perplexity"))
+    c.push(eval_corpus_entry(132, "Speculative Decoding Draft", "acceptance rate tree verification speedup"))
+    c.push(eval_corpus_entry(133, "SparseGPT Weight Pruning", "hessian inverse unstructured sparsity calibration"))
+    c.push(eval_corpus_entry(134, "Token Streaming SSE Parser", "incremental delta buffer cancel abort"))
+    c.push(eval_corpus_entry(135, "Prompt Prefix KV Reuse", "cache hit ratio latency reduction shared"))
+    c.push(eval_corpus_entry(136, "Embedding Cosine Distance", "unit vector normalization dot product angle"))
+    c.push(eval_corpus_entry(137, "Vector Quantization PQ8", "subspace codebook asymmetric distance lookup"))
+    c.push(eval_corpus_entry(138, "HNSW Approximate Nearest", "hierarchical navigable small world graph search"))
+    c.push(eval_corpus_entry(139, "Reciprocal Rank Fusion", "multi retriever merge constant smoothing"))
+    c.push(eval_corpus_entry(140, "Cross Encoder Reranker", "pairwise relevance logit top k rescore"))
+    c.push(eval_corpus_entry(141, "Silicon Lens Telemetry", "cpu gpu memory power rail watts sampling"))
+    c.push(eval_corpus_entry(142, "Network Throughput Delta", "rx tx bytes interface counter interval rate"))
+    c.push(eval_corpus_entry(143, "Disk IO Queue Depth", "nvme read write iops latency histogram"))
+    c.push(eval_corpus_entry(144, "Battery Charge Cycle Health", "iokit power source capacity temperature"))
+    c.push(eval_corpus_entry(145, "Fan RPM Acoustic Curve", "thermal pressure nominal fair serious critical"))
+    c.push(eval_corpus_entry(146, "Forge Studio Preview Diff", "before after thumbnail byte delta metadata"))
+    c.push(eval_corpus_entry(147, "Batch Queue Concurrency", "bounded worker pool cancellation backpressure"))
+    c.push(eval_corpus_entry(148, "Undo Atomic File Restore", "backup staging rename rollback verification"))
+    c.push(eval_corpus_entry(149, "Shortcut Bridge Export", "macos shortcuts intent parameter schema"))
+    c.push(eval_corpus_entry(150, "Offline Intent Planner", "deterministic command parse slot extraction"))
+}
+
+priv fn add_corpus_151_to_200(mut c: Vec<MemoryIngestRecord>) {
+    c.push(eval_corpus_entry(151, "FSEvents Directory Watcher", "coalesced latency recursive ignore patterns"))
+    c.push(eval_corpus_entry(152, "Kqueue Descriptor Monitor", "vnode delete rename write edge trigger"))
+    c.push(eval_corpus_entry(153, "Atomic Temp Rename Pattern", "fsync sibling tmp replace crash safe"))
+    c.push(eval_corpus_entry(154, "Sparse File Hole Detection", "allocated blocks logical size difference"))
+    c.push(eval_corpus_entry(155, "APFS Clonefile Copy On Write", "instant duplicate zero extra blocks"))
+    c.push(eval_corpus_entry(156, "Extended Attributes Cleanup", "listxattr removexattr metadata hygiene"))
+    c.push(eval_corpus_entry(157, "Trash Move Recoverable", "recycle item instead of permanent unlink"))
+    c.push(eval_corpus_entry(158, "Filename Collision Resolver", "numeric suffix preservation extension order"))
+    c.push(eval_corpus_entry(159, "Unicode NFC Normalization", "hfs nfd comparison canonical filenames"))
+    c.push(eval_corpus_entry(160, "Disk Free Space Preflight", "statvfs threshold abort before write"))
+    c.push(eval_corpus_entry(161, "Shader Pipeline Binary Cache", "precompile spirv metal library cold start"))
+    c.push(eval_corpus_entry(162, "Texture Atlas MaxRects Pack", "guillotine split padding bleed prevention"))
+    c.push(eval_corpus_entry(163, "Mipmap Trilinear Filtering", "anisotropic sample aliasing reduction"))
+    c.push(eval_corpus_entry(164, "Mesh QEM Simplification", "quadric error metric edge collapse preserve"))
+    c.push(eval_corpus_entry(165, "Frustum Plane Culling", "bounding sphere signed distance visibility"))
+    c.push(eval_corpus_entry(166, "Quaternion Slerp Blending", "unit norm shortest arc animation smooth"))
+    c.push(eval_corpus_entry(167, "PBR Metallic Roughness", "microfacet ggx fresnel energy conservation"))
+    c.push(eval_corpus_entry(168, "Tone Mapping ACES Filmic", "hdr luminance rolloff highlight desaturation"))
+    c.push(eval_corpus_entry(169, "SDF Text Glyph Rendering", "signed distance crisp scaling kerning"))
+    c.push(eval_corpus_entry(170, "VSync Frame Pacing Queue", "triple buffer tear free presentation latency"))
+    c.push(eval_corpus_entry(171, "Event Sourcing Append Log", "immutable sequence replay state projection"))
+    c.push(eval_corpus_entry(172, "CQRS Read Model Sync", "async projection lag eventual consistency"))
+    c.push(eval_corpus_entry(173, "Idempotency Key Ledger", "deduplicate retry safe external mutation"))
+    c.push(eval_corpus_entry(174, "Exponential Backoff Jitter", "retry storm avoidance bounded delay"))
+    c.push(eval_corpus_entry(175, "Circuit Breaker Half Open", "failure threshold probe recovery state"))
+    c.push(eval_corpus_entry(176, "Token Bucket Rate Limiter", "burst capacity refill interval throttling"))
+    c.push(eval_corpus_entry(177, "Dead Letter Queue Inspect", "poison pill quarantine manual replay"))
+    c.push(eval_corpus_entry(178, "Distributed Lock Fencing", "monotonic epoch stale holder rejection"))
+    c.push(eval_corpus_entry(179, "Write Ahead Log Checksum", "crc32 record frame torn write detect"))
+    c.push(eval_corpus_entry(180, "Snapshot Compaction Merge", "segment tombstone purge reclaim space"))
+    c.push(eval_corpus_entry(181, "Audio Resampler Sinc Filter", "sample rate conversion aliasing suppress"))
+    c.push(eval_corpus_entry(182, "LUFS Loudness Normalization", "integrated target true peak limiter"))
+    c.push(eval_corpus_entry(183, "Voice Activity Detection", "energy zero crossing silence trimming"))
+    c.push(eval_corpus_entry(184, "FFT Spectrogram Windowing", "hann window overlap phase magnitude"))
+    c.push(eval_corpus_entry(185, "MIDI Event Timestamp Sync", "clock drift compensation note velocity"))
+    c.push(eval_corpus_entry(186, "Subtitle SRT Timecode Shift", "utf8 cue alignment framerate scale"))
+    c.push(eval_corpus_entry(187, "Thumbnail Contact Sheet", "grid tiling interval frame extraction"))
+    c.push(eval_corpus_entry(188, "Keyframe Scene Cut Detect", "histogram delta shot boundary split"))
+    c.push(eval_corpus_entry(189, "HEIC Image Decode Pipeline", "hardware container alpha depth map"))
+    c.push(eval_corpus_entry(190, "WebP Lossy Quality Tune", "alpha channel file size tradeoff"))
+    c.push(eval_corpus_entry(191, "CI Matrix Runner Sharding", "parallel test split caching artifact"))
+    c.push(eval_corpus_entry(192, "Flaky Test Quarantine Rule", "retry tracking deterministic root cause"))
+    c.push(eval_corpus_entry(193, "Coverage Diff Gate Policy", "changed lines branch threshold enforce"))
+    c.push(eval_corpus_entry(194, "Dependency Lockfile Audit", "hash pinning supply chain integrity"))
+    c.push(eval_corpus_entry(195, "Release Tag Changelog Gen", "conventional commits notes verification"))
+    c.push(eval_corpus_entry(196, "Canary Rollout Metrics", "error budget latency alert rollback"))
+    c.push(eval_corpus_entry(197, "Chaos Fault Injection Test", "disk full timeout kill recovery check"))
+    c.push(eval_corpus_entry(198, "Contract Schema Evolution", "additive optional fields backwards compat"))
+    c.push(eval_corpus_entry(199, "Observability Trace Span", "correlation id duration parent context"))
+    c.push(eval_corpus_entry(200, "Structured Log Redaction", "mask secret fields json line output"))
+}
+
+priv fn add_corpus_201_to_250(mut c: Vec<MemoryIngestRecord>) {
+    c.push(eval_corpus_entry(201, "Continuum Snapshot Schema V2", "displays apps files shelf collections note"))
+    c.push(eval_corpus_entry(202, "Display Disconnect Remapping", "proportional bounds clamp target primary uuid"))
+    c.push(eval_corpus_entry(203, "Missing App Visibility Card", "preserve bundle id user recovery prompt"))
+    c.push(eval_corpus_entry(204, "Stale File Link Detection", "exists check moved path hint display"))
+    c.push(eval_corpus_entry(205, "Echo Action Receipt Log", "non keystroke metadata privacy gated"))
+    c.push(eval_corpus_entry(206, "Echo Draft Review Gate", "approved false requires recheck replay block"))
+    c.push(eval_corpus_entry(207, "Echo Source Revocation Flow", "purge receipts invalidate dependent drafts"))
+    c.push(eval_corpus_entry(208, "Clipboard Pin Retention Cap", "evict unpinned oldest keep pinned items"))
+    c.push(eval_corpus_entry(209, "ANSI Escape CSI Stripping", "terminal color codes clean plain text"))
+    c.push(eval_corpus_entry(210, "Tracking Query Param Removal", "utm fbclid gclid fragment preservation"))
+    c.push(eval_corpus_entry(211, "Memory Opt In Source Registry", "explicit allowlist deny unlisted ingest"))
+    c.push(eval_corpus_entry(212, "Memory Backing JSONL Log", "durable rebuild source privacy filtered"))
+    c.push(eval_corpus_entry(213, "Memory Object Revoke Trigger", "delete doc row cascade fts5 entry"))
+    c.push(eval_corpus_entry(214, "Corrupt SQLite Safe Rename", "backup suffix timestamp fresh recovery"))
+    c.push(eval_corpus_entry(215, "L0 MRU Ring Cache Eviction", "bounded 64 entries promote on read"))
+    c.push(eval_corpus_entry(216, "L1 BM25 Term Weighting", "title boost double frequency body single"))
+    c.push(eval_corpus_entry(217, "Hybrid Char Ngram Cosine", "hashed 64 dim vector lexical fallback"))
+    c.push(eval_corpus_entry(218, "Default Mode Tie Breaker", "lexical wins on tie or regression"))
+    c.push(eval_corpus_entry(219, "Settings JSON Direct IO", "in process load save zero subprocess fork"))
+    c.push(eval_corpus_entry(220, "Idle Guard Timer Suspend", "event driven arm activity forever idle"))
+    c.push(eval_corpus_entry(221, "Controlled Watch Dir Env", "override downloads quiet idle benchmark"))
+    c.push(eval_corpus_entry(222, "Simultaneous Peak Footprint", "parent plus active children five ms poll"))
+    c.push(eval_corpus_entry(223, "Phase Timing Breakdown", "spawn init compute separate measurements"))
+    c.push(eval_corpus_entry(224, "Matched Four Arm Workload", "same png pdf fixtures identical quality"))
+    c.push(eval_corpus_entry(225, "DisplayLink Actual Refresh", "120 hz promotion frame pacing probe"))
+    c.push(eval_corpus_entry(226, "Memory Pressure Red Gate", "sustained pressure metric ignore swap percent"))
+    c.push(eval_corpus_entry(227, "Unified Memory Zero Copy", "shared buffer cpu gpu ane transfer"))
+    c.push(eval_corpus_entry(228, "ANE Compiler Placement Map", "supported ops fallback cpu metal cost"))
+    c.push(eval_corpus_entry(229, "Quantization Perplexity Check", "baseline drift delta acceptance threshold"))
+    c.push(eval_corpus_entry(230, "Model Header Bounded Read", "nonblocking fd sample 512 kib cap"))
+    c.push(eval_corpus_entry(231, "SafeTensors Offset Validation", "overflow bounds dtype shape sanity check"))
+    c.push(eval_corpus_entry(232, "CoreML Metadata Schema", "input output tensor names compute units"))
+    c.push(eval_corpus_entry(233, "Extension Crash Isolation", "restart backoff disabled after max fails"))
+    c.push(eval_corpus_entry(234, "JSON Stdio RPC Framing", "length line delimited timeout cancel"))
+    c.push(eval_corpus_entry(235, "Permission Recheck On Replay", "revoke capability blocks approved workflow"))
+    c.push(eval_corpus_entry(236, "Shelf Quarantine Cleanup", "older than epoch purge keep pinned"))
+    c.push(eval_corpus_entry(237, "Screen Capture Auto Filter", "filename timestamp regex detection rule"))
+    c.push(eval_corpus_entry(238, "AirDrop Origin Attribution", "extended attribute sender timestamp parse"))
+    c.push(eval_corpus_entry(239, "Workspace Profile Restore", "column pane weights launch missing apps"))
+    c.push(eval_corpus_entry(240, "Golden Ratio Stage Layout", "primary focus 618 secondary 382 split"))
+    c.push(eval_corpus_entry(241, "Edge Snap Magnetic Anchor", "hysteresis deadband prevent flicker"))
+    c.push(eval_corpus_entry(242, "Menu Bar Folded Drawer", "compact icon collapse expand toggle"))
+    c.push(eval_corpus_entry(243, "Double Tap Modifier Timing", "debounce release window false trigger"))
+    c.push(eval_corpus_entry(244, "Refractive Glass Blur Radius", "backdrop saturation tint opacity balance"))
+    c.push(eval_corpus_entry(245, "Nocturne Dark Surface Token", "low glare cyan border contrast tuned"))
+    c.push(eval_corpus_entry(246, "Daylight Opaque Fallback", "reduce transparency solid accessible fill"))
+    c.push(eval_corpus_entry(247, "PDF OCR Verification Pass", "post burn rescan confirm zero pii leak"))
+    c.push(eval_corpus_entry(248, "Descriptor Masquerade Guard", "reject stub ok true unknown exits nonzero"))
+    c.push(eval_corpus_entry(249, "Receipt Integrity Manifest", "commit sha binary digest timestamp bound"))
+    c.push(eval_corpus_entry(250, "Operational Closure Gate", "end to end persistence restart proof"))
+}
+
+pub fn eval_frozen_corpus() -> Vec<MemoryIngestRecord> {
+    let c: Vec<MemoryIngestRecord> = []
+    add_corpus_1_to_50(mut c)
+    add_corpus_51_to_100(mut c)
+    add_corpus_101_to_150(mut c)
+    add_corpus_151_to_200(mut c)
+    add_corpus_201_to_250(mut c)
+    c
+}
+
+priv fn eval_q1(query: str, rel_id: u64) -> EvalQueryCase {
+    let rel: Vec<u64> = []
+    rel.push(rel_id)
+    EvalQueryCase { query: query.clone(), relevant_ids: move rel }
+}
+
+priv fn eval_q2(query: str, a: u64, b: u64) -> EvalQueryCase {
+    let rel: Vec<u64> = []
+    rel.push(a)
+    rel.push(b)
+    EvalQueryCase { query: query.clone(), relevant_ids: move rel }
+}
+
+priv fn eval_q_neg(query: str) -> EvalQueryCase {
+    let rel: Vec<u64> = []
+    EvalQueryCase { query: query.clone(), relevant_ids: move rel }
+}
+
+priv fn add_answerable_queries(mut qs: Vec<EvalQueryCase>) {
+    qs.push(eval_q1("coreml neural quantization", 1))
+    qs.push(eval_q1("metal ray tracing buffer", 2))
+    qs.push(eval_q1("nsglasseffectview frosted nocturne", 3))
+    qs.push(eval_q1("golden focus split columns", 4))
+    qs.push(eval_q1("double tap modifier guard", 5))
+    qs.push(eval_q1("sensitive excluded zero bytes", 6))
+    qs.push(eval_q1("bm25 inverse document frequency", 7))
+    qs.push(eval_q1("fts5 porter unicode61 triggers", 8))
+    qs.push(eval_q2("display uuid disconnect remap", 9, 202))
+    qs.push(eval_q1("repeated action subsequence draft", 10))
+    qs.push(eval_q2("strip utm fbclid ansi", 11, 210))
+    qs.push(eval_q2("pdf pii redaction surviving", 12, 247))
+    qs.push(eval_q1("aes vault password fd", 13))
+    qs.push(eval_q1("gguf tensor metadata footprint", 14))
+    qs.push(eval_q1("safetensors dtype bf16 f16", 15))
+    qs.push(eval_q1("mlpackage mlmodelc manifest", 16))
+    qs.push(eval_q2("dispatch io stdout stderr flood", 17, 88))
+    qs.push(eval_q2("phys footprint dylib ready marker", 18, 109))
+    qs.push(eval_q1("critically damped oscillator overshoot", 21))
+    qs.push(eval_q1("reduce transparency increase contrast", 22))
+    qs.push(eval_q2("quarantine airdrop epoch", 24, 238))
+    qs.push(eval_q1("schmitt snap hysteresis jitter", 28))
+    qs.push(eval_q1("macho sha256 identical reproducible", 31))
+    qs.push(eval_q2("corrupt index checksum rebuild", 45, 214))
+    qs.push(eval_q1("ane network ssd write reduction", 50))
+    qs.push(eval_q1("swiftmil transpose elimination fusion", 52))
+    qs.push(eval_q1("kv cache paged blocks eviction", 53))
+    qs.push(eval_q1("radiance cascade global illumination", 60))
+    qs.push(eval_q1("smappservice login item unregister", 69))
+    qs.push(eval_q1("sqlite wal checkpoint busy timeout", 71))
+    qs.push(eval_q1("mean reciprocal rank evaluation", 78))
+    qs.push(eval_q1("zip bomb compression ratio limits", 85))
+    qs.push(eval_q1("vision foreground instance segmentation", 91))
+    qs.push(eval_q1("flac linear prediction rice coding", 99))
+    qs.push(eval_q1("tailscale wireguard private subnet", 104))
+    qs.push(eval_q1("idle wakeups dispatch timer suspend", 110))
+    qs.push(eval_q1("speculative decoding draft acceptance", 132))
+    qs.push(eval_q1("hnsw navigable small world search", 138))
+    qs.push(eval_q1("silicon lens power rail watts", 141))
+    qs.push(eval_q1("apfs clonefile copy on write", 155))
+    qs.push(eval_q1("aces filmic highlight desaturation", 168))
+    qs.push(eval_q1("circuit breaker half open probe", 175))
+    qs.push(eval_q1("lufs loudness true peak limiter", 182))
+    qs.push(eval_q1("continuum snapshot schema v2 shelf", 201))
+    qs.push(eval_q1("descriptor masquerade unknown nonzero", 248))
+}
+
+priv fn add_negative_queries(mut qs: Vec<EvalQueryCase>) {
+    qs.push(eval_q_neg("sourdough bread fermentation starter recipe"))
+    qs.push(eval_q_neg("medieval feudalism castle siege tactics"))
+    qs.push(eval_q_neg("tropical orchid greenhouse humidity watering"))
+    qs.push(eval_q_neg("exoplanet spectroscopic transit astronomy"))
+    qs.push(eval_q_neg("celestial sextant ocean sailing navigation"))
+    qs.push(eval_q_neg("baroque harpsichord counterpoint fugue"))
+    qs.push(eval_q_neg("ceramic kiln porcelain glaze firing"))
+    qs.push(eval_q_neg("saffron risotto parmesan culinary broth"))
+    qs.push(eval_q_neg("volcanic basalt tectonic plate subduction"))
+    qs.push(eval_q_neg("botanical bonsai juniper pruning wire"))
+    qs.push(eval_q_neg("olympic marathon pacing carbohydrate loading"))
+    qs.push(eval_q_neg("watercolor pigment granulation coldpress"))
+    qs.push(eval_q_neg("beekeeping apiary honeycomb queen larva"))
+    qs.push(eval_q_neg("origami crane crease folding geometry"))
+    qs.push(eval_q_neg("archeology hieroglyphic papyrus excavation"))
+}
+
+pub fn eval_frozen_queries() -> Vec<EvalQueryCase> {
+    let qs: Vec<EvalQueryCase> = []
+    add_answerable_queries(mut qs)
+    add_negative_queries(mut qs)
+    qs
+}
+
+pub fn eval_p95_us_pub(mut latencies: Vec<u64>) -> u64 {
+    if (latencies.len() == 0) {
+        return 0
+    }
+    latencies.sort_by({ a, b =>
+        if (a < b) { .Less } else if (a > b) { .Greater } else { .Equal }
+    })
+    let idx = (latencies.len() * 95u64) / 100u64
+    if (idx >= latencies.len()) {
+        latencies[latencies.len() - 1]
+    } else {
+        latencies[idx]
+    }
+}
+
+pub fn eval_lexical_bytes_pub(idx: MemoryIndex) -> u64 {
+    let bytes: u64 = 0
+    for i in 0u64..idx.l1.docs.len() {
+        bytes += 64 + idx.l1.docs[i].title.len() + idx.l1.docs[i].source_id.len()
+        for j in 0u64..idx.l1.docs[i].terms.len() {
+            bytes += 16 + idx.l1.docs[i].terms[j].term.len()
+        }
+    }
+    bytes
+}
+
+pub fn eval_rank_lexical_filtered(
+    idx: MemoryIndex,
+    query: str,
+    now_ms: u64,
+    limit: u64
+) -> Vec<u64> {
+    let hits = memory_search_bm25(idx, query, now_ms, limit)
+    let out: Vec<u64> = []
+    for i in 0u64..hits.len() {
+        if (hits[i].score >= EVAL_BM25_MIN_SCORE) {
+            out.push(hits[i].object_ref.id)
+        }
+    }
+    out
+}
+
+pub fn eval_rank_hybrid_pub(
+    idx: MemoryIndex,
+    doc_vecs: [Vec<f64>],
+    query: str,
+    now_ms: u64,
+    limit: u64
+) -> Vec<u64> {
+    let lex_hits = memory_search_bm25(idx, query, now_ms, idx.l1.docs.len())
+    let max_lex: f64 = 1.0
+    let has_strong_lex = false
+    if (lex_hits.len() > 0 && lex_hits[0].score > 0.0) {
+        max_lex = lex_hits[0].score
+        has_strong_lex = lex_hits[0].score >= EVAL_BM25_MIN_SCORE
+    }
+    let qvec = eval_char_ngram_vec(query)
+    let scored: Vec<(f64, u64)> = []
+    for i in 0u64..idx.l1.docs.len() {
+        let id = idx.l1.docs[i].object_ref.id
+        let bm_raw: f64 = 0.0
+        for h in 0u64..lex_hits.len() {
+            if (lex_hits[h].object_ref.id == id) {
+                bm_raw = lex_hits[h].score
+                break
+            }
+        }
+        let bm_norm = if (has_strong_lex) { bm_raw / max_lex } else { 0.0 }
+        let cos = std.f64.max(0.0, eval_cosine_sim(qvec.view_of(), doc_vecs[i].view_of()))
+        let combined = 0.65 * bm_norm + 0.35 * cos
+        if (combined >= EVAL_HYBRID_MIN_SCORE) {
+            scored.push((combined, id))
+        }
+    }
+    scored.sort_by({ a, b =>
+        if (a.0 > b.0) { .Less } else if (a.0 < b.0) { .Greater } else if (a.1 < b.1) { .Less } else if (a.1 > b.1) { .Greater } else { .Equal }
+    })
+    let out: Vec<u64> = []
+    let k = std.num.min(limit, scored.len())
+    for i in 0u64..k {
+        out.push(scored[i].1)
+    }
+    out
+}
+
+pub struct EvalAccum {
+    pub doc_count: u64
+    pub query_count: u64
+    pub answerable_count: u64
+    pub negative_count: u64
+    pub hits_at_5: u64
+    pub hits_at_1: u64
+    pub mrr_sum_bps: u64
+    pub top5_rel_total: u64
+    pub top5_ret_total: u64
+    pub false_hits_total: u64
+    pub neg_false_alarms: u64
+    pub latencies: Vec<u64>
+    pub index_bytes: u64
+}
+
+pub fn eval_accum_new(doc_count: u64, index_bytes: u64) -> EvalAccum {
+    let lat: Vec<u64> = []
+    EvalAccum {
+        doc_count: doc_count
+        query_count: 0
+        answerable_count: 0
+        negative_count: 0
+        hits_at_5: 0
+        hits_at_1: 0
+        mrr_sum_bps: 0
+        top5_rel_total: 0
+        top5_ret_total: 0
+        false_hits_total: 0
+        neg_false_alarms: 0
+        latencies: move lat
+        index_bytes: index_bytes
+    }
+}
+
+pub fn eval_accum_record(mut acc: EvalAccum, top: [u64], rel: [u64], dt_us: u64) {
+    acc.query_count += 1
+    acc.latencies.push(dt_us)
+    if (rel.len == 0) {
+        acc.negative_count += 1
+        if (top.len > 0) {
+            acc.neg_false_alarms += 1
+            acc.false_hits_total += top.len
+            acc.top5_ret_total += top.len
+        }
+        return
+    }
+    acc.answerable_count += 1
+    let first_rank: u64 = 0
+    for i in 0u64..top.len {
+        acc.top5_ret_total += 1
+        if (eval_id_in(top[i], rel)) {
+            acc.top5_rel_total += 1
+            if (first_rank == 0) {
+                first_rank = i + 1
+            }
+        } else {
+            acc.false_hits_total += 1
+        }
+    }
+    if (first_rank > 0) {
+        acc.hits_at_5 += 1
+        acc.mrr_sum_bps += 10000u64 / first_rank
+        if (first_rank == 1) {
+            acc.hits_at_1 += 1
+        }
+    }
+}
+
+pub fn eval_accum_finalize(mut acc: EvalAccum) -> EvalMetricsV2 {
+    let ans = if (acc.answerable_count > 0) { acc.answerable_count } else { 1 }
+    let neg = if (acc.negative_count > 0) { acc.negative_count } else { 1 }
+    let lat = acc.latencies
+    let empty_lat: Vec<u64> = []
+    acc.latencies = move empty_lat
+    EvalMetricsV2 {
+        doc_count: acc.doc_count
+        query_count: acc.query_count
+        answerable_count: acc.answerable_count
+        negative_count: acc.negative_count
+        recall_at_5_bps: (acc.hits_at_5 * 10000u64) / ans
+        precision_at_1_bps: (acc.hits_at_1 * 10000u64) / ans
+        mrr_bps: acc.mrr_sum_bps / ans
+        top5_precision_bps: if (acc.top5_ret_total > 0) { (acc.top5_rel_total * 10000u64) / acc.top5_ret_total } else { 0 }
+        negative_false_alarm_bps: (acc.neg_false_alarms * 10000u64) / neg
+        p95_latency_us: eval_p95_us_pub(mut lat)
+        index_bytes: acc.index_bytes
+    }
+}
+
+pub fn eval_select_default_mode(lexical: EvalMetrics, hybrid: EvalMetrics) -> str {
+    // Keep lexical as default on tie or regression.
+    if (hybrid.recall_at_5_bps > lexical.recall_at_5_bps && hybrid.false_hit_bps <= lexical.false_hit_bps) {
+        "hybrid"
+    } else {
+        "lexical"
+    }
+}
+
+pub fn eval_select_default_v2(lexical: EvalMetricsV2, hybrid: EvalMetricsV2) -> str {
+    if (hybrid.recall_at_5_bps > lexical.recall_at_5_bps
+        && hybrid.negative_false_alarm_bps <= lexical.negative_false_alarm_bps
+        && hybrid.mrr_bps >= lexical.mrr_bps) {
+        "hybrid"
+    } else {
+        "lexical"
+    }
+}
+
+pub fn eval_run_retrieval_comparison_v2() -> EvalComparisonV2 needs { std.sys.Clock } {
+    let corpus = eval_frozen_corpus()
+    let queries = eval_frozen_queries()
+    let idx = memory_index_new()
+    let doc_vecs: Vec<Vec<f64>> = []
+    for i in 0u64..corpus.len() {
+        let _ = memory_index_ingest(mut idx, corpus[i], 5000)
+        doc_vecs.push(eval_char_ngram_vec("${corpus[i].title} ${corpus[i].body}"))
+    }
+    let lex_bytes = eval_lexical_bytes_pub(idx)
+    let vec_bytes = corpus.len() * EVAL_VEC_DIMS * 8u64
+    let lex_acc = eval_accum_new(corpus.len(), lex_bytes)
+    let hyb_acc = eval_accum_new(corpus.len(), lex_bytes + vec_bytes)
+
+    for q in 0u64..queries.len() {
+        let qc = queries[q]
+        let t0 = std.sys.Clock.now()
+        let lids = eval_rank_lexical_filtered(idx, qc.query, 6000, 5)
+        let t1 = std.sys.Clock.now()
+        let lex_dt = if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 }
+        eval_accum_record(mut lex_acc, lids.view_of(), qc.relevant_ids.view_of(), lex_dt)
+
+        let t2 = std.sys.Clock.now()
+        let hids = eval_rank_hybrid_pub(idx, doc_vecs.view_of(), qc.query, 6000, 5)
+        let t3 = std.sys.Clock.now()
+        let hyb_dt = if (t3 >= t2) { (t3 - t2) / 1000u64 } else { 0u64 }
+        eval_accum_record(mut hyb_acc, hids.view_of(), qc.relevant_ids.view_of(), hyb_dt)
+    }
+
+    let lex_m = eval_accum_finalize(mut lex_acc)
+    let hyb_m = eval_accum_finalize(mut hyb_acc)
+    EvalComparisonV2 {
+        lexical: lex_m
+        hybrid: hyb_m
+        selected_default: eval_select_default_v2(lex_m, hyb_m)
+    }
+}
+
+pub fn eval_run_retrieval_comparison() -> EvalComparison needs { std.sys.Clock } {
+    let v2 = eval_run_retrieval_comparison_v2()
+    let lex_m = EvalMetrics {
+        doc_count: v2.lexical.doc_count
+        query_count: v2.lexical.query_count
+        recall_at_5_bps: v2.lexical.recall_at_5_bps
+        false_hit_bps: if (v2.lexical.top5_precision_bps <= 10000u64) { 10000u64 - v2.lexical.top5_precision_bps } else { 0 }
+        p95_latency_us: v2.lexical.p95_latency_us
+        index_bytes: v2.lexical.index_bytes
+    }
+    let hyb_m = EvalMetrics {
+        doc_count: v2.hybrid.doc_count
+        query_count: v2.hybrid.query_count
+        recall_at_5_bps: v2.hybrid.recall_at_5_bps
+        false_hit_bps: if (v2.hybrid.top5_precision_bps <= 10000u64) { 10000u64 - v2.hybrid.top5_precision_bps } else { 0 }
+        p95_latency_us: v2.hybrid.p95_latency_us
+        index_bytes: v2.hybrid.index_bytes
+    }
+    EvalComparison {
+        lexical: lex_m
+        hybrid: hyb_m
+        selected_default: v2.selected_default.clone()
+    }
+}
