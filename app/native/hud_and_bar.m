@@ -929,10 +929,58 @@ static const CGFloat kHUDHeight = 428.0;
     });
 }
 
+- (void)handleFinderIntentNotification:(NSNotification *)note {
+    NSDictionary *info = note.userInfo;
+    NSString *path = [info[@"path"] isKindOfClass:[NSString class]] ? info[@"path"] : nil;
+    if (path.length > 0) {
+        SpecularDispatchFileWorker(path);
+    }
+}
+
+- (void)stripMetadataService:(NSPasteboard *)pboard userData:(NSString *)userData error:(NSString **)error {
+    (void)userData; (void)error;
+    NSArray<NSURL *> *urls = [pboard readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    for (NSURL *u in urls) {
+        BOOL ok = NO;
+        SpecularMediaDispatchWorkerJSON(@"strip-exif", [NSString stringWithFormat:@"{\"input\":\"%@\",\"output\":\"%@.clean.%@\"}", SpecularEscapeJson(u.path), SpecularEscapeJson(u.path.stringByDeletingPathExtension), SpecularEscapeJson(u.pathExtension ?: @"png")], &ok);
+    }
+}
+
+- (void)ocrExtractService:(NSPasteboard *)pboard userData:(NSString *)userData error:(NSString **)error {
+    (void)userData; (void)error;
+    NSArray<NSURL *> *urls = [pboard readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (urls.firstObject.path.length > 0) {
+        SpecularWorkerPoolRunJSON(@"ocr", urls.firstObject.path, @"", @"", NULL);
+    }
+}
+
+- (void)redactPDFService:(NSPasteboard *)pboard userData:(NSString *)userData error:(NSString **)error {
+    (void)userData; (void)error;
+    NSArray<NSURL *> *urls = [pboard readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (urls.firstObject.path.length > 0) {
+        NSString *outPath = [NSString stringWithFormat:@"%@.redacted.pdf", urls.firstObject.path.stringByDeletingPathExtension];
+        SpecularDocsRedactSelectiveJSON(urls.firstObject.path, outPath, nil, nil);
+    }
+}
+
+- (void)sendToShelfService:(NSPasteboard *)pboard userData:(NSString *)userData error:(NSString **)error {
+    (void)userData; (void)error;
+    NSArray<NSURL *> *urls = [pboard readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (urls.firstObject.path.length > 0) {
+        SpecularDispatchFileWorker(urls.firstObject.path);
+    }
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     memset(_tapRaw, 0, sizeof(_tapRaw));
     [self loadPrefsFromState];
+    [NSApp setServicesProvider:self];
+    [[NSDistributedNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(handleFinderIntentNotification:)
+               name:@"com.specular.app.intent"
+             object:nil];
 
     atomic_store(&_guardTimerArmed, 0U);
     _guardTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));

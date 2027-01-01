@@ -1040,7 +1040,7 @@ BOOL SpecularRenderForgeStudioInteractivePNG(NSString *outPath) {
         [view configureDefaultScreenshotPreset];
         view.splitRatio = 0.52;
         view.loupeEnabled = YES;
-        view.loupePoint = NSMakePoint(0.56, 0.34);
+        view.loupePoint = NSMakePoint(0.58, 0.25);
         view.loupeZoom = 2.5;
         return [view renderPNGToPath:outPath];
     }

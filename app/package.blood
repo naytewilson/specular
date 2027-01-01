@@ -32,6 +32,8 @@ Package {
                 "native/forge_docs_native.m"
                 "native/forge_studio.m"
                 "native/local_intelligence.m"
+                "native/worker_pool.m"
+                "native/fs_watcher.m"
             ]
             c_flags: ["-fobjc-arc"]
             frameworks: [
@@ -49,6 +51,7 @@ Package {
                 "PDFKit"
                 "Vision"
                 "CoreML"
+                "CoreServices"
             ]
         }
     }

@@ -31,6 +31,9 @@
 #import "forge_media.h"
 #import "forge_docs_native.h"
 #import "forge_studio.h"
+#import "worker_pool.h"
+#import "local_intelligence.h"
+#import "fs_watcher.h"
 
 // ============================================================================
 // Blood 0.0.28 C-ABI Exports (@export in app/callbacks.blood)

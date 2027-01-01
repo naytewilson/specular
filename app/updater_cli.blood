@@ -31,7 +31,7 @@ priv const SDELTA_MAX_DECOMPRESSED: u64 = 536870912
 
 // Release signing public key placeholder; replace with the real release Ed25519
 // public key hex at release time. Private keys live strictly outside git (0600).
-pub const SPECULAR_RELEASE_ED25519_PUB_HEX: str = "0000000000000000000000000000000000000000000000000000000000000000"
+pub const SPECULAR_RELEASE_ED25519_PUB_HEX: str = "bbd6bd2b7e6c8d7a2b7d146c639a539d05ed1b50c4b58be52694537362abf176"
 
 @derive(Copy)
 pub enum UpdaterError {
@@ -651,7 +651,7 @@ priv fn upd_cmd_appcast(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, cryp
 
 pub fn dispatch_updater_cli(av: [str], _data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, crypto.Crypto, NativeHost } {
     if (av.len < 2) {
-        println_out("{\"ok\":false,\"error\":\"missing_updater_subcommand\"}")
+        println_out("{\"ok\":false,\"executed\":false,\"error\":\"missing_updater_subcommand\"}")
         return 2
     }
     let sub = av[1]
@@ -671,10 +671,10 @@ pub fn dispatch_updater_cli(av: [str], _data_dir: str) -> u8 needs { std.sys.Fs,
         return upd_cmd_appcast(av)
     }
     if (sub == "status") {
-        println_out("{\"ok\":true,\"op\":\"updater\",\"sub\":\"status\",\"format\":\"SPDLTA01\",\"crypto\":\"crypto.awslc+ed25519\",\"compression\":\"zstd\",\"block_size\":$SDELTA_BLOCK_SIZE,\"release_pub_hex\":\"$SPECULAR_RELEASE_ED25519_PUB_HEX\"}")
+        println_out("{\"ok\":true,\"executed\":true,\"op\":\"updater\",\"sub\":\"status\",\"format\":\"SPDLTA01\",\"crypto\":\"crypto.awslc+ed25519\",\"compression\":\"zstd\",\"block_size\":$SDELTA_BLOCK_SIZE,\"release_pub_hex\":\"$SPECULAR_RELEASE_ED25519_PUB_HEX\"}")
         return 0
     }
-    println_out("{\"ok\":false,\"error\":\"unknown_updater_subcommand:$sub\"}")
+    println_out("{\"ok\":false,\"executed\":false,\"error\":\"unknown_updater_subcommand:$sub\"}")
     1
 }
 

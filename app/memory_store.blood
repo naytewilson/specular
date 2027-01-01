@@ -1376,7 +1376,7 @@ pub fn run_live_retrieval_eval(data_dir: str) -> str needs { std.sys.Clock, std.
         lexical: cmp.lexical
         hybrid: cmp.hybrid
         sqlite_fts5: fts_m
-        selected_default: specular_core.PRIMARY_MEMORY_RANKER
+        selected_default: specular_core.eval_select_primary_ranker(fts_m, cmp.lexical, cmp.hybrid)
     }
     std.json.encode(report)
 }

@@ -756,7 +756,11 @@ pub fn dispatch_sync_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std
 }
 
 pub fn sync_self_test_json(_scratch_dir: str) -> (bool, str) needs { crypto.Crypto } {
-    let key32: [u8; 32] = [0x55u8; 32]
+    let salt16: [u8; 16] = [0x22u8; 16]
+    let pw = std.bytes.of_str("specular-self-test-passphrase")
+    let key32 = derive_sync_key_argon2(pw.view_of(), salt16) catch {
+        e => return (false, "{\"ok\":false,\"stage\":\"sync_argon2\",\"error\":\"${e.label()}\"}")
+    }
     let nonce12: [u8; 12] = [0x11u8; 12]
     let snaps: Vec<specular_core.ContinuumSnapshot> = []
     let v1s: Vec<specular_core.ContinuumSnapshotV1> = []

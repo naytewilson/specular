@@ -416,7 +416,7 @@ priv fn verify_json_stores(dir: str) -> bool needs { std.sys.Fs } {
     top.len() >= 1 && top[0] == 1 && uniq == "Artifacts-2"
 }
 
-priv fn execute_self_test(data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
+priv fn execute_self_test(data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, crypto.Crypto, NativeHost } {
     if (!verify_core_bridge_contracts()) {
         println_out("{\"ok\":false,\"stage\":\"bridge_contracts\"}")
         return 1
@@ -429,6 +429,12 @@ priv fn execute_self_test(data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio
         println_out("{\"ok\":false,\"stage\":\"json_stores\"}")
         return 1
     }
+    let upd_res = updater_self_test_json(scratch)
+    let sync_res = sync_self_test_json(scratch)
+    if (!upd_res.0 || !sync_res.0) {
+        println_out("{\"ok\":false,\"stage\":\"crypto_awslc\",\"updater\":${upd_res.1},\"sync\":${sync_res.1}}")
+        return 1
+    }
     let sb = std.bytes.of_str(scratch)
     let out: Vec<u8> = Vec.filled(65536, 0u8)
     let rc = NativeHost.run_self_test(sb.view_of(), mut out.items.slice_mut(0, 65536))
@@ -437,7 +443,89 @@ priv fn execute_self_test(data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio
     if (rc >= 0) { 0 } else { 1 }
 }
 
-priv fn dispatch_core_cli_route(flag: str, av: [str], data_dir: str) -> Option<u8> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, NativeHost } {
+priv fn dispatch_intelligence_cli(av: [str]) -> u8 needs { std.sys.Stdio, NativeHost } {
+    let sub = if (av.len >= 2) { av[1] } else { "status" }
+    if (sub == "status" || sub == "audit") {
+        let res = dispatch_native_worker(WorkerJob { op: "ane-gate", a1: "", a2: "", a3: "" })
+        println_out(res.1)
+        return if (res.0) { 0 } else { 1 }
+    }
+    if (sub == "parity") {
+        let mp = if (av.len >= 3) { av[2].clone() } else { "" }
+        let res = dispatch_native_worker(WorkerJob { op: "ane-parity", a1: mp, a2: "", a3: "" })
+        println_out(res.1)
+        return if (res.0) { 0 } else { 1 }
+    }
+    println_out("{\"ok\":false,\"executed\":false,\"error\":\"unknown_intelligence_subcommand\"}")
+    1
+}
+
+priv fn dispatch_v31_cli_route(
+    flag: str,
+    av: [str],
+    data_dir: str
+) -> Option<u8> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, crypto.Crypto, http.Client, NativeHost } {
+    if (flag == "updater") {
+        return .Some(dispatch_updater_cli(av, data_dir))
+    }
+    if (flag == "sync") {
+        return .Some(dispatch_sync_cli(av, data_dir))
+    }
+    if (flag == "intelligence") {
+        return .Some(dispatch_intelligence_cli(av))
+    }
+    if (flag == "--worker-pool") {
+        let sub = if (av.len >= 2) { av[1] } else { "bench" }
+        if (sub == "bench") {
+            let scratch = std.path.join(data_dir, "pool-bench")
+            let res = dispatch_native_worker(WorkerJob { op: "worker-pool-bench", a1: scratch, a2: "", a3: "" })
+            println_out(res.1)
+            return .Some(if (res.0) { 0 } else { 1 })
+        }
+        println_out("{\"ok\":false,\"executed\":false,\"error\":\"unknown_worker_pool_subcommand\"}")
+        return .Some(1)
+    }
+    if (flag == "intent" && av.len >= 2) {
+        if (av.len >= 3 && av[2] == "--ane") {
+            let res = dispatch_native_worker(WorkerJob { op: "ane-predict", a1: av[1].clone(), a2: "", a3: "" })
+            println_out(res.1)
+            return .Some(if (res.0) { 0 } else { 1 })
+        }
+        let plan = specular_core.parse_offline_intent(av[1])
+        println_out(std.json.encode(plan))
+        return .Some(if (plan.ok) { 0 } else { 1 })
+    }
+    .None
+}
+
+priv fn run_fswatch_if_requested(av: [str], data_dir: str) needs { std.sys.Fs, NativeHost } {
+    if (av.len < 2 || av[1] != "watch-sync") { return }
+    let watch_ms: u64 = 0
+    let i: u64 = 2
+    while (i + 1 < av.len) {
+        if (av[i] == "--watch-for-ms") {
+            watch_ms = parse_u64_default(av[i + 1], 0u64)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if (watch_ms == 0) { return }
+    let reg = load_memory_sources(data_dir)
+    let joined = ""
+    for s_i in 0u64..reg.sources.len() {
+        if (s_i > 0) { joined = "$joined\n" }
+        joined = "$joined${reg.sources[s_i]}"
+    }
+    if (!joined.is_empty()) {
+        let _ = dispatch_native_worker(WorkerJob { op: "fswatch", a1: joined, a2: "$watch_ms", a3: "" })
+    }
+}
+
+priv fn dispatch_core_cli_route(flag: str, av: [str], data_dir: str) -> Option<u8> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, crypto.Crypto, http.Client, NativeHost } {
+    if (dispatch_v31_cli_route(flag, av, data_dir) is .Some(rc)) {
+        return .Some(rc)
+    }
     if (flag == "action") {
         return .Some(dispatch_action_cli(av, data_dir))
     }
@@ -471,12 +559,8 @@ priv fn dispatch_core_cli_route(flag: str, av: [str], data_dir: str) -> Option<u
     if (flag == "echo") {
         return .Some(dispatch_echo_cli(av, data_dir))
     }
-    if (flag == "intent" && av.len >= 2) {
-        let plan = specular_core.parse_offline_intent(av[1])
-        println_out(std.json.encode(plan))
-        return .Some(if (plan.ok) { 0 } else { 1 })
-    }
     if (flag == "memory") {
+        run_fswatch_if_requested(av, data_dir)
         return .Some(dispatch_memory_store_cli(av, data_dir))
     }
     if (flag == "docs") {
@@ -492,7 +576,15 @@ priv fn dispatch_core_cli_route(flag: str, av: [str], data_dir: str) -> Option<u
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, NativeHost } {
+    provide {
+        std.sys.Host,
+        NativeHost,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.Disabled,
+        http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
         let args = std.os.args()
         let av = args.view_of()
         let data_dir = resolve_data_dir()
@@ -506,7 +598,7 @@ pub fn main() -> u8 {
             }
             if (flag == "--help" || flag == "-h") {
                 println_out("Specular ${specular_core.version()} — Native Blood 0.0.29 + macOS 27 Liquid Glass workspace engine")
-                println_out("Usage: Specular [--daemon | --open-hud | --after-workflow | --worker <op> ... | --state <cmd> ... | --self-test | --version | action | ext | shortcut-bridge | pipeline | memory | intent | docs | media | continuum | echo | retrieval-eval | policy | context | journal | automation]")
+                println_out("Usage: Specular [--daemon | --open-hud | --after-workflow | --worker <op> ... | --worker-pool bench | --state <cmd> ... | --self-test | --version | action | ext | shortcut-bridge | pipeline | memory | intent | intelligence | updater | sync | docs | media | continuum | echo | retrieval-eval | policy | context | journal | automation]")
                 return 0
             }
             if (flag == "--worker") {

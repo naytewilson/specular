@@ -2,6 +2,24 @@
 
 All notable changes to **Specular** are documented in this file.
 
+## [3.1.0] - 2027-01-01
+
+### Added & Changed
+- **Blood `0.0.29` & `crypto.awslc`:** Migrated full workspace and lockfile (`bsqlite`, `yaml`, `zip`, `crypto`, `crypto.awslc`, `tls`, `http`).
+- **`S5-01` Signed Delta Updater & Inside-Out Signing:** Added `SPDLTA01` `4 KiB` `zstd` binary delta creator/verifier/patcher signed with AWS-LC Ed25519, Sparkle 2 `appcast.xml`, Hardened Runtime worker entitlements, and `scripts/sign-and-notarize.sh`.
+- **`S5-02` Embedded `NSXPCService` & `4.0 s` Warm Worker Pool:** Added zero-network `Contents/XPCServices/org.macbrains.specular.worker.xpc` with one-shot `4.0 s` idle eviction and memory-pressure eviction (`~9.4×` faster repeat Vision OCR).
+- **`S5-03` Interactive `Forge Studio` & Selective PDF Redaction:** Added draggable DAG nodes, cubic Bézier wires with DFS cycle rejection, clickable PDF redaction span toggles, split-curtain diff slider, `2.5×` circular loupe, and `docs redact-spans` / `docs redact-selective`.
+- **`S5-04` Encrypted `Continuum` & `Echo` Sync:** Added AWS-LC AES-256-GCM + Argon2id `.specsync` envelopes with privacy stripping, tombstone-wins CRDT merge, folder/`--icloud` sync, and `pkg/http` `lan-serve` / `lan-pull`.
+- **`S5-05` Pure-Swift `LUT4` ANE Intent Router:** Added zero-Python `scripts/build-ane-intent-lut4.swift` compiling `~1.52 MiB` `specular-intent-lut4.mlmodelc` (`5/5` non-constant ops preferred on `MLNeuralEngineComputeDevice`, `0` spilled, `97.44%` held-out accuracy, `100%` CPU/ANE parity).
+- **`S5-06` `App Intents`, `NSServices` & `FinderSync` Extension:** Added `SpecularAppIntents.swift`, `NSServices` handlers, embedded `SpecularFinderExtension.appex`, and persistent `intent_ledger.json` idempotency dedup.
+- **`S5-07` Primary `bsqlite` FTS5 Ranker & `FSEvents` Watcher:** Promoted `sqlite_fts5` via `eval_select_primary_ranker` and added zero-polling `FSEventStreamCreate` incremental `memory watch-sync` with `.env`/`.pem`/`0600` secret skipping.
+- **Collateral Closure:** Migrated `local_intelligence.m` off `NSTask` (`0` `NSTask` in `app/`), reduced `bandage complexity` warnings to `0`, added `echo clip-pin` credential guard, and expanded `ActionRegistry` from `47` to `54` actions.
+
+## [3.0.0] - 2026-12-31
+
+### Added & Changed
+- Operational closure (`Q00`–`Q09`): `47/47` executable actions, zero descriptor masquerade, `SpecularSupervisorRun` across all production subprocess callers, `300-DPI` OCR + residual PII verification, persistent `bsqlite` FTS5 memory / `Continuum` / `Echo` / `automation`, event-driven `_guardTimer` (`100×` idle wakeup reduction), and matched 4-arm benchmark (`-20.5%` simultaneous peak vs `swiftui_isolated`).
+
 ## [2.0.0] - 2026-12-31
 
 ### Added & Changed

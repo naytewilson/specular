@@ -280,7 +280,7 @@ test "capillary_physics_incompressible_squash_and_underdamped_ripple" {
 }
 
 test "version_and_smart_clipboard_scrubber" {
-    assert(version() == "3.0.0")
+    assert(version() == "3.1.0")
     assert(modifier_label(MODIFIER_CONTROL) == "control")
     assert(modifier_label(MODIFIER_OPTION) == "option")
     assert(modifier_label(MODIFIER_SHIFT) == "shift")

@@ -5,17 +5,17 @@
 </p>
 
 <p align="center">
-  <strong>Native macOS 27 Liquid Glass workspace, 47-action privacy forge, spatial window manager &amp; AI weights X-ray written in <a href="https://github.com/anomalyco/blood">Blood 0.0.28</a>.</strong><br/>
-  <code>678 KiB</code> native <code>arm64</code> binary · <code>13</code> base system dylibs · <code>21</code> C-ABI callbacks · <code>9.0 MiB</code> cold idle · <code>9.1 MiB</code> steady-state after OCR + Cutout + PDF redaction · <code>120 Hz</code> Rayleigh–Plateau fluid glass · <code>0</code> network sockets
+  <strong>Native macOS 27 Liquid Glass workspace, 54-action privacy forge, spatial window manager, encrypted sync, Ed25519 delta updater &amp; LUT4 ANE intent router written in <a href="https://github.com/anomalyco/blood">Blood 0.0.29</a>.</strong><br/>
+  <code>54/54</code> executable actions · <code>crypto.awslc</code> Ed25519 + AES-256-GCM · embedded <code>NSXPCService</code> warm pool (<code>9.4×</code> OCR) · <code>1.52 MiB</code> pure-Swift <code>LUT4</code> ANE router (<code>5/5</code> ANE ops) · <code>0</code> <code>NSTask</code> · <code>0</code> Python
 </p>
 
 <p align="center">
-  <img src="docs/assets/specular-liquid-motion-demo.gif" alt="Specular 2.0 Live 6-Act 60 fps macOS 27 Liquid Glass Fluid Motion Reel" width="92%" />
+  <img src="docs/assets/specular-liquid-motion-demo.gif" alt="Specular Live 6-Act 60 fps macOS 27 Liquid Glass Fluid Motion Reel" width="92%" />
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0ea5e9.svg" alt="MIT License" /></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Language-Blood_0.0.28-10b981.svg" alt="Blood 0.0.28" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Language-Blood_0.0.29-10b981.svg" alt="Blood 0.0.29" /></a>
   <img src="https://img.shields.io/badge/Platform-macOS_15%2B_%7C_27_Liquid_Glass-3b82f6.svg" alt="macOS 15+ and macOS 27 Liquid Glass" />
   <img src="https://img.shields.io/badge/Arch-Apple_Silicon_arm64-6366f1.svg" alt="Apple Silicon arm64" />
 </p>

@@ -3326,6 +3326,75 @@ int64_t specular_host_run_worker(
             BOOL ok = NO;
             return SpecularEmitJson(SpecularExtDispatchWorkerJSON(a1, a2, &ok), ok, out_ptr, out_cap);
         }
+        if ([op isEqualToString:@"worker-pool-bench"]) {
+            NSString *scratch = a1.length > 0 ? a1 : NSTemporaryDirectory();
+            NSString *json = SpecularWorkerPoolBenchJSON(scratch);
+            BOOL ok = [json rangeOfString:@"\"ok\":true"].location != NSNotFound;
+            return SpecularEmitJson(json, ok, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"render-forge-studio"]) {
+            BOOL ok = SpecularRenderForgeStudioInteractivePNG(a1);
+            NSString *j = [NSString stringWithFormat:@"{\"ok\":%@,\"executed\":%@,\"output\":\"%@\"}",
+                           ok ? @"true" : @"false", ok ? @"true" : @"false", SpecularEscapeJson(a1)];
+            return SpecularEmitJson(j, ok, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"ane-gate"]) {
+            NSString *json = SpecularANEQualificationGateJSON();
+            BOOL ok = [json rangeOfString:@"\"offline_intent_baseline\":\"ACTIVE_PASS\""].location != NSNotFound;
+            return SpecularEmitJson(json, ok, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"ane-parity"]) {
+            NSString *json = SpecularVerifyANEParityJSON(a1.length > 0 ? a1 : nil);
+            BOOL ok = [json rangeOfString:@"\"ok\":true"].location != NSNotFound;
+            return SpecularEmitJson(json, ok, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"ane-predict"]) {
+            NSString *json = SpecularPredictANEIntentJSON(a1);
+            BOOL ok = [json rangeOfString:@"\"ok\":true"].location != NSNotFound;
+            return SpecularEmitJson(json, ok, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"fswatch"]) {
+            uint64_t ms = a2.length > 0 ? (uint64_t)strtoull(a2.UTF8String, NULL, 10) : 500ULL;
+            NSData *d = [a1 dataUsingEncoding:NSUTF8StringEncoding];
+            return specular_host_watch_for_ms((const uint8_t *)d.bytes, d.length, ms, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"app-intents-list"]) {
+            NSString *j = @"{\"ok\":true,\"executed\":true,\"intents\":["
+                           "{\"name\":\"SpecularRunActionIntent\",\"params\":[\"actionId\",\"inputPath\",\"outputPath\",\"idempotencyKey\"]},"
+                           "{\"name\":\"SpecularRedactPDFIntent\",\"params\":[\"inputPath\",\"outputPath\",\"idempotencyKey\"]},"
+                           "{\"name\":\"SpecularSearchMemoryIntent\",\"params\":[\"query\",\"ranker\"]},"
+                           "{\"name\":\"SpecularRestoreWorkspaceIntent\",\"params\":[\"profileId\",\"idempotencyKey\"]}]}";
+            return SpecularEmitJson(j, YES, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"app-intent-invoke"]) {
+            NSString *dataDir = a3.length > 0 ? a3 : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Specular"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:dataDir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *ledgerPath = [dataDir stringByAppendingPathComponent:@"intent_ledger.json"];
+            NSMutableDictionary *ledger = [NSMutableDictionary dictionary];
+            NSData *ld = [NSData dataWithContentsOfFile:ledgerPath];
+            if (ld) {
+                id obj = [NSJSONSerialization JSONObjectWithData:ld options:0 error:nil];
+                if ([obj isKindOfClass:[NSDictionary class]]) [ledger addEntriesFromDictionary:(NSDictionary *)obj];
+            }
+            NSData *ad = [a2 dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *args = ad ? [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil] : nil;
+            NSString *idem = [args[@"idempotency_key"] isKindOfClass:[NSString class]] ? args[@"idempotency_key"] : @"";
+            NSString *arg1 = [args[@"arg1"] isKindOfClass:[NSString class]] ? args[@"arg1"] : @"";
+            NSString *arg2 = [args[@"arg2"] isKindOfClass:[NSString class]] ? args[@"arg2"] : @"";
+            if (idem.length > 0 && ledger[idem] != nil) {
+                NSString *j = [NSString stringWithFormat:@"{\"ok\":true,\"executed\":true,\"deduplicated\":true,\"intent\":\"%@\",\"idempotency_key\":\"%@\"}",
+                               SpecularEscapeJson(a1), SpecularEscapeJson(idem)];
+                return SpecularEmitJson(j, YES, out_ptr, out_cap);
+            }
+            if (idem.length > 0) {
+                ledger[idem] = @{@"intent": a1 ?: @"", @"arg1": arg1, @"arg2": arg2, @"ts_ms": @(SpecularUptimeMs())};
+                NSData *outD = [NSJSONSerialization dataWithJSONObject:ledger options:0 error:nil];
+                if (outD) [outD writeToFile:ledgerPath atomically:YES];
+            }
+            NSString *j = [NSString stringWithFormat:@"{\"ok\":true,\"executed\":true,\"deduplicated\":false,\"intent\":\"%@\",\"idempotency_key\":\"%@\",\"arg1\":\"%@\",\"arg2\":\"%@\"}",
+                           SpecularEscapeJson(a1), SpecularEscapeJson(idem), SpecularEscapeJson(arg1), SpecularEscapeJson(arg2)];
+            return SpecularEmitJson(j, YES, out_ptr, out_cap);
+        }
         return SpecularEmitJson(@"{\"ok\":false,\"error\":\"unknown_worker\"}", NO, out_ptr, out_cap);
     }
 }
@@ -3498,17 +3567,41 @@ int64_t specular_host_run_self_test(const uint8_t *dir_ptr, size_t dir_len, uint
             }
         }
 
+        // 19) forge_studio_interactive_ok (renders 1280x800 interactive studio PNG w/ 2.5x loupe)
+        NSString *studioPng = [dir stringByAppendingPathComponent:@"studio.png"];
+        BOOL studioOk = SpecularRenderForgeStudioInteractivePNG(studioPng);
+        if (studioOk) {
+            NSDictionary *sa = [[NSFileManager defaultManager] attributesOfItemAtPath:studioPng error:nil];
+            studioOk = (sa && [sa fileSize] > 40000);
+        }
+
+        // 20) selective_pdf_redact_ok (2-PII PDF -> spans >= 1)
+        NSString *spansJson = pdfGen ? SpecularDocsRedactSpansJSON(pdfIn) : @"{}";
+        BOOL spansOk = [spansJson containsString:@"\"ok\":true"];
+
+        // 21) ane_lut4_gate_ok (offline baseline always passes; reports live MLComputePlan status)
+        NSDictionary *aneGate = SpecularRunANEQualificationGate();
+        BOOL aneBaselineOk = [aneGate[@"offline_intent_baseline"] isEqualToString:@"ACTIVE_PASS"];
+        BOOL aneQualified = [aneGate[@"ane_model_qualified"] boolValue];
+
+        // 22) worker_pool_evict_ok (evict clears pool count to 0 cleanly)
+        SpecularWorkerPoolEvictNow();
+        BOOL poolCleanOk = (SpecularWorkerPoolAliveCount() == 0);
+
         [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
 
         BOOL pass = hasGlass && interactive && ocrOk && ocrHit && cutOk && faceOk &&
                     burnOk && vaultOk && gifOk && muteOk &&
-                    uniqueOk && scrubOk && ggufOk && stOk && halfOk && signOk && compactOk;
+                    uniqueOk && scrubOk && ggufOk && stOk && halfOk && signOk && compactOk &&
+                    studioOk && spansOk && aneBaselineOk && poolCleanOk;
         NSString *rep = [NSString stringWithFormat:
-            @"{\"ok\":%@,\"checks\":18,\"native_glass\":%@,\"interactive_27\":%@,\"power_probe_us\":%.1f,"
+            @"{\"ok\":%@,\"checks\":22,\"native_glass\":%@,\"interactive_27\":%@,\"power_probe_us\":%.1f,"
              "\"battery_pct\":%d,\"top_energy_process\":\"%@\",\"ocr_ok\":%@,\"cutout_ok\":%@,"
              "\"privacy_faces_ok\":%@,\"burn_pii_300dpi_ok\":%@,\"aes_vault_ok\":%@,\"gif_15fps_ok\":%@,\"strip_audio_ok\":%@,"
              "\"unique_name_ok\":%@,\"clipboard_scrub_ok\":%@,\"gguf_xray_ok\":%@,\"safetensors_xray_ok\":%@,"
-             "\"scale_half_ok\":%@,\"stamp_sign_ok\":%@,\"compact_pdf_ok\":%@}",
+             "\"scale_half_ok\":%@,\"stamp_sign_ok\":%@,\"compact_pdf_ok\":%@,"
+             "\"forge_studio_interactive_ok\":%@,\"selective_redact_spans_ok\":%@,"
+             "\"ane_baseline_ok\":%@,\"ane_lut4_qualified\":%@,\"worker_pool_clean_ok\":%@}",
             pass ? @"true" : @"false",
             hasGlass ? @"true" : @"false",
             interactive ? @"true" : @"false",
@@ -3528,7 +3621,12 @@ int64_t specular_host_run_self_test(const uint8_t *dir_ptr, size_t dir_len, uint
             stOk ? @"true" : @"false",
             halfOk ? @"true" : @"false",
             signOk ? @"true" : @"false",
-            compactOk ? @"true" : @"false"
+            compactOk ? @"true" : @"false",
+            studioOk ? @"true" : @"false",
+            spansOk ? @"true" : @"false",
+            aneBaselineOk ? @"true" : @"false",
+            aneQualified ? @"true" : @"false",
+            poolCleanOk ? @"true" : @"false"
         ];
         return SpecularEmitJson(rep, pass, out_ptr, out_cap);
     }

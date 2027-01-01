@@ -459,11 +459,62 @@ priv fn ar_exec_ascension(data_dir: str, req: specular_core.ActionCallRequest) -
     (false, "{\"ok\":false,\"executed\":false,\"error\":\"unhandled_ascension_action\"}")
 }
 
+priv fn ar_exec_v31(
+    data_dir: str,
+    req: specular_core.ActionCallRequest,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, http.Client, NativeHost } {
+    let id = req.action_id
+    if (id == "system.check-updates") {
+        return .Some((true, "{\"ok\":true,\"executed\":true,\"format\":\"SPDLTA01\",\"crypto\":\"crypto.awslc+ed25519\",\"release_pub_hex\":\"$SPECULAR_RELEASE_ED25519_PUB_HEX\"}"))
+    }
+    if (id == "system.apply-delta-update") {
+        let old_b = ar_param_or(req, "old_bin", "")
+        let sd = ar_param_or(req, "sdelta", "")
+        let out_b = ar_param_or(req, "output", "")
+        let out_b_json = ar_json_escape(out_b)
+        let pk = ar_param_or(req, "pub_key", "")
+        let argv: [str; 6] = ["updater", "delta-apply", old_b, sd, out_b, pk]
+        let rc = dispatch_updater_cli(argv, data_dir)
+        let ok = rc == 0
+        return .Some((ok, "{\"ok\":$ok,\"executed\":$ok,\"action_id\":\"system.apply-delta-update\",\"output\":\"$out_b_json\"}"))
+    }
+    if (id == "docs.redact-selective") {
+        let inp = ar_param_or(req, "input", "")
+        let outp = ar_param_or(req, "output", "")
+        let only = ar_param_or(req, "only_spans", "")
+        let excl = ar_param_or(req, "exclude_spans", "")
+        let args = "{\"input\":\"${ar_json_escape(inp)}\",\"output\":\"${ar_json_escape(outp)}\",\"only_spans\":\"${ar_json_escape(only)}\",\"exclude_spans\":\"${ar_json_escape(excl)}\"}"
+        return .Some(ar_run_worker("docs-op", "redact-selective", args, ""))
+    }
+    if (id == "sync.push-encrypted" || id == "sync.pull-encrypted") {
+        let sub = if (id == "sync.push-encrypted") { "folder-push" } else { "folder-pull" }
+        let sdir = ar_param_or(req, "sync_dir", "")
+        let sdir_json = ar_json_escape(sdir)
+        let kf = ar_param_or(req, "key_file", "")
+        let argv: [str; 5] = ["sync", sub, sdir, "--key-file", kf]
+        let rc = dispatch_sync_cli(argv, data_dir)
+        let ok = rc == 0
+        return .Some((ok, "{\"ok\":$ok,\"executed\":$ok,\"action_id\":\"$id\",\"sync_dir\":\"$sdir_json\"}"))
+    }
+    if (id == "intelligence.route-ane") {
+        let prompt = ar_param_or(req, "prompt", "")
+        return .Some(ar_run_worker("ane-predict", prompt, "", ""))
+    }
+    if (id == "memory.watch-sync") {
+        let rep = memory_watch_sync_all(data_dir, 1000)
+        return .Some((true, "{\"ok\":true,\"executed\":true,\"indexed\":${rep.indexed},\"updated\":${rep.updated},\"purged\":${rep.purged},\"skipped_privacy\":${rep.skipped_privacy}}"))
+    }
+    .None
+}
+
 priv fn ar_execute_def(
     data_dir: str,
     def: specular_core.ActionDef,
     req: specular_core.ActionCallRequest,
-) -> (bool, str) needs { std.sys.Fs, NativeHost } {
+) -> (bool, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, http.Client, NativeHost } {
+    if (ar_exec_v31(data_dir, req) is .Some(v31_res)) {
+        return v31_res
+    }
     if (req.action_id.starts_with("state.")) {
         return ar_exec_state(data_dir, req)
     }
@@ -488,7 +539,7 @@ priv fn ar_find_receipt(ledger: specular_core.ActionDispatcher, key: str) -> Opt
     .None
 }
 
-pub fn execute_action_request(data_dir: str, req_json: str) -> (bool, str) needs { std.sys.Fs, NativeHost } {
+pub fn execute_action_request(data_dir: str, req_json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, http.Client, NativeHost } {
     let disp_opt: Option<specular_core.DispatchRequest> = try std.json.decode<specular_core.DispatchRequest>(req_json)
     let dreq = if (disp_opt is .Some(d)) {
         d
@@ -672,7 +723,7 @@ priv fn ar_build_params_from_cli(def: specular_core.ActionDef, av: [str], start_
     (move params, idem_key)
 }
 
-pub fn dispatch_action_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
+pub fn dispatch_action_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, http.Client, NativeHost } {
     if (av.len < 2) {
         ar_println("{\"ok\":false,\"executed\":false,\"error\":\"missing_action_subcommand\"}")
         return 2

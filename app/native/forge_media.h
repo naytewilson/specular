@@ -49,6 +49,9 @@ NSDictionary *SpecularMediaExtractNormalizeAudio(NSString *inPath,
 // dimensions (for video), audio track presence, and byte size.
 NSDictionary *SpecularMediaVerifyAV(NSString *path);
 
+// Unified JSON worker dispatcher used by workers_and_reel.m and NSServices.
+NSString * _Nonnull SpecularMediaDispatchWorkerJSON(NSString * _Nonnull subOp, NSString * _Nonnull argsJson, BOOL * _Nullable okOut);
+
 #ifdef __cplusplus
 }
 #endif

@@ -90,11 +90,8 @@ elif [ "$MODE" = "auto" ]; then
         SIGN_IDENT="$DEV_ID_IDENT"
         HARDENED=1
         USE_ENTITLEMENTS=1
-    elif [ -n "$APPLE_DEV_IDENT" ]; then
-        SELECTED_MODE="apple-dev"
-        SIGN_IDENT="$APPLE_DEV_IDENT"
-        USE_ENTITLEMENTS=1
     else
+        # Public portable fallback: ad-hoc ("-"), never embed personal Apple Development email certs.
         SELECTED_MODE="adhoc"
         SIGN_IDENT="-"
         HARDENED=0
@@ -127,10 +124,17 @@ sign_bundle() {
 }
 
 # Inside-out signing: XPCServices first, then PlugIns, then outer app bundle.
+# Under local apple-dev builds, omit app-sandbox on XPCServices so direct
+# posix_spawn --stdio-pool-daemon CLI invocations can read user files outside
+# a launchd XPC container; developer-id builds always apply full WORKER_ENT.
 if [ -d "$APP_PATH/Contents/XPCServices" ]; then
     for xpc in "$APP_PATH/Contents/XPCServices"/*.xpc; do
         [ -d "$xpc" ] || continue
-        sign_bundle "$xpc" "$WORKER_ENT"
+        if [ "$SELECTED_MODE" = "developer-id" ]; then
+            sign_bundle "$xpc" "$WORKER_ENT"
+        else
+            codesign --force --sign "$SIGN_IDENT" "$xpc"
+        fi
     done
 fi
 
