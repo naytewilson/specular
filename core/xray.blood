@@ -1,0 +1,404 @@
+namespace specular_core
+
+pub const GGUF_MAX_HEADER_BYTES: u64 = 67108864
+pub const GGUF_MAX_KV_WALK: u64 = 65536
+pub const GGUF_MAX_ARRAY_DEPTH: u32 = 8
+pub const GGUF_MAX_STR_LEN: u64 = 1048576
+pub const SAFETENSORS_MAX_HEADER_BYTES: u64 = 67108864
+
+pub const GGUF_TYPE_UINT8: u32 = 0
+pub const GGUF_TYPE_INT8: u32 = 1
+pub const GGUF_TYPE_UINT16: u32 = 2
+pub const GGUF_TYPE_INT16: u32 = 3
+pub const GGUF_TYPE_UINT32: u32 = 4
+pub const GGUF_TYPE_INT32: u32 = 5
+pub const GGUF_TYPE_FLOAT32: u32 = 6
+pub const GGUF_TYPE_BOOL: u32 = 7
+pub const GGUF_TYPE_STRING: u32 = 8
+pub const GGUF_TYPE_ARRAY: u32 = 9
+pub const GGUF_TYPE_UINT64: u32 = 10
+pub const GGUF_TYPE_INT64: u32 = 11
+pub const GGUF_TYPE_FLOAT64: u32 = 12
+
+priv fn xray_can_read(len: u64, off: u64, need: u64) -> bool {
+    off <= len && need <= (len - off)
+}
+
+priv fn xray_u32_le(b: [u8], off: u64) -> u32 {
+    if (!xray_can_read(b.len, off, 4)) {
+        return 0
+    }
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+priv fn xray_u64_le(b: [u8], off: u64) -> u64 {
+    if (!xray_can_read(b.len, off, 8)) {
+        return 0
+    }
+    b[off].to_u64()
+        | (b[off + 1].to_u64() << 8)
+        | (b[off + 2].to_u64() << 16)
+        | (b[off + 3].to_u64() << 24)
+        | (b[off + 4].to_u64() << 32)
+        | (b[off + 5].to_u64() << 40)
+        | (b[off + 6].to_u64() << 48)
+        | (b[off + 7].to_u64() << 56)
+}
+
+pub fn xray_estimate_unified_ram(file_bytes: u64) -> u64 {
+    (file_bytes / 100u64) * 112u64 + ((file_bytes % 100u64) * 112u64) / 100u64
+}
+
+priv fn xray_json_escape(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let v = raw.view_of()
+    let out: Vec<u8> = []
+    for i in 0u64..std.num.min(v.len, 240u64) {
+        let ch = v[i]
+        if (ch == 34 || ch == 92) {
+            out.push(92u8)
+            out.push(ch)
+        } else if (ch >= 32 && ch <= 126) {
+            out.push(ch)
+        } else if (ch == 10 || ch == 13 || ch == 9) {
+            out.push(32u8)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Returns next offset after skipping one GGUF typed value, or .None on bounds/type/depth error.
+priv fn gguf_skip_value(b: [u8], off: u64, vtype: u32, depth: u32) -> Option<u64> {
+    if (vtype == GGUF_TYPE_UINT8 || vtype == GGUF_TYPE_INT8 || vtype == GGUF_TYPE_BOOL) {
+        if (!xray_can_read(b.len, off, 1)) { return .None }
+        return .Some(off + 1)
+    }
+    if (vtype == GGUF_TYPE_UINT16 || vtype == GGUF_TYPE_INT16) {
+        if (!xray_can_read(b.len, off, 2)) { return .None }
+        return .Some(off + 2)
+    }
+    if (vtype == GGUF_TYPE_UINT32 || vtype == GGUF_TYPE_INT32 || vtype == GGUF_TYPE_FLOAT32) {
+        if (!xray_can_read(b.len, off, 4)) { return .None }
+        return .Some(off + 4)
+    }
+    if (vtype == GGUF_TYPE_UINT64 || vtype == GGUF_TYPE_INT64 || vtype == GGUF_TYPE_FLOAT64) {
+        if (!xray_can_read(b.len, off, 8)) { return .None }
+        return .Some(off + 8)
+    }
+    if (vtype == GGUF_TYPE_STRING) {
+        if (!xray_can_read(b.len, off, 8)) { return .None }
+        let slen = xray_u64_le(b, off)
+        let data_off = off + 8
+        if (slen > GGUF_MAX_STR_LEN || !xray_can_read(b.len, data_off, slen)) {
+            return .None
+        }
+        return .Some(data_off + slen)
+    }
+    if (vtype == GGUF_TYPE_ARRAY) {
+        if (depth >= GGUF_MAX_ARRAY_DEPTH) {
+            return .None
+        }
+        if (!xray_can_read(b.len, off, 12)) {
+            return .None
+        }
+        let elem_type = xray_u32_le(b, off)
+        let count = xray_u64_le(b, off + 4)
+        let cur = off + 12
+        // Fast path for fixed-size scalar arrays
+        let elem_sz: u64 = if (elem_type == GGUF_TYPE_UINT8 || elem_type == GGUF_TYPE_INT8 || elem_type == GGUF_TYPE_BOOL) {
+            1
+        } else if (elem_type == GGUF_TYPE_UINT16 || elem_type == GGUF_TYPE_INT16) {
+            2
+        } else if (elem_type == GGUF_TYPE_UINT32 || elem_type == GGUF_TYPE_INT32 || elem_type == GGUF_TYPE_FLOAT32) {
+            4
+        } else if (elem_type == GGUF_TYPE_UINT64 || elem_type == GGUF_TYPE_INT64 || elem_type == GGUF_TYPE_FLOAT64) {
+            8
+        } else {
+            0
+        }
+        if (elem_sz > 0) {
+            if (cur > b.len) { return .None }
+            let rem = b.len - cur
+            if (count > rem / elem_sz) { return .None }
+            return .Some(cur + count * elem_sz)
+        }
+        if (count > GGUF_MAX_KV_WALK) {
+            return .None
+        }
+        for _i in 0u64..count {
+            let next_opt = gguf_skip_value(b, cur, elem_type, depth + 1)
+            if (next_opt is .Some(nxt)) {
+                cur = nxt
+            } else {
+                return .None
+            }
+        }
+        return .Some(cur)
+    }
+    .None
+}
+
+// Strict bounds-checked GGUF v2/v3 typed KV record walker.
+// Walks keys structurally (immune to decoy substrings inside string values).
+// Never loads tensor weights.
+pub fn parse_gguf_header_strict(b: [u8], file_bytes: u64) -> str {
+    let ram = xray_estimate_unified_ram(file_bytes)
+    let assumption = "file_bytes * 1.12 (weights + KV overhead estimate; no weights loaded)"
+    if (b.len < 24 || b[0] != 71 || b[1] != 71 || b[2] != 85 || b[3] != 70) {
+        return "{\"ok\":false,\"format\":\"GGUF\",\"error\":\"invalid_magic\",\"architecture\":\"unknown\",\"file_bytes\":$file_bytes,\"ram_estimate_bytes\":$ram,\"ram_assumption\":\"$assumption\"}"
+    }
+    let ver = xray_u32_le(b, 4)
+    if (ver != 2 && ver != 3) {
+        return "{\"ok\":false,\"format\":\"GGUF\",\"version\":$ver,\"error\":\"unsupported_version\",\"architecture\":\"unknown\",\"file_bytes\":$file_bytes,\"ram_estimate_bytes\":$ram,\"ram_assumption\":\"$assumption\"}"
+    }
+    if (b.len > GGUF_MAX_HEADER_BYTES) {
+        return "{\"ok\":false,\"format\":\"GGUF\",\"version\":$ver,\"error\":\"header_oversized\",\"architecture\":\"unknown\",\"partial_metadata\":true,\"file_bytes\":$file_bytes,\"ram_estimate_bytes\":$ram,\"ram_assumption\":\"$assumption\"}"
+    }
+
+    let tensors = xray_u64_le(b, 8)
+    let kv_total = xray_u64_le(b, 16)
+    let walk_limit = std.num.min(kv_total, GGUF_MAX_KV_WALK)
+    let cur: u64 = 24
+    let kv_parsed: u64 = 0
+    let partial = kv_total > GGUF_MAX_KV_WALK
+    let err_tag = if (partial) { "kv_walk_cap" } else { "" }
+    let arch = "unknown"
+    let ctx_len: u64 = 0
+
+    for _i in 0u64..walk_limit {
+        if (!xray_can_read(b.len, cur, 8)) {
+            partial = true
+            err_tag = "truncated_header"
+            break
+        }
+        let klen = xray_u64_le(b, cur)
+        cur = cur + 8
+        if (klen > GGUF_MAX_STR_LEN || !xray_can_read(b.len, cur, klen)) {
+            partial = true
+            err_tag = "truncated_key"
+            break
+        }
+        let key_str = std.text.from_utf8_lossy(b[cur..(cur + klen)])
+        cur = cur + klen
+
+        if (!xray_can_read(b.len, cur, 4)) {
+            partial = true
+            err_tag = "truncated_value_type"
+            break
+        }
+        let vtype = xray_u32_le(b, cur)
+        cur = cur + 4
+
+        if (key_str == "general.architecture" && vtype == GGUF_TYPE_STRING) {
+            if (xray_can_read(b.len, cur, 8)) {
+                let slen = xray_u64_le(b, cur)
+                if (slen <= 128 && xray_can_read(b.len, cur + 8, slen)) {
+                    let parsed = xray_json_escape(std.text.from_utf8_lossy(b[(cur + 8)..(cur + 8 + slen)]))
+                    if (parsed != "") {
+                        arch = parsed
+                    }
+                }
+            }
+        } else if (key_str.ends_with(".context_length")) {
+            if ((vtype == GGUF_TYPE_UINT32 || vtype == GGUF_TYPE_INT32) && xray_can_read(b.len, cur, 4)) {
+                ctx_len = xray_u32_le(b, cur).to_u64()
+            } else if ((vtype == GGUF_TYPE_UINT64 || vtype == GGUF_TYPE_INT64) && xray_can_read(b.len, cur, 8)) {
+                ctx_len = xray_u64_le(b, cur)
+            }
+        }
+
+        let next_opt = gguf_skip_value(b, cur, vtype, 0)
+        if (next_opt is .Some(nxt)) {
+            cur = nxt
+            kv_parsed += 1
+        } else {
+            partial = true
+            err_tag = if (vtype > GGUF_TYPE_FLOAT64) { "unknown_kv_type" } else { "truncated_value" }
+            break
+        }
+    }
+
+    let ok_flag = if (err_tag == "" || kv_parsed > 0) { "true" } else { "false" }
+    let partial_flag = if (partial) { "true" } else { "false" }
+    "{\"ok\":$ok_flag,\"format\":\"GGUF\",\"version\":$ver,\"tensors\":$tensors,\"metadata_keys\":$kv_total,\"kv_parsed\":$kv_parsed,\"partial_metadata\":$partial_flag,\"parse_note\":\"$err_tag\",\"architecture\":\"$arch\",\"context_length\":$ctx_len,\"file_bytes\":$file_bytes,\"ram_estimate_bytes\":$ram,\"ram_assumption\":\"$assumption\"}"
+}
+
+priv fn xray_dominant_dtype(counts: [u64]) -> str {
+    let labels: [str; 5] = ["BF16", "F16", "F32", "F8_E4M3", "other"]
+    let best_i: u64 = 4
+    let best_n: u64 = 0
+    for i in 0u64..counts.len {
+        if (counts[i] > best_n) {
+            best_n = counts[i]
+            best_i = i
+        }
+    }
+    if (best_n == 0) { "unknown" } else { labels[best_i].clone() }
+}
+
+priv fn xray_record_dtype(dt: str, mut counts: [u64]) {
+    if (dt == "BF16") {
+        counts[0] = counts[0] + 1
+    } else if (dt == "F16") {
+        counts[1] = counts[1] + 1
+    } else if (dt == "F32") {
+        counts[2] = counts[2] + 1
+    } else if (dt == "F8_E4M3") {
+        counts[3] = counts[3] + 1
+    } else {
+        counts[4] = counts[4] + 1
+    }
+}
+
+priv fn intervals_overlap(starts: [u64], ends: [u64], s: u64, e: u64) -> bool {
+    for i in 0u64..starts.len {
+        if (s < ends[i] && starts[i] < e) {
+            return true
+        }
+    }
+    false
+}
+
+// Strict Safetensors JSON header validator checking offset bounds and non-overlap.
+pub fn validate_safetensors_header(b: [u8], file_bytes: u64) -> str {
+    let ram = xray_estimate_unified_ram(file_bytes)
+    let assumption = "file_bytes * 1.12 (weights + runtime overhead estimate; no weights loaded)"
+    if (b.len < 8 || file_bytes < 8) {
+        return "{\"ok\":false,\"format\":\"safetensors\",\"error\":\"truncated_header\",\"offsets_valid\":false,\"file_bytes\":$file_bytes,\"ram_estimate_bytes\":$ram,\"ram_assumption\":\"$assumption\"}"
+    }
+    let hdr_bytes = xray_u64_le(b, 0)
+    if (hdr_bytes == 0 || hdr_bytes > SAFETENSORS_MAX_HEADER_BYTES) {
+        return "{\"ok\":false,\"format\":\"safetensors\",\"json_header_bytes\":$hdr_bytes,\"error\":\"header_oversized\",\"offsets_valid\":false,\"file_bytes\":$file_bytes,\"ram_estimate_bytes\":$ram,\"ram_assumption\":\"$assumption\"}"
+    }
+    let payload_avail = if (file_bytes >= 8 + hdr_bytes) { file_bytes - 8 - hdr_bytes } else { 0 }
+    let hdr_truncated = (hdr_bytes > b.len - 8)
+    let json_end = std.num.min(8u64 + hdr_bytes, b.len)
+    let json_slice = b[8..json_end]
+
+    let tensors: u64 = 0
+    let counts: [u64; 5] = [0, 0, 0, 0, 0]
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let bad_offsets = false
+    let overlap_found = false
+    let parsed_ok = false
+    let cur = std.json.Cursor.new(json_slice)
+
+    loop {
+        let nf = cur.next_field() catch {
+            std.json.Bad { .. } => {
+                bad_offsets = true
+                break
+            }
+        }
+        if (nf is .Some(fld)) {
+            parsed_ok = true
+            let key = std.text.from_utf8_lossy(fld.key_raw)
+            if (key != "__metadata__") {
+                tensors += 1
+                // Parse dtype and data_offsets: [start, end]
+                let sub_cur = fld.value
+                let found_offsets = false
+                loop {
+                    let sf = sub_cur.next_field() catch {
+                        std.json.Bad { .. } => {
+                            bad_offsets = true
+                            break
+                        }
+                    }
+                    if (sf is .Some(sub)) {
+                        let skey = std.text.from_utf8_lossy(sub.key_raw)
+                        if (skey == "dtype") {
+                            let dt_str = sub.value.as_str() catch {
+                                std.json.Bad { .. } => {
+                                    bad_offsets = true
+                                    "invalid"
+                                }
+                            }
+                            if (dt_str != "" && dt_str != "invalid") {
+                                xray_record_dtype(dt_str, mut counts)
+                            }
+                        } else if (skey == "data_offsets") {
+                            found_offsets = true
+                            let arr_cur = sub.value
+                            let s_opt = arr_cur.next_elem() catch {
+                                std.json.Bad { .. } => .None
+                            }
+                            let e_opt = arr_cur.next_elem() catch {
+                                std.json.Bad { .. } => .None
+                            }
+                            if (s_opt is .Some(sv) && e_opt is .Some(ev)) {
+                                let s_num = sv.as_u64() catch {
+                                    std.json.Bad { .. } => {
+                                        bad_offsets = true
+                                        0u64
+                                    }
+                                }
+                                let e_num = ev.as_u64() catch {
+                                    std.json.Bad { .. } => {
+                                        bad_offsets = true
+                                        0u64
+                                    }
+                                }
+                                if (s_num > e_num || e_num > payload_avail) {
+                                    bad_offsets = true
+                                } else if (intervals_overlap(starts.view_of(), ends.view_of(), s_num, e_num)) {
+                                    overlap_found = true
+                                } else {
+                                    starts.push(s_num)
+                                    ends.push(e_num)
+                                }
+                            } else {
+                                bad_offsets = true
+                            }
+                        }
+                    } else {
+                        break
+                    }
+                }
+                if (!found_offsets) {
+                    bad_offsets = true
+                }
+            }
+        } else {
+            break
+        }
+    }
+
+    let dom = xray_dominant_dtype(counts)
+    let offsets_valid = parsed_ok && !bad_offsets && !overlap_found && !hdr_truncated
+    let ok_flag = if (offsets_valid) { "true" } else { "false" }
+    let valid_flag = if (offsets_valid) { "true" } else { "false" }
+    let ov_flag = if (overlap_found) { "true" } else { "false" }
+    let tr_flag = if (hdr_truncated) { "true" } else { "false" }
+    "{\"ok\":$ok_flag,\"format\":\"safetensors\",\"json_header_bytes\":$hdr_bytes,\"tensors\":$tensors,\"dominant_dtype\":\"$dom\",\"offsets_valid\":$valid_flag,\"overlap_detected\":$ov_flag,\"header_truncated\":$tr_flag,\"parsed_json\":$parsed_ok,\"file_bytes\":$file_bytes,\"ram_estimate_bytes\":$ram,\"ram_assumption\":\"$assumption\"}"
+}
+
+pub fn validate_coreml_manifest(raw: [u8], manifest_name: str) -> str {
+    let cur = std.json.Cursor.new(raw)
+    let valid_json = true
+    let has_root = false
+    loop {
+        let nf = cur.next_field() catch {
+            std.json.Bad { .. } => {
+                valid_json = false
+                break
+            }
+        }
+        if (nf is .Some(fld)) {
+            let key = std.text.from_utf8_lossy(fld.key_raw)
+            if (key == "rootModelIdentifier" || key == "itemInfoEntries" || key == "specificationVersion") {
+                has_root = true
+            }
+        } else {
+            break
+        }
+    }
+    let summary = xray_json_escape(std.text.from_utf8_lossy(raw))
+    let ok_flag = if (valid_json) { "true" } else { "false" }
+    let root_flag = if (has_root) { "true" } else { "false" }
+    "{\"ok\":$ok_flag,\"format\":\"CoreML\",\"bundle_exists\":true,\"manifest\":\"$manifest_name\",\"metadata_bytes\":${raw.len},\"has_root_model\":$root_flag,\"metadata_summary\":\"$summary\"}"
+}
