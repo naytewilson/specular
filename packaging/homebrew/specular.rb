@@ -1,6 +1,6 @@
 cask "specular" do
   version "3.0.0"
-  sha256 "968d713d0926944dd4c5cffd6ce5999cd174198e1f967864276001be35a42f4d"
+  sha256 "93f4551a07fb4ae7969cd012db4e1bb514cbfb58ece8350e4a17a6b4042f1fb7"
 
   url "https://github.com/naytewilson/specular/releases/download/v#{version}/Specular-#{version}-arm64.dmg"
   name "Specular"
