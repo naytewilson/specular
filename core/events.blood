@@ -1,0 +1,258 @@
+namespace specular_core
+
+pub const COALESCE_MIN_MS: u64 = 16
+pub const COALESCE_DEFAULT_MS: u64 = 32
+pub const COALESCE_MAX_MS: u64 = 50
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RawEventKind {
+    AppActivated
+    ActiveSpaceChanged
+    AppLaunched
+    AppTerminated
+    WindowFocused
+    WindowTitleChanged
+    DisplayReconfigured
+    DirectoryChanged
+    SystemSleep
+    SystemWake
+    PermissionRevoked
+}
+
+@derive(std.Json)
+pub struct RawContextSignal {
+    pub kind: RawEventKind
+    pub seq: u64
+    pub ts_ms: u64
+    pub object_id_raw: u64
+    pub object_gen: u64
+    pub target_key: str
+    pub label: str
+    pub bundle_id: str
+    pub path: str
+    pub file_mode: u32
+    pub display_gen: u64
+    pub privacy_hint: PrivacyClass
+}
+
+@derive(std.Json)
+pub struct EventCoalescer {
+    pub window_ms: u64
+    pub expected_seq: u64
+    pub last_flush_ms: u64
+    pub gap_count: u64
+    pub reordered_count: u64
+    pub dropped_revoked_count: u64
+    pub coalesced_count: u64
+    pub needs_reconcile: bool
+    pub dir_generation: u64
+    pub pending: Vec<RawContextSignal>
+}
+
+pub fn clamp_coalesce_window(ms: u64) -> u64 {
+    if (ms < COALESCE_MIN_MS) {
+        COALESCE_MIN_MS
+    } else if (ms > COALESCE_MAX_MS) {
+        COALESCE_MAX_MS
+    } else {
+        ms
+    }
+}
+
+pub fn event_coalescer_new(window_ms: u64) -> EventCoalescer {
+    let pending: Vec<RawContextSignal> = []
+    EventCoalescer {
+        window_ms: clamp_coalesce_window(window_ms)
+        expected_seq: 1
+        last_flush_ms: 0
+        gap_count: 0
+        reordered_count: 0
+        dropped_revoked_count: 0
+        coalesced_count: 0
+        needs_reconcile: false
+        dir_generation: 1
+        pending: move pending
+    }
+}
+
+priv fn signal_to_entity_kind(kind: RawEventKind) -> EntityKind {
+    match (kind) {
+        .AppActivated => .App
+        .AppLaunched => .App
+        .AppTerminated => .App
+        .WindowFocused => .Window
+        .WindowTitleChanged => .Window
+        .DirectoryChanged => .File
+        .ActiveSpaceChanged => .Workspace
+        .DisplayReconfigured => .Workspace
+        .SystemSleep => .Workspace
+        .SystemWake => .Workspace
+        .PermissionRevoked => .Worker
+    }
+}
+
+priv fn is_coalesce_key_match(a: RawContextSignal, b: RawContextSignal) -> bool {
+    a.kind == b.kind && a.target_key == b.target_key
+}
+
+pub fn coalescer_rotate_dir(mut c: EventCoalescer) -> u64 {
+    c.dir_generation = c.dir_generation + 1
+    c.needs_reconcile = true
+    c.dir_generation
+}
+
+pub fn coalescer_ingest(mut c: EventCoalescer, mut policy: PolicyState, move sig: RawContextSignal) {
+    // Sequence gap & reorder tracking
+    if (sig.seq > c.expected_seq) {
+        c.gap_count = c.gap_count + (sig.seq - c.expected_seq)
+        c.needs_reconcile = true
+        c.expected_seq = sig.seq + 1
+    } else if (sig.seq == c.expected_seq) {
+        c.expected_seq = sig.seq + 1
+    } else {
+        c.reordered_count = c.reordered_count + 1
+        c.needs_reconcile = true
+    }
+
+    // Handle immediate permission revocation before buffering
+    if (sig.kind == .PermissionRevoked) {
+        if (sig.target_key == "*") {
+            policy_revoke_all(mut policy)
+            let kept: Vec<RawContextSignal> = []
+            c.dropped_revoked_count = c.dropped_revoked_count + c.pending.len()
+            c.pending = move kept
+        } else if (!sig.target_key.is_empty()) {
+            policy_revoke_source(mut policy, sig.target_key)
+            let next: Vec<RawContextSignal> = []
+            for i in 0u64..c.pending.len() {
+                let p = c.pending[i].clone()
+                if (std.text.eq_ignore_ascii_case(p.bundle_id, sig.target_key)
+                    || std.text.eq_ignore_ascii_case(p.target_key, sig.target_key)) {
+                    c.dropped_revoked_count = c.dropped_revoked_count + 1
+                } else {
+                    next.push(move p)
+                }
+            }
+            c.pending = move next
+        }
+        c.needs_reconcile = true
+        return
+    }
+
+    // Check policy gate before storing context signals
+    let src = PolicySource {
+        bundle_id: sig.bundle_id.clone()
+        app_title: sig.label.clone()
+        window_title: sig.label.clone()
+        path: sig.path.clone()
+        file_mode: sig.file_mode
+        privacy_hint: sig.privacy_hint
+    }
+    let dec = policy_evaluate(policy, src, .CollectContext)
+    if (!dec.allowed) {
+        c.dropped_revoked_count = c.dropped_revoked_count + 1
+        return
+    }
+
+    // Coalesce burst duplicates by (kind, target_key), keeping highest seq / newest ts
+    for i in 0u64..c.pending.len() {
+        if (is_coalesce_key_match(c.pending[i], sig)) {
+            if (sig.seq >= c.pending[i].seq) {
+                c.pending[i] = move sig
+            }
+            c.coalesced_count = c.coalesced_count + 1
+            return
+        }
+    }
+    c.pending.push(move sig)
+}
+
+pub fn coalescer_should_flush(c: EventCoalescer, now_ms: u64) -> bool {
+    if (c.pending.is_empty()) {
+        return false
+    }
+    if (c.last_flush_ms == 0) {
+        return true
+    }
+    now_ms >= c.last_flush_ms && (now_ms - c.last_flush_ms) >= c.window_ms
+}
+
+pub fn coalescer_drain_into_context(
+    mut c: EventCoalescer,
+    mut ctx: ContextState,
+    policy: PolicyState,
+    now_ms: u64,
+) -> u64 {
+    if (c.pending.is_empty()) {
+        return 0
+    }
+    let drained: Vec<RawContextSignal> = move c.pending
+    let empty: Vec<RawContextSignal> = []
+    c.pending = move empty
+    c.last_flush_ms = now_ms
+
+    let applied: u64 = 0
+    for i in 0u64..drained.len() {
+        let s = drained[i].clone()
+        let src = PolicySource {
+            bundle_id: s.bundle_id.clone()
+            app_title: s.label.clone()
+            window_title: s.label.clone()
+            path: s.path.clone()
+            file_mode: s.file_mode
+            privacy_hint: s.privacy_hint
+        }
+        let dec = policy_evaluate(policy, src, .CollectContext)
+        if (!dec.allowed) {
+            c.dropped_revoked_count = c.dropped_revoked_count + 1
+        } else {
+            let rev = SourceRevision { seq: std.num.max(s.seq, ctx.last_revision + 1) }
+            let oid = object_id_new(signal_to_entity_kind(s.kind), s.object_id_raw, std.num.max(s.object_gen, 1))
+            let res = match (s.kind) {
+                .SystemSleep => context_apply_event(mut ctx, .Sleep { revision: rev, ts_ms: s.ts_ms })
+                .SystemWake => context_apply_event(mut ctx, .Wake {
+                    display_gen: DisplayGeneration { epoch: std.num.max(s.display_gen, ctx.display_gen.epoch) }
+                    revision: rev
+                    ts_ms: s.ts_ms
+                })
+                .AppTerminated => context_apply_event(mut ctx, .Retire { object_id: oid, revision: rev, ts_ms: s.ts_ms })
+                .WindowTitleChanged => context_apply_event(mut ctx, .Rename {
+                    object_id: oid
+                    new_label: policy_redact_for_log(s.label)
+                    revision: rev
+                    ts_ms: s.ts_ms
+                })
+                .WindowFocused => {
+                    let existing = context_find_entity(ctx, oid)
+                    if (existing is .None) {
+                        let _ = context_apply_event(mut ctx, .Create {
+                            object_id: oid
+                            label: policy_redact_for_log(s.label)
+                            bundle_id: s.bundle_id
+                            path: s.path
+                            privacy: s.privacy_hint
+                            revision: rev
+                            ts_ms: s.ts_ms
+                        })
+                    }
+                    let rev2 = SourceRevision { seq: ctx.last_revision + 1 }
+                    context_apply_event(mut ctx, .Refocus { object_id: oid, revision: rev2, ts_ms: s.ts_ms })
+                }
+                _ => context_apply_event(mut ctx, .Create {
+                    object_id: oid
+                    label: policy_redact_for_log(s.label)
+                    bundle_id: s.bundle_id
+                    path: s.path
+                    privacy: s.privacy_hint
+                    revision: rev
+                    ts_ms: s.ts_ms
+                })
+            }
+            if (res == .Applied) {
+                applied = applied + 1
+            }
+        }
+    }
+    c.needs_reconcile = false
+    applied
+}
