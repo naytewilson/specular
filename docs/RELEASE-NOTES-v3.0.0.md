@@ -1,7 +1,7 @@
 # Specular v3.0.0 Release Notes (Candidate — Local Only)
 
 - **Branch/Commit:** `ascension-rc` @ `38553913ee412589360134f94c63da3bc2e579f9` (docs/cask commit follows; executable unchanged)
-- **Executable SHA-256:** `765748d9ae4bd52896fce6e9365001775b1bf8ec7a92d375cc7cc2e038869be`
+- **Executable SHA-256:** `765748d9ae4bd52896fce6e9365001775b1bf8ec7a92d375cc7cc2e038869be6`
 - **DMG SHA-256:** `968d713d0926944dd4c5cffd6ce5999cd174198e1f967864276001be35a42f4d`
 - **ABI:** `26` exported `_specular_*` symbols (`22` `_specular_cb_*` + `4` `_specular_host_*`), `14` linked dylibs, `47` actions in `ActionRegistry`.
 

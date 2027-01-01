@@ -4,7 +4,7 @@
 | Artifact | SHA-256 |
 |---|---|
 | `Specular-3.0.0-arm64.dmg` | `968d713d0926944dd4c5cffd6ce5999cd174198e1f967864276001be35a42f4d` |
-| `Specular.app/Contents/MacOS/Specular` (v3.0.0 RC) | `765748d9ae4bd52896fce6e9365001775b1bf8ec7a92d375cc7cc2e038869be` |
+| `Specular.app/Contents/MacOS/Specular` (v3.0.0 RC) | `765748d9ae4bd52896fce6e9365001775b1bf8ec7a92d375cc7cc2e038869be6` |
 | `Specular-2.0.0-arm64.dmg` (retained rollback) | `130fa3fb99d80b1f958f6e4bfb7d94d42fd9f2b28836c01006d935f8921ab6ec` |
 | `Specular.app/Contents/MacOS/Specular` (v2.0.0) | `31252b559cd6756c0db7b2dd1f461cdb018efa042ee73bc3fe022bfa424530a6` |
 
