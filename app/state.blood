@@ -176,184 +176,8 @@ pub fn save_undo(dir: str, hist: specular_core.UndoHistory) -> bool needs { std.
 priv const WEIGHTS_SAMPLE_CAP: u64 = 524288
 priv const COREML_META_CAP: u64 = 131072
 
-priv fn read_u32_le(b: [u8], off: u64) -> u32 {
-    if (off + 4 > b.len) {
-        return 0
-    }
-    b[off].to_u32()
-        | (b[off + 1].to_u32() << 8)
-        | (b[off + 2].to_u32() << 16)
-        | (b[off + 3].to_u32() << 24)
-}
-
-priv fn read_u64_le(b: [u8], off: u64) -> u64 {
-    if (off + 8 > b.len) {
-        return 0
-    }
-    b[off].to_u64()
-        | (b[off + 1].to_u64() << 8)
-        | (b[off + 2].to_u64() << 16)
-        | (b[off + 3].to_u64() << 24)
-        | (b[off + 4].to_u64() << 32)
-        | (b[off + 5].to_u64() << 40)
-        | (b[off + 6].to_u64() << 48)
-        | (b[off + 7].to_u64() << 56)
-}
-
 priv fn estimate_unified_ram(file_bytes: u64) -> u64 {
-    (file_bytes / 100u64) * 112u64 + ((file_bytes % 100u64) * 112u64) / 100u64
-}
-
-priv fn json_escape_safe(input: str) -> str {
-    let raw = std.bytes.of_str(input)
-    let v = raw.view_of()
-    let out: Vec<u8> = []
-    for i in 0u64..std.num.min(v.len, 240u64) {
-        let ch = v[i]
-        if (ch == 34 || ch == 92) {
-            out.push(92u8)
-            out.push(ch)
-        } else if (ch >= 32 && ch <= 126) {
-            out.push(ch)
-        } else if (ch == 10 || ch == 13 || ch == 9) {
-            out.push(32u8)
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn find_sub_bytes(hay: [u8], start: u64, needle: [u8]) -> Option<u64> {
-    if (needle.len == 0 || start + needle.len > hay.len) {
-        return .None
-    }
-    let limit = hay.len - needle.len + 1
-    for i in start..limit {
-        let matched = for j in 0u64..needle.len {
-            if (hay[i + j] != needle[j]) {
-                break false
-            }
-        } else {
-            true
-        }
-        if (matched) {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-priv fn read_gguf_kv_string(b: [u8], val_off: u64) -> str {
-    if (val_off + 12 > b.len) {
-        return ""
-    }
-    let vtype = read_u32_le(b, val_off)
-    if (vtype != 8) {
-        return ""
-    }
-    let slen = read_u64_le(b, val_off + 4)
-    if (slen == 0 || slen > 128 || val_off + 12 + slen > b.len) {
-        return ""
-    }
-    json_escape_safe(std.text.from_utf8_lossy(b[(val_off + 12)..(val_off + 12 + slen)]))
-}
-
-priv fn read_gguf_kv_uint(b: [u8], val_off: u64) -> u64 {
-    if (val_off + 8 > b.len) {
-        return 0
-    }
-    let vtype = read_u32_le(b, val_off)
-    if (vtype == 4 || vtype == 5) {
-        return read_u32_le(b, val_off + 4).to_u64()
-    }
-    if (vtype == 10 && val_off + 12 <= b.len) {
-        return read_u64_le(b, val_off + 4)
-    }
-    0
-}
-
-priv fn parse_gguf_header(b: [u8], file_bytes: u64) -> str {
-    let ver = read_u32_le(b, 4)
-    let tensors = read_u64_le(b, 8)
-    let kv = read_u64_le(b, 16)
-    let ram = estimate_unified_ram(file_bytes)
-
-    let arch_key = std.bytes.of_str("general.architecture")
-    let arch = ""
-    if (find_sub_bytes(b, 24, arch_key.view_of()) is .Some(pos)) {
-        arch = read_gguf_kv_string(b, pos + arch_key.view_of().len)
-    }
-
-    let ctx_key = std.bytes.of_str(".context_length")
-    let ctx_len: u64 = 0
-    if (find_sub_bytes(b, 24, ctx_key.view_of()) is .Some(pos)) {
-        ctx_len = read_gguf_kv_uint(b, pos + ctx_key.view_of().len)
-    }
-
-    "{\"ok\":true,\"format\":\"GGUF\",\"version\":$ver,\"tensors\":$tensors,\"metadata_keys\":$kv,\"architecture\":\"$arch\",\"context_length\":$ctx_len,\"file_bytes\":$file_bytes,\"ram_estimate_bytes\":$ram}"
-}
-
-priv fn dominant_dtype_label(counts: [u64]) -> str {
-    let labels: [str; 5] = ["BF16", "F16", "F32", "F8_E4M3", "other"]
-    let best_i: u64 = 4
-    let best_n: u64 = 0
-    for i in 0u64..counts.len {
-        if (counts[i] > best_n) {
-            best_n = counts[i]
-            best_i = i
-        }
-    }
-    if (best_n == 0) { "unknown" } else { labels[best_i].clone() }
-}
-
-priv fn record_dtype_count(dt: str, mut counts: [u64]) {
-    if (dt == "BF16") {
-        counts[0] = counts[0] + 1
-    } else if (dt == "F16") {
-        counts[1] = counts[1] + 1
-    } else if (dt == "F32") {
-        counts[2] = counts[2] + 1
-    } else if (dt == "F8_E4M3") {
-        counts[3] = counts[3] + 1
-    } else {
-        counts[4] = counts[4] + 1
-    }
-}
-
-priv fn parse_safetensors_header(b: [u8], file_bytes: u64) -> str {
-    let hdr_bytes = read_u64_le(b, 0)
-    let ram = estimate_unified_ram(file_bytes)
-    let json_end = std.num.min(8u64 + hdr_bytes, b.len)
-    let json_slice = b[8..json_end]
-    let tensors: u64 = 0
-    let counts: [u64; 5] = [0, 0, 0, 0, 0]
-
-    let cur = std.json.Cursor.new(json_slice)
-    let parsed_ok = false
-    loop {
-        let nf = cur.next_field() catch {
-            std.json.Bad { .. } => {
-                break
-            }
-        }
-        if (nf is .Some(fld)) {
-            parsed_ok = true
-            let key = std.text.from_utf8_lossy(fld.key_raw)
-            if (key != "__metadata__") {
-                tensors += 1
-                let dt_opt = fld.value.opt_str("dtype") catch {
-                    std.json.Bad { .. } => .None
-                }
-                if (dt_opt is .Some(dt)) {
-                    record_dtype_count(dt, mut counts)
-                }
-            }
-        } else {
-            break
-        }
-    }
-    let dom = dominant_dtype_label(counts)
-    let trunc_flag = if (8u64 + hdr_bytes > b.len) { "true" } else { "false" }
-    "{\"ok\":true,\"format\":\"safetensors\",\"json_header_bytes\":$hdr_bytes,\"tensors\":$tensors,\"dominant_dtype\":\"$dom\",\"header_truncated\":$trunc_flag,\"parsed_json\":$parsed_ok,\"file_bytes\":$file_bytes,\"ram_estimate_bytes\":$ram}"
+    specular_core.xray_estimate_unified_ram(file_bytes)
 }
 
 priv fn inspect_coreml_bundle(path: str) -> str needs { std.sys.Fs } {
@@ -371,9 +195,7 @@ priv fn inspect_coreml_bundle(path: str) -> str needs { std.sys.Fs } {
         meta_res = try std.sys.Fs.read_regular_bounded(meta_path, COREML_META_CAP)
     }
     if (meta_res is .Ok(buf)) {
-        let raw_txt = std.text.from_utf8_lossy(buf.view_of())
-        let summary = json_escape_safe(raw_txt)
-        return "{\"ok\":true,\"format\":\"CoreML\",\"bundle_exists\":true,\"manifest\":\"$chosen\",\"metadata_bytes\":${buf.view_of().len},\"metadata_summary\":\"$summary\"}"
+        return specular_core.validate_coreml_manifest(buf.view_of(), chosen)
     }
     "{\"ok\":true,\"format\":\"CoreML\",\"bundle_exists\":true,\"manifest\":\"none\",\"metadata_bytes\":0,\"metadata_summary\":\"\"}"
 }
@@ -407,10 +229,10 @@ pub fn inspect_weights_header(path: str) -> str needs { std.sys.Fs } {
     }
     let b = buf.view_of()
     if (b.len >= 24 && b[0] == 71 && b[1] == 71 && b[2] == 85 && b[3] == 70) {
-        return parse_gguf_header(b, file_bytes)
+        return specular_core.parse_gguf_header_strict(b, file_bytes)
     }
     if (path.ends_with(".safetensors") && b.len >= 16) {
-        return parse_safetensors_header(b, file_bytes)
+        return specular_core.validate_safetensors_header(b, file_bytes)
     }
     let ram = estimate_unified_ram(file_bytes)
     "{\"ok\":true,\"format\":\"binary\",\"file_bytes\":$file_bytes,\"ram_estimate_bytes\":$ram,\"sampled_bytes\":${b.len}}"

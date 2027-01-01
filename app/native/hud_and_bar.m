@@ -30,24 +30,8 @@ static NSString *SpecularRunCLIAndCapture(NSArray<NSString *> *args, int *outExi
         if (outExitCode) *outExitCode = -1;
         return @"";
     }
-    NSTask *t = [[NSTask alloc] init];
-    t.executableURL = [NSURL fileURLWithPath:exe];
-    t.arguments = args;
-    NSPipe *outPipe = [NSPipe pipe];
-    t.standardOutput = outPipe;
-    t.standardError = [NSPipe pipe];
-    NSError *err = nil;
-    if (![t launchAndReturnError:&err]) {
-        if (outExitCode) *outExitCode = -1;
-        return @"";
-    }
-    NSData *data = [[outPipe fileHandleForReading] readDataToEndOfFile];
-    [t waitUntilExit];
-    if (outExitCode) *outExitCode = t.terminationStatus;
-    if (!data || data.length == 0) {
-        return @"";
-    }
-    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    NSString *errText = nil;
+    return SpecularSupervisorRunCLI(exe, args, 30.0, outExitCode, &errText);
 }
 
 static NSString *SpecularFormatBytes(uint64_t bytes) {
@@ -973,7 +957,12 @@ static const CGFloat kHUDHeight = 428.0;
             @[@"--worker", @"cutout", png, cut],
             @[@"--worker", @"pdf-op", @"burn-pii", pdf, redacted]
         ]) {
-            (void)SpecularRunCLIAndCapture(args, NULL);
+            int workerRc = -1;
+            NSString *workerOut = SpecularRunCLIAndCapture(args, &workerRc);
+            if (workerRc != 0) {
+                NSLog(@"specular: benchmark worker %@ failed (exit=%d): %@",
+                      args.count > 1 ? args[1] : @"?", workerRc, workerOut);
+            }
         }
     }
     [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
@@ -1825,7 +1814,12 @@ static const CGFloat kHUDHeight = 428.0;
                            [op isEqualToString:@"speed-2x"] ? @"-2x" :
                            [NSString stringWithFormat:@"-%umb", _videoTargetMB];
         outFile = SpecularCollisionSafeOutputPath(dir, [stem stringByAppendingString:suffix], @"mp4");
-        args = @[@"--worker", @"video-op", op, inPath, outFile];
+        if ([op isEqualToString:@"compress-10mb"]) {
+            args = @[@"--worker", @"video-op", op, inPath, outFile,
+                     [NSString stringWithFormat:@"%u", _videoTargetMB]];
+        } else {
+            args = @[@"--worker", @"video-op", op, inPath, outFile];
+        }
     } else if ([op isEqualToString:@"format-json"]) {
         outFile = SpecularCollisionSafeOutputPath(dir, [stem stringByAppendingString:@"-pretty"], @"json");
         args = @[@"--worker", @"format-json", inPath, outFile];

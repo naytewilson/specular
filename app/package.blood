@@ -18,6 +18,10 @@ Package {
                 "native/edge_and_dock.m"
                 "native/window_stage.m"
                 "native/workers_and_reel.m"
+                "native/context_events.m"
+                "native/storage_tx.m"
+                "native/worker_supervisor.m"
+                "native/extension_host.m"
             ]
             c_flags: ["-fobjc-arc"]
             frameworks: [

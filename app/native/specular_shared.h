@@ -25,6 +25,8 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#import "worker_supervisor.h"
+
 // ============================================================================
 // Blood 0.0.28 C-ABI Exports (@export in app/callbacks.blood)
 // ============================================================================
@@ -312,6 +314,17 @@ SpecularFluidClusterView *SpecularBuildHUDClusterView(
 
 void SpecularLoadFramework(NSString *fw);
 void SpecularDispatchFileWorker(NSString *p);
+
+// B02 Context Event Coalescer (app/native/context_events.m)
+typedef void (^SpecularCoalescedEventBatchBlock)(NSArray<NSDictionary *> *events, uint64_t displayGeneration, uint64_t seqGapCount, BOOL needsReconcile);
+void SpecularStartContextEvents(NSArray<NSString *> *watchDirs, uint64_t windowMs, SpecularCoalescedEventBatchBlock handler);
+void SpecularStopContextEvents(void);
+void SpecularRevokeContextSource(NSString *bundleOrKey);
+
+// B04 Durable WAL Storage Transactions (app/native/storage_tx.m)
+BOOL SpecularTxExecuteCopy(NSString *journalPath, uint64_t txId, NSString *srcPath, NSString *destDir, NSString *stem, NSString *ext, BOOL simulateEnospc, NSString **outCommittedPath, NSString **outError);
+NSUInteger SpecularTxRecoverJournal(NSString *journalPath);
+BOOL SpecularTxUndo(NSString *journalPath, uint64_t txId, NSString **outError);
 
 // ============================================================================
 // Cross-Module Hooks (Frozen for Wave 1-4 parallel builders)

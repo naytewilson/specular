@@ -27,15 +27,6 @@ pub enum PortType {
 }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum ResourceClass {
-    Light
-    Media
-    Heavy
-    Index
-    Ane
-}
-
-@derive(Copy, Eq, Show, std.Json)
 pub enum NodeKind {
     Action
     Branch
@@ -218,7 +209,7 @@ pub fn resource_class_label(rc: ResourceClass) -> str {
         .Media => "Media"
         .Heavy => "Heavy"
         .Index => "Index"
-        .Ane => "ANE"
+        .ANE => "ANE"
     }
 }
 

@@ -82,5 +82,6 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 PLIST
 
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
-codesign --force --deep --sign - "$APP_DIR"
-echo "Built and signed: $APP_DIR"
+SIGN_ID="${SPECULAR_CODESIGN_IDENTITY:--}"
+codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+echo "Built and signed ($SIGN_ID): $APP_DIR"

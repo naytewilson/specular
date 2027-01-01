@@ -180,7 +180,7 @@ test "h03_reject_cycle_and_disconnected_required_input" {
     let d_in: Vec<TypedPort> = [mk_port("model", .Model, true)]
     let d_out: Vec<TypedPort> = [mk_port("json", .Json, true)]
     let dnodes: Vec<PipelineNode> = [
-        PipelineNode { id: node_id_new("inspect"), action_id: "inspect-weights", kind: .Action, resource_class: .Ane, inputs: d_in, outputs: d_out, fanout_limit: 0, reversible: false, compensation_action: "" }
+        PipelineNode { id: node_id_new("inspect"), action_id: "inspect-weights", kind: .Action, resource_class: .ANE, inputs: d_in, outputs: d_out, fanout_limit: 0, reversible: false, compensation_action: "" }
     ]
     let dedges: Vec<PipelineEdge> = []
     let dg = PipelineGraph { id: "disconnected", version: 1, nodes: dnodes, edges: dedges }

@@ -112,15 +112,17 @@ pub fn dispatch_submit(mut d: ActionDispatcher, req: DispatchRequest, result_jso
 
     let tx_id = tx_prepare(
         mut d.journal,
-        req.action_req.action_id,
-        "",
-        "",
-        "",
-        "",
-        "",
-        0,
-        false,
-        req.ts_ms,
+        TxPrepareSpec {
+            op: req.action_req.action_id.clone()
+            src_path: ""
+            stage_path: ""
+            dst_path: ""
+            backup_path: ""
+            expected_sha256: ""
+            bytes: 0
+            cross_volume: false
+            ts_ms: req.ts_ms
+        },
     )
     let _ = tx_advance(mut d.journal, tx_id, .Staged, "", req.ts_ms)
     let _ = tx_advance(mut d.journal, tx_id, .Validated, "", req.ts_ms)
