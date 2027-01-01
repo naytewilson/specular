@@ -53,11 +53,11 @@ test "qc_policy_and_journal_persist_across_reloads" {
     }
 }
 
-test "qc_all_47_actions_registry_and_state_window_exec" {
+test "qc_all_54_actions_registry_and_state_window_exec" {
     provide { std.sys.Host } {
         let reg = specular_core.build_action_registry()
-        assert(reg.len() == 47)
-        let dir = qc_mktemp("actions-47")
+        assert(reg.len() == 54)
+        let dir = qc_mktemp("actions-54")
 
         let win_req = specular_core.ActionCallRequest {
             schema_version: specular_core.ACTION_SCHEMA_VERSION

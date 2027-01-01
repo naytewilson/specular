@@ -257,6 +257,15 @@ pub fn build_action_registry() -> Vec<ActionDef> {
     reg.push(ext_def("echo.undo-latest", .Echo, "Undo Latest Journaled Op", "Echo", .RecordHistory, .Light, false, []))
     reg.push(ext_def("intel.suggest", .Intel, "Rank Local Suggestions", "Intel", .SuggestAction, .ANE, false, [req_str("context_key")]))
 
+    // --- v3.1.0 Horizon Wave (Section 5: +7 unified actions -> 54 total) ---
+    reg.push(ext_def("system.check-updates", .State, "Check Signed Delta Update Status", "Update", .CollectContext, .Light, false, []))
+    reg.push(ext_def("system.apply-delta-update", .State, "Verify & Apply Ed25519 Binary Delta", "Update", .RunWorker, .Media, true, [req_path("old_bin"), req_path("sdelta"), req_path("output"), req_path("pub_key")]))
+    reg.push(ext_def("docs.redact-selective", .Forge, "Selective 300-DPI PDF Redaction", "Redact", .RunWorker, .Heavy, true, [req_path("input"), req_path("output"), opt_str("only_spans"), opt_str("exclude_spans")]))
+    reg.push(ext_def("sync.push-encrypted", .Continuum, "Push AES-256-GCM Encrypted Sync", "Sync", .RecordHistory, .Light, false, [req_path("sync_dir"), req_path("key_file")]))
+    reg.push(ext_def("sync.pull-encrypted", .Continuum, "Pull & CRDT-Merge Encrypted Sync", "Sync", .RecordHistory, .Light, true, [req_path("sync_dir"), req_path("key_file")]))
+    reg.push(ext_def("intelligence.route-ane", .Intel, "Route Prompt via LUT4 ANE Router", "ANE", .SuggestAction, .ANE, false, [req_str("prompt")]))
+    reg.push(ext_def("memory.watch-sync", .Lens, "Incremental FSEvents FTS5 Sync", "Memory", .WatchDirectory, .Index, false, [opt_int("watch_ms", 0, 60000)]))
+
     reg
 }
 

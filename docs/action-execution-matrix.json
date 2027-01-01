@@ -2,7 +2,7 @@
   "schema": "specular.action_execution_matrix.v1",
   "action_schema_version": 1,
   "source_of_truth": "core/actions.blood",
-  "total_actions": 47,
+  "total_actions": 54,
   "required_columns": [
     "action_id",
     "domain",
@@ -579,6 +579,90 @@
       "policy_gate": "SuggestAction",
       "dispatcher_journal": "dispatch.blood+journal.blood (none)",
       "persistent_effect_and_recovery": "Ranks local suggestions from context key; read-only, non-reversible"
+    },
+    {
+      "action_id": "system.check-updates",
+      "domain": "State",
+      "resource_class": "Light",
+      "execution_mode": "in_process_light",
+      "gui_consumer": "hud_and_bar.m:prefsUpdaterRow",
+      "cli_consumer": "updater status",
+      "shortcuts_or_ext_consumer": "shortcut-bridge:system.check-updates",
+      "policy_gate": "CollectContext",
+      "dispatcher_journal": "dispatch.blood+journal.blood (none)",
+      "persistent_effect_and_recovery": "Checks local Ed25519 updater key & version manifest; read-only, non-reversible"
+    },
+    {
+      "action_id": "system.apply-delta-update",
+      "domain": "State",
+      "resource_class": "Media",
+      "execution_mode": "supervised_ephemeral",
+      "gui_consumer": "hud_and_bar.m:prefsUpdaterApply",
+      "cli_consumer": "updater delta-apply <old_bin> <sdelta> <out_bin> <pub_key>",
+      "shortcuts_or_ext_consumer": "shortcut-bridge:system.apply-delta-update",
+      "policy_gate": "RunWorker",
+      "dispatcher_journal": "dispatch.blood+journal.blood (trash_output)",
+      "persistent_effect_and_recovery": "Verifies Ed25519 signature + SHA-256 and writes patched binary; reversible via trash_output"
+    },
+    {
+      "action_id": "docs.redact-selective",
+      "domain": "Forge",
+      "resource_class": "Heavy",
+      "execution_mode": "supervised_ephemeral",
+      "gui_consumer": "forge_studio.m:ForgeStudioView",
+      "cli_consumer": "docs redact-selective <in_pdf> <out_pdf>",
+      "shortcuts_or_ext_consumer": "shortcut-bridge:docs.redact-selective",
+      "policy_gate": "RunWorker",
+      "dispatcher_journal": "dispatch.blood+journal.blood (trash_output)",
+      "persistent_effect_and_recovery": "Burns selected PII spans at 300 DPI and verifies via OCR; reversible via trash_output"
+    },
+    {
+      "action_id": "sync.push-encrypted",
+      "domain": "Continuum",
+      "resource_class": "Light",
+      "execution_mode": "in_process_light",
+      "gui_consumer": "hud_and_bar.m:continuumSyncPush",
+      "cli_consumer": "sync folder-push <sync_dir> --key-file <key_file>",
+      "shortcuts_or_ext_consumer": "shortcut-bridge:sync.push-encrypted",
+      "policy_gate": "RecordHistory",
+      "dispatcher_journal": "dispatch.blood+journal.blood (none)",
+      "persistent_effect_and_recovery": "Seals Continuum/Echo into AES-256-GCM .specsync envelope excluding sensitive items"
+    },
+    {
+      "action_id": "sync.pull-encrypted",
+      "domain": "Continuum",
+      "resource_class": "Light",
+      "execution_mode": "in_process_light",
+      "gui_consumer": "hud_and_bar.m:continuumSyncPull",
+      "cli_consumer": "sync folder-pull <sync_dir> --key-file <key_file>",
+      "shortcuts_or_ext_consumer": "shortcut-bridge:sync.pull-encrypted",
+      "policy_gate": "RecordHistory",
+      "dispatcher_journal": "dispatch.blood+journal.blood (journal_undo)",
+      "persistent_effect_and_recovery": "Verifies AES-256-GCM tag/AAD and CRDT-merges with tombstones winning"
+    },
+    {
+      "action_id": "intelligence.route-ane",
+      "domain": "Intel",
+      "resource_class": "ANE",
+      "execution_mode": "supervised_ephemeral",
+      "gui_consumer": "hud_and_bar.m:lensOverlay",
+      "cli_consumer": "intent \"redact pdf\" --ane",
+      "shortcuts_or_ext_consumer": "shortcut-bridge:intelligence.route-ane",
+      "policy_gate": "SuggestAction",
+      "dispatcher_journal": "dispatch.blood+journal.blood (none)",
+      "persistent_effect_and_recovery": "Runs safety guards then qualified LUT4 ANE router with deterministic fallback; read-only"
+    },
+    {
+      "action_id": "memory.watch-sync",
+      "domain": "Lens",
+      "resource_class": "Index",
+      "execution_mode": "in_process_light",
+      "gui_consumer": "hud_and_bar.m:shelfSearch",
+      "cli_consumer": "memory watch-sync --watch-for-ms 0",
+      "shortcuts_or_ext_consumer": "shortcut-bridge:memory.watch-sync",
+      "policy_gate": "WatchDirectory",
+      "dispatcher_journal": "dispatch.blood+journal.blood (none)",
+      "persistent_effect_and_recovery": "Incrementally indexes opted-in text dirs into bsqlite FTS5 and purges deleted entries"
     }
   ]
 }

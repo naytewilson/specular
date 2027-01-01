@@ -27,8 +27,8 @@ verify_action_matrix() {
     a_fail=0
     c_n=$(wc -l < "$TMPD/act_code" | tr -d ' ')
     m_n=$(wc -l < "$TMPD/act_mat" | tr -d ' ')
-    if [ "$c_n" -ne 47 ] || [ "$m_n" -ne 47 ]; then
-        echo "FAIL: [action_matrix] expected 47 actions (code=$c_n matrix=$m_n)" >&2
+    if [ "$c_n" -ne 54 ] || [ "$m_n" -ne 54 ]; then
+        echo "FAIL: [action_matrix] expected 54 actions (code=$c_n matrix=$m_n)" >&2
         a_fail=$((a_fail + 1))
     fi
     missing=$(comm -23 "$TMPD/act_code" "$TMPD/act_mat")
@@ -102,6 +102,20 @@ run_exec_actions() {
     AUDIO_OUT="$TMPD/out.m4a"
     PDF_IN="$FIX_DIR/sample.pdf"
     PDF_OUT="$TMPD/out.pdf"
+    OLD_BIN="$FIX_DIR/old_bin"
+    NEW_BIN="$FIX_DIR/new_bin"
+    OUT_BIN="$TMPD/patched_bin"
+    SDELTA_FILE="$FIX_DIR/patch.sdelta"
+    PUB_KEY="$FIX_DIR/ed25519.pub"
+    SEC_KEY="$FIX_DIR/ed25519.sec"
+    SYNC_DIR="$TMPD/sync-dir"
+    SYNC_KEY="$FIX_DIR/sync.key"
+    mkdir -p "$SYNC_DIR"
+    printf 'SPECULAR_OLD_BIN_V300_PAYLOAD_0001\n' > "$OLD_BIN"
+    printf 'SPECULAR_NEW_BIN_V310_PAYLOAD_0002_UPDATED\n' > "$NEW_BIN"
+    SPECULAR_DATA_DIR="$DISP_DIR" "$BIN" updater keygen "$PUB_KEY" "$SEC_KEY" >/dev/null 2>&1 || true
+    SPECULAR_DATA_DIR="$DISP_DIR" "$BIN" updater delta-create "$OLD_BIN" "$NEW_BIN" "$SDELTA_FILE" 3.0.0 3.1.0 "$SEC_KEY" >/dev/null 2>&1 || true
+    SPECULAR_DATA_DIR="$DISP_DIR" "$BIN" sync keygen "$SYNC_KEY" >/dev/null 2>&1 || true
 
     printf '{"ok":true,"fixture":"q01"}\n' > "$JSON_IN"
     # Valid 1-tensor safetensors fixture: 8-byte LE header length (54 = 0x36 = \066) + JSON + 4 data bytes
@@ -191,6 +205,14 @@ PDFEOF
                 -e "s|<audio_out>|$AUDIO_OUT|g" \
                 -e "s|<pdf_in>|$PDF_IN|g" \
                 -e "s|<pdf_out>|$PDF_OUT|g" \
+                -e "s|<in_pdf>|$PDF_IN|g" \
+                -e "s|<out_pdf>|$PDF_OUT|g" \
+                -e "s|<old_bin>|$OLD_BIN|g" \
+                -e "s|<sdelta>|$SDELTA_FILE|g" \
+                -e "s|<out_bin>|$OUT_BIN|g" \
+                -e "s|<pub_key>|$PUB_KEY|g" \
+                -e "s|<sync_dir>|$SYNC_DIR|g" \
+                -e "s|<key_file>|$SYNC_KEY|g" \
                 -e "s|<dest_dir>|$DEST_DIR|g" \
                 -e "s|<data_dir>|$DISP_DIR|g")
 
@@ -352,7 +374,7 @@ grep -Eo 'pub const MODIFIER_[A-Z]+' "$HG" \
 jq -r '.hotkey_gestures[]' "$MATRIX" | sort -u > "$TMPD/hk_mat"
 hk_count=$(diff_sets "hotkey_gestures" "$TMPD/hk_code" "$TMPD/hk_mat")
 
-# 7. Bidirectional 47-action execution matrix
+# 7. Bidirectional 54-action execution matrix
 if ! verify_action_matrix; then
     echo "1" >> "$TMPD/fails"
 fi
@@ -363,4 +385,4 @@ if [ "$fail" -ne 0 ]; then
     exit 1
 fi
 
-echo "coverage-diff: OK (hud_ops=$hud_count core_ops=$core_count state_cmds=$state_count cb_exports=$cb_count cli_routes=$cli_count hotkeys=$hk_count action_matrix=47)"
+echo "coverage-diff: OK (hud_ops=$hud_count core_ops=$core_count state_cmds=$state_count cb_exports=$cb_count cli_routes=$cli_count hotkeys=$hk_count action_matrix=54)"
