@@ -10,6 +10,22 @@ if [ "$ACTION" != "mdtable.format" ]; then
     exit 1
 fi
 
-# Format CSV-style pipe input or default sample row into a clean Markdown table.
-printf '{"sdk_version":1,"ok":true,"route":"%s","action":"mdtable.format","table":"| Key | Value |\\n| --- | --- |\\n| status | formatted |","payload_bytes":%d}\n' \
-    "$ROUTE" "${#PAYLOAD}"
+# Parse comma-separated "key=value" pairs from PAYLOAD into a real Markdown table.
+TABLE_ROWS="$(printf '%s' "$PAYLOAD" | tr -d '{}' | tr ',' '\n' | awk -F'[:=]' '
+    {
+        k=$1; v=$2
+        gsub(/^[[:space:]"]+|[[:space:]"]+$/, "", k)
+        gsub(/^[[:space:]"]+|[[:space:]"]+$/, "", v)
+        if (k != "") {
+            if (rows != "") rows = rows "\\\\n"
+            rows = rows "| " k " | " v " |"
+        }
+    }
+    END {
+        if (rows == "") rows = "| input | empty |"
+        printf "%s", rows
+    }
+')"
+
+printf '{"sdk_version":1,"ok":true,"route":"%s","action":"mdtable.format","table":"| Key | Value |\\\\n| --- | --- |\\\\n%s","payload_bytes":%d}\n' \
+    "$ROUTE" "$TABLE_ROWS" "${#PAYLOAD}"
