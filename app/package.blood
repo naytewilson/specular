@@ -24,6 +24,8 @@ Package {
                 "native/extension_host.m"
                 "native/interaction_a11y.m"
                 "native/prism_and_silicon.m"
+                "native/forge_media.m"
+                "native/forge_docs_native.m"
             ]
             c_flags: ["-fobjc-arc"]
             frameworks: [

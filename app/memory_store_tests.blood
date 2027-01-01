@@ -23,7 +23,7 @@ priv fn mk_disk_rec(
 }
 
 test "i01_bsqlite_disk_fts5_privacy_ttl_revoke_and_corrupt_recovery" {
-    let db_path = "/Users/nayte/.gemini/antigravity/brain/1bedd19d-190e-4886-854e-cd6b6c9f2548/scratch/i01_live.sqlite"
+    let db_path = "/tmp/specular_i01_live.sqlite"
     provide { std.sys.Host } {
         let _ = try std.sys.Fs.remove(db_path)
 

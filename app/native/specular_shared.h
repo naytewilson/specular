@@ -28,6 +28,8 @@
 #import "worker_supervisor.h"
 #import "interaction_a11y.h"
 #import "prism_and_silicon.h"
+#import "forge_media.h"
+#import "forge_docs_native.h"
 
 // ============================================================================
 // Blood 0.0.28 C-ABI Exports (@export in app/callbacks.blood)
