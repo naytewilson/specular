@@ -2,6 +2,193 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+ACTIONS_FILE="$ROOT/core/actions.blood"
+ACTION_MATRIX="$ROOT/docs/action-execution-matrix.json"
+
+if ! command -v jq >/dev/null 2>&1; then
+    echo "FAIL: jq is required for strict per-section JSON diff" >&2
+    exit 1
+fi
+
+verify_action_matrix() {
+    if [ ! -f "$ACTION_MATRIX" ]; then
+        echo "FAIL: missing action execution matrix: $ACTION_MATRIX" >&2
+        return 1
+    fi
+    if [ ! -f "$ACTIONS_FILE" ]; then
+        echo "FAIL: missing actions registry source: $ACTIONS_FILE" >&2
+        return 1
+    fi
+
+    grep -Eo '(forge_def|state_def|ext_def)\("[^"]+"' "$ACTIONS_FILE" \
+        | sed -E 's/.*"([^"]+)"$/\1/' | sort -u > "$TMPD/act_code"
+    jq -r '.actions[].action_id' "$ACTION_MATRIX" | sort -u > "$TMPD/act_mat"
+
+    a_fail=0
+    c_n=$(wc -l < "$TMPD/act_code" | tr -d ' ')
+    m_n=$(wc -l < "$TMPD/act_mat" | tr -d ' ')
+    if [ "$c_n" -ne 47 ] || [ "$m_n" -ne 47 ]; then
+        echo "FAIL: [action_matrix] expected 47 actions (code=$c_n matrix=$m_n)" >&2
+        a_fail=$((a_fail + 1))
+    fi
+    missing=$(comm -23 "$TMPD/act_code" "$TMPD/act_mat")
+    stale=$(comm -13 "$TMPD/act_code" "$TMPD/act_mat")
+    if [ -n "$missing" ]; then
+        for id in $missing; do
+            echo "FAIL: [action_matrix] missing in matrix: $id" >&2
+            a_fail=$((a_fail + 1))
+        done
+    fi
+    if [ -n "$stale" ]; then
+        for id in $stale; do
+            echo "FAIL: [action_matrix] stale in matrix (not in actions.blood): $id" >&2
+            a_fail=$((a_fail + 1))
+        done
+    fi
+
+    # Verify all 10 required columns are present and non-empty for every row
+    bad_cols=$(jq -r '
+        .required_columns as $req |
+        .actions[] |
+        . as $row |
+        $req[] |
+        select(($row[.] // "") | tostring | length == 0) |
+        "\($row.action_id): missing/empty \(.)"
+    ' "$ACTION_MATRIX")
+    if [ -n "$bad_cols" ]; then
+        echo "FAIL: [action_matrix] incomplete columns:" >&2
+        printf '%s\n' "$bad_cols" >&2
+        a_fail=$((a_fail + 1))
+    fi
+
+    # Verify execution_mode enum values
+    bad_modes=$(jq -r '.actions[] | select(.execution_mode != "in_process_light" and .execution_mode != "supervised_ephemeral") | "\(.action_id): invalid execution_mode=\(.execution_mode)"' "$ACTION_MATRIX")
+    if [ -n "$bad_modes" ]; then
+        echo "FAIL: [action_matrix] invalid execution_mode:" >&2
+        printf '%s\n' "$bad_modes" >&2
+        a_fail=$((a_fail + 1))
+    fi
+
+    if [ "$a_fail" -ne 0 ]; then
+        return 1
+    fi
+    echo "action-matrix: OK (actions=$m_n columns=10)"
+    return 0
+}
+
+run_exec_actions() {
+    BIN="$1"
+    if [ ! -x "$BIN" ]; then
+        echo "FAIL: --exec-actions binary not executable: $BIN" >&2
+        exit 1
+    fi
+
+    verify_action_matrix
+
+    DISP_DIR="$TMPD/specular-data"
+    FIX_DIR="$TMPD/fixtures"
+    DEST_DIR="$TMPD/dest"
+    mkdir -p "$DISP_DIR" "$FIX_DIR" "$DEST_DIR"
+
+    JSON_IN="$FIX_DIR/sample.json"
+    JSON_OUT="$TMPD/out.json"
+    IMG_IN="$FIX_DIR/sample.png"
+    IMG_OUT="$TMPD/out.png"
+    VID_IN="$FIX_DIR/sample.mp4"
+    VID_OUT="$TMPD/out.mp4"
+    GIF_OUT="$TMPD/out.gif"
+    AUDIO_IN="$FIX_DIR/sample.m4a"
+    AUDIO_OUT="$TMPD/out.m4a"
+    PDF_IN="$FIX_DIR/sample.pdf"
+    PDF_OUT="$TMPD/out.pdf"
+
+    printf '{"ok":true,"fixture":"q01"}\n' > "$JSON_IN"
+    printf '\211PNG\r\n\032\n' > "$IMG_IN"
+    printf '0000ftypmp42' > "$VID_IN"
+    printf '0000ftypM4A ' > "$AUDIO_IN"
+    printf '%%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%%%EOF\n' > "$PDF_IN"
+
+    passed=0
+    failed=0
+    desc_rejected=0
+
+    jq -r '.actions[] | "\(.action_id)\t\(.cli_consumer)"' "$ACTION_MATRIX" > "$TMPD/actions.tsv"
+    while IFS="$(printf '\t')" read -r action_id cli_tmpl; do
+        cmd_str=$(printf '%s' "$cli_tmpl" \
+            | sed \
+                -e "s|<json_in>|$JSON_IN|g" \
+                -e "s|<json_out>|$JSON_OUT|g" \
+                -e "s|<img_in>|$IMG_IN|g" \
+                -e "s|<img_out>|$IMG_OUT|g" \
+                -e "s|<vid_in>|$VID_IN|g" \
+                -e "s|<vid_out>|$VID_OUT|g" \
+                -e "s|<gif_out>|$GIF_OUT|g" \
+                -e "s|<audio_in>|$AUDIO_IN|g" \
+                -e "s|<audio_out>|$AUDIO_OUT|g" \
+                -e "s|<pdf_in>|$PDF_IN|g" \
+                -e "s|<pdf_out>|$PDF_OUT|g" \
+                -e "s|<dest_dir>|$DEST_DIR|g" \
+                -e "s|<data_dir>|$DISP_DIR|g")
+
+        out_file="$TMPD/out_${action_id}.txt"
+        err_file="$TMPD/err_${action_id}.txt"
+        set +e
+        # shellcheck disable=SC2086
+        SPECULAR_DATA_DIR="$DISP_DIR" "$BIN" $cmd_str >"$out_file" 2>"$err_file"
+        rc=$?
+        set -e
+
+        out_body=$(cat "$out_file" 2>/dev/null || true)
+        # Zero Descriptor Masquerade Rule: reject descriptor_only:true or executed:false
+        is_desc=0
+        if printf '%s' "$out_body" | grep -Eq '"descriptor_only"[[:space:]]*:[[:space:]]*true'; then
+            is_desc=1
+        fi
+        is_unexec=0
+        if printf '%s' "$out_body" | grep -Eq '"executed"[[:space:]]*:[[:space:]]*false'; then
+            is_unexec=1
+        fi
+
+        if [ "$is_desc" -eq 1 ]; then
+            echo "FAIL: [exec] $action_id -> descriptor_only:true rejected (Zero Descriptor Masquerade)" >&2
+            failed=$((failed + 1))
+            desc_rejected=$((desc_rejected + 1))
+        elif [ "$is_unexec" -eq 1 ]; then
+            echo "FAIL: [exec] $action_id -> executed:false rejected" >&2
+            failed=$((failed + 1))
+        elif [ "$rc" -ne 0 ]; then
+            snippet=$(printf '%s' "$out_body" | tr '\n' ' ' | cut -c1-160)
+            echo "FAIL: [exec] $action_id -> exit=$rc out=$snippet" >&2
+            failed=$((failed + 1))
+        else
+            passed=$((passed + 1))
+        fi
+    done < "$TMPD/actions.tsv"
+
+    echo "exec-actions: passed=$passed failed=$failed descriptor_rejected=$desc_rejected total=$((passed + failed))"
+    if [ "$failed" -ne 0 ]; then
+        exit 1
+    fi
+    exit 0
+}
+
+TMPD=$(mktemp -d /tmp/specular-cov.XXXXXX)
+trap 'rm -rf "$TMPD"' EXIT
+: > "$TMPD/fails"
+
+if [ "${1:-}" = "--exec-actions" ]; then
+    if [ -z "${2:-}" ]; then
+        echo "Usage: $0 --exec-actions <specular-binary>" >&2
+        exit 2
+    fi
+    run_exec_actions "$2"
+fi
+
+if [ "${1:-}" = "--action-matrix-only" ]; then
+    verify_action_matrix
+    exit $?
+fi
+
 MATRIX="${1:-$ROOT/docs/coverage-matrix.json}"
 HUD="$ROOT/app/native/hud_and_bar.m"
 FORGE="$ROOT/core/forge.blood"
@@ -11,10 +198,6 @@ HG="$ROOT/core/hotkey_guard.blood"
 
 if [ ! -f "$MATRIX" ]; then
     echo "FAIL: missing coverage matrix: $MATRIX" >&2
-    exit 1
-fi
-if ! command -v jq >/dev/null 2>&1; then
-    echo "FAIL: jq is required for strict per-section JSON diff" >&2
     exit 1
 fi
 
@@ -54,10 +237,6 @@ diff_sets() {
     fi
     echo "$c_n"
 }
-
-TMPD=$(mktemp -d /tmp/specular-cov.XXXXXX)
-trap 'rm -rf "$TMPD"' EXIT
-: > "$TMPD/fails"
 
 # 1. HUD ops: forgeOpsForPath: <-> .hud_ops[].id
 awk '/forgeOpsForPath:/{flag=1; next} flag && /openForgePicker:/{flag=0} flag' "$HUD" \
@@ -99,10 +278,15 @@ grep -Eo 'pub const MODIFIER_[A-Z]+' "$HG" \
 jq -r '.hotkey_gestures[]' "$MATRIX" | sort -u > "$TMPD/hk_mat"
 hk_count=$(diff_sets "hotkey_gestures" "$TMPD/hk_code" "$TMPD/hk_mat")
 
+# 7. Bidirectional 47-action execution matrix
+if ! verify_action_matrix; then
+    echo "1" >> "$TMPD/fails"
+fi
+
 fail=$(awk '{s+=$1} END {print s+0}' "$TMPD/fails")
 if [ "$fail" -ne 0 ]; then
     echo "coverage-diff: FAIL ($fail discrepancy/ies)" >&2
     exit 1
 fi
 
-echo "coverage-diff: OK (hud_ops=$hud_count core_ops=$core_count state_cmds=$state_count cb_exports=$cb_count cli_routes=$cli_count hotkeys=$hk_count)"
+echo "coverage-diff: OK (hud_ops=$hud_count core_ops=$core_count state_cmds=$state_count cb_exports=$cb_count cli_routes=$cli_count hotkeys=$hk_count action_matrix=47)"
