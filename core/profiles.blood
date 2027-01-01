@@ -161,3 +161,71 @@ pub fn solve_profile_placements(
     }
     out
 }
+
+// Convert a legacy column/pane WorkspaceProfile into a hierarchical LayoutTree
+// preserving column/pane weights and window matching hints.
+pub fn profile_to_layout_tree(prof: WorkspaceProfile) -> LayoutTree {
+    let root_kind: LayoutNodeKind = match (topology_from_id(prof.topology_id)) {
+        .Stack => .StackGroup
+        .Focus => .FocusGroup
+        _ => .SplitRow
+    }
+    let tree = layout_tree_new(root_kind, TILE_GUTTER_PT)
+    let root = tree.root_id
+    for c in 0u64..prof.columns.len() {
+        let col_w = std.f64.max(prof.columns[c].h_weight, 0.02)
+        if (tree_add_group(mut tree, root, .SplitCol, col_w, DEFAULT_MIN_PANE_W, DEFAULT_MIN_PANE_H) is .Some(col_id)) {
+            for p in 0u64..prof.columns[c].panes.len() {
+                let spec = prof.columns[c].panes[p]
+                let _ = tree_add_leaf(
+                    mut tree,
+                    col_id,
+                    std.f64.max(spec.v_weight, 0.02),
+                    DEFAULT_MIN_PANE_W,
+                    DEFAULT_MIN_PANE_H,
+                    0,
+                    spec.bundle_id,
+                    spec.app_title,
+                    spec.window_hint,
+                )
+            }
+        }
+    }
+    tree
+}
+
+// Bind running windows greedily to Leaf nodes inside a hierarchical LayoutTree.
+// Returns the number of leaf nodes matched to running windows.
+pub fn bind_windows_to_tree(mut tree: LayoutTree, windows: [RunningWindowInfo]) -> u64 {
+    let claimed = Vec.filled(windows.len, false)
+    let bound: u64 = 0
+    for i in 0u64..tree.nodes.len() {
+        if (tree.nodes[i].kind == .Leaf) {
+            let spec = PaneSpec {
+                bundle_id: tree.nodes[i].bundle_id.clone()
+                app_title: tree.nodes[i].app_title.clone()
+                window_hint: tree.nodes[i].window_hint.clone()
+                v_weight: tree.nodes[i].weight
+            }
+            let best_w: Option<u64> = .None
+            let best_sc: i64 = -1
+            for w in 0u64..windows.len {
+                if (!claimed[w]) {
+                    let sc = match_window_score(spec, windows[w])
+                    if (sc > best_sc) {
+                        best_sc = sc
+                        best_w = .Some(w)
+                    }
+                }
+            }
+            if (best_w is .Some(wi)) {
+                claimed[wi] = true
+                tree.nodes[i].window_id = windows[wi].window_id
+                bound += 1
+            } else {
+                tree.nodes[i].window_id = 0
+            }
+        }
+    }
+    bound
+}
