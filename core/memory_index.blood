@@ -699,6 +699,10 @@ pub fn memory_sqlite_revoke_source_sql() -> str {
     "DELETE FROM memory_docs WHERE source_id = ?1;"
 }
 
+pub fn memory_sqlite_revoke_object_sql() -> str {
+    "DELETE FROM memory_docs WHERE kind_code = ?1 AND obj_id = ?2;"
+}
+
 pub fn memory_sqlite_search_fts_sql() -> str {
     "SELECT d.kind_code, d.obj_id, d.generation, d.source_kind, d.source_id, d.title, d.created_ms, bm25(memory_fts) AS rank\nFROM memory_fts f JOIN memory_docs d ON d.rowid = f.rowid\nWHERE memory_fts MATCH ?1 AND d.revoked = 0 AND d.privacy_class IN (0, 1)\n  AND (d.expires_ms = 0 OR d.expires_ms > ?2)\nORDER BY rank ASC, d.created_ms DESC LIMIT ?3;"
 }

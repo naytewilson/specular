@@ -3,9 +3,10 @@ namespace specular
 // I01 on-disk bsqlite persistence layer wiring specular_core's memory_sqlite_ddl()
 // and FTS5/token queries against a real SQLite 3 file via pure-Blood bsqlite 0.1.0.
 // Enforces:
-//   - Zero rows written for Sensitive/Excluded items (gate checked before SQL).
-//   - TTL expiration sweep and source revocation delete rows on disk.
-//   - Corrupt .sqlite files are safely renamed (<path>.corrupt-<ts>) and rebuilt.
+//   - Zero bytes written to SQLite AND backing JSONL for Sensitive/Excluded items.
+//   - TTL expiration sweep, source revocation, and object revocation purge BOTH stores.
+//   - Corrupt .sqlite files are safely renamed (<path>.corrupt-<ts>) and rebuilt from
+//     persisted opt-in sources (memory_sources.json + memory_backing.jsonl).
 
 priv fn owned_text(s: str) -> bsqlite.OwnedVal {
     let bytes: Vec<u8> = []
@@ -55,11 +56,61 @@ priv fn privacy_to_db_code(tier: specular_core.MemoryPrivacyTier) -> Option<i64>
     }
 }
 
+pub fn mem_println(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("specular: stdout write error")
+    }
+}
+
+pub fn mem_parse_u64(text: str, fb: u64) -> u64 {
+    let v: Option<u64> = try std.num.parse_u64(text)
+    v ?? fb
+}
+
+pub fn mem_parse_privacy(text: str) -> Option<specular_core.MemoryPrivacyTier> {
+    if (text == "Public" || text == "public") { return .Some(.Public) }
+    if (text == "Standard" || text == "standard") { return .Some(.Standard) }
+    if (text == "Sensitive" || text == "sensitive") { return .Some(.Sensitive) }
+    if (text == "Excluded" || text == "excluded") { return .Some(.Excluded) }
+    .None
+}
+
+pub fn mem_json_err(err: str) -> str {
+    "{\"ok\":false,\"executed\":false,\"error\":\"$err\"}"
+}
+
 pub struct MemoryStoreInitResult {
     pub recovered_from_corrupt: bool
     pub renamed_corrupt_path: str
     pub ok: bool
     pub error_text: str
+}
+
+@derive(std.Json)
+pub struct MemorySourceRegistry {
+    pub sources: Vec<str>
+}
+
+@derive(Copy)
+priv struct RebuildCounters {
+    accepted: u64
+    denied_privacy: u64
+    denied_unlisted: u64
+    denied_expired: u64
+    denied_revoked: u64
+}
+
+priv fn accumulate_rebuild_status(mut c: RebuildCounters, st: specular_core.MemoryIngestStatus) {
+    if (st == .Stored) {
+        c.accepted += 1
+    } else if (st == .DeniedSensitive || st == .DeniedExcluded) {
+        c.denied_privacy += 1
+    } else if (st == .DeniedExpired) {
+        c.denied_expired += 1
+    } else if (st == .DeniedRevoked) {
+        c.denied_revoked += 1
+    }
 }
 
 priv fn memory_store_apply_ddl(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
@@ -86,6 +137,35 @@ priv fn memory_store_verify_readable(db_path: str) -> bool needs { std.sys.Fs } 
             readable
         }
     }
+}
+
+priv fn memory_store_exec_delete_params(
+    db_path: str,
+    sql: str,
+    params: [bsqlite.OwnedVal]
+) -> i64 needs { std.sys.Fs } {
+    let open_res = try bsqlite.Database.open_rw(db_path)
+    let db = match (open_res) {
+        .Ok(d) => d
+        .Err(_) => { return -1 }
+    }
+    let ex_res = try db.exec_params(sql, params)
+    let deleted = match (ex_res) {
+        .Ok(n) => n
+        .Err(_) => -1
+    }
+    bsqlite.Database.close(move db)
+    deleted
+}
+
+priv fn memory_store_exec_delete_one(
+    db_path: str,
+    sql: str,
+    move param: bsqlite.OwnedVal
+) -> i64 needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(move param)
+    memory_store_exec_delete_params(db_path, sql, params.view_of())
 }
 
 // Opens and initializes db_path; if the file exists and fails admission/DDL/read,
@@ -161,6 +241,26 @@ pub fn memory_store_init_or_recover(db_path: str, now_ms: u64) -> MemoryStoreIni
     }
 }
 
+priv fn build_memory_upsert_params(
+    rec: specular_core.MemoryIngestRecord,
+    priv_code: i64
+) -> Vec<bsqlite.OwnedVal> {
+    let toks = specular_core.memory_tokenize("${rec.title} ${rec.body}")
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.Int(rec.object_ref.kind_code.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(rec.object_ref.id.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(rec.object_ref.generation.to_i64()))
+    params.push(owned_text(rec.source_kind))
+    params.push(owned_text(rec.source_id))
+    params.push(owned_text(rec.title))
+    params.push(owned_text(rec.body))
+    params.push(bsqlite.OwnedVal.Int(rec.created_ms.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(rec.expires_ms.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(priv_code))
+    params.push(bsqlite.OwnedVal.Int(toks.len().to_i64()))
+    params
+}
+
 pub fn memory_store_upsert(
     db_path: str,
     rec: specular_core.MemoryIngestRecord,
@@ -191,20 +291,7 @@ pub fn memory_store_upsert(
         .Ok(d) => d
         .Err(_) => { return .DeniedEmpty }
     }
-    let toks = specular_core.memory_tokenize("${rec.title} ${rec.body}")
-    let params: Vec<bsqlite.OwnedVal> = []
-    params.push(bsqlite.OwnedVal.Int(rec.object_ref.kind_code.to_i64()))
-    params.push(bsqlite.OwnedVal.Int(rec.object_ref.id.to_i64()))
-    params.push(bsqlite.OwnedVal.Int(rec.object_ref.generation.to_i64()))
-    params.push(owned_text(rec.source_kind))
-    params.push(owned_text(rec.source_id))
-    params.push(owned_text(rec.title))
-    params.push(owned_text(rec.body))
-    params.push(bsqlite.OwnedVal.Int(rec.created_ms.to_i64()))
-    params.push(bsqlite.OwnedVal.Int(rec.expires_ms.to_i64()))
-    params.push(bsqlite.OwnedVal.Int(priv_code))
-    params.push(bsqlite.OwnedVal.Int(toks.len().to_i64()))
-
+    let params = build_memory_upsert_params(rec, priv_code)
     let sql = specular_core.memory_sqlite_upsert_sql()
     let ex_res = try db.exec_params(sql, params.view_of())
     bsqlite.Database.close(move db)
@@ -230,39 +317,35 @@ pub fn memory_store_count_docs(db_path: str) -> i64 needs { std.sys.Fs } {
 }
 
 pub fn memory_store_sweep_expired(db_path: str, now_ms: u64) -> i64 needs { std.sys.Fs } {
-    let open_res = try bsqlite.Database.open_rw(db_path)
-    let db = match (open_res) {
-        .Ok(d) => d
-        .Err(_) => { return -1 }
-    }
-    let params: Vec<bsqlite.OwnedVal> = []
-    params.push(bsqlite.OwnedVal.Int(now_ms.to_i64()))
-    let sql = specular_core.memory_sqlite_delete_expired_sql()
-    let ex_res = try db.exec_params(sql, params.view_of())
-    let deleted = match (ex_res) {
-        .Ok(n) => n
-        .Err(_) => -1
-    }
-    bsqlite.Database.close(move db)
-    deleted
+    memory_store_exec_delete_one(
+        db_path,
+        specular_core.memory_sqlite_delete_expired_sql(),
+        move bsqlite.OwnedVal.Int(now_ms.to_i64())
+    )
 }
 
 pub fn memory_store_revoke_source(db_path: str, source_id: str) -> i64 needs { std.sys.Fs } {
-    let open_res = try bsqlite.Database.open_rw(db_path)
-    let db = match (open_res) {
-        .Ok(d) => d
-        .Err(_) => { return -1 }
-    }
+    memory_store_exec_delete_one(
+        db_path,
+        specular_core.memory_sqlite_revoke_source_sql(),
+        move owned_text(source_id)
+    )
+}
+
+pub fn memory_store_revoke_object(db_path: str, kind_code: u32, object_id: u64) -> i64 needs { std.sys.Fs } {
     let params: Vec<bsqlite.OwnedVal> = []
-    params.push(owned_text(source_id))
-    let sql = specular_core.memory_sqlite_revoke_source_sql()
-    let ex_res = try db.exec_params(sql, params.view_of())
-    let deleted = match (ex_res) {
-        .Ok(n) => n
-        .Err(_) => -1
-    }
-    bsqlite.Database.close(move db)
-    deleted
+    params.push(bsqlite.OwnedVal.Int(kind_code.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(object_id.to_i64()))
+    memory_store_exec_delete_params(
+        db_path,
+        specular_core.memory_sqlite_revoke_object_sql(),
+        params.view_of()
+    )
+}
+
+priv fn memory_store_clear_all(db_path: str) -> bool needs { std.sys.Fs } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    memory_store_exec_delete_params(db_path, "DELETE FROM memory_docs;", empty.view_of()) >= 0
 }
 
 pub fn memory_store_search_fts(
@@ -314,6 +397,191 @@ pub fn memory_store_search_fts(
     out
 }
 
+priv fn str_slice_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len {
+        if (xs[i] == needle) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn memory_sources_path(data_dir: str) -> str {
+    std.path.join(data_dir, "memory_sources.json")
+}
+
+pub fn memory_backing_path(data_dir: str) -> str {
+    std.path.join(data_dir, "memory_backing.jsonl")
+}
+
+pub fn load_memory_sources(data_dir: str) -> MemorySourceRegistry needs { std.sys.Fs } {
+    let p = memory_sources_path(data_dir)
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<MemorySourceRegistry> = try std.json.decode<MemorySourceRegistry>(txt)
+        if (dec is .Some(r)) {
+            return r
+        }
+    }
+    let empty: Vec<str> = []
+    MemorySourceRegistry { sources: move empty }
+}
+
+pub fn save_memory_sources(data_dir: str, reg: MemorySourceRegistry) -> bool needs { std.sys.Fs } {
+    let p = memory_sources_path(data_dir)
+    let bytes = std.bytes.of_str(std.json.encode(reg))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+pub fn memory_source_add(data_dir: str, source_id: str) -> bool needs { std.sys.Fs } {
+    let sid = source_id.trim()
+    if (sid.is_empty()) {
+        return false
+    }
+    let reg = load_memory_sources(data_dir)
+    if (!str_slice_contains(reg.sources.view_of(), sid)) {
+        reg.sources.push(sid)
+    }
+    save_memory_sources(data_dir, reg)
+}
+
+pub fn load_memory_backing(data_dir: str) -> Vec<specular_core.MemoryIngestRecord> needs { std.sys.Fs } {
+    let out: Vec<specular_core.MemoryIngestRecord> = []
+    let p = memory_backing_path(data_dir)
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let n = txt.len()
+        let start: u64 = 0
+        for i in 0u64..(n + 1) {
+            let at_nl = i == n || txt.byte(i) == 10
+            if (at_nl) {
+                if (i > start) {
+                    let bs: Vec<u8> = []
+                    for j in start..i {
+                        bs.push(txt.byte(j))
+                    }
+                    let line = std.text.from_utf8_lossy(bs.view_of()).trim()
+                    if (!line.is_empty()) {
+                        let dec: Option<specular_core.MemoryIngestRecord> = try std.json.decode<specular_core.MemoryIngestRecord>(line)
+                        if (dec is .Some(rec)) {
+                            if (specular_core.memory_privacy_allowed(rec.privacy_class)) {
+                                out.push(move rec)
+                            }
+                        }
+                    }
+                }
+                start = i + 1
+            }
+        }
+    }
+    out
+}
+
+pub fn save_memory_backing(
+    data_dir: str,
+    recs: [specular_core.MemoryIngestRecord]
+) -> bool needs { std.sys.Fs } {
+    let p = memory_backing_path(data_dir)
+    let buf = ""
+    for i in 0u64..recs.len {
+        let r = recs[i]
+        // Hard privacy gate: ZERO Sensitive/Excluded bytes ever written to JSONL.
+        if (specular_core.memory_privacy_allowed(r.privacy_class) && !r.revoked) {
+            buf.push(std.json.encode(r))
+            buf.push("\n")
+        }
+    }
+    let bytes = std.bytes.of_str(buf)
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+pub fn memory_backing_upsert(
+    data_dir: str,
+    rec: specular_core.MemoryIngestRecord
+) -> bool needs { std.sys.Fs } {
+    if (!specular_core.memory_privacy_allowed(rec.privacy_class) || rec.revoked) {
+        return false
+    }
+    let existing = load_memory_backing(data_dir)
+    let next: Vec<specular_core.MemoryIngestRecord> = []
+    let replaced = false
+    for i in 0u64..existing.len() {
+        if (specular_core.memory_obj_eq(existing[i].object_ref, rec.object_ref)) {
+            next.push(rec.clone())
+            replaced = true
+        } else {
+            next.push(existing[i].clone())
+        }
+    }
+    if (!replaced) {
+        next.push(rec.clone())
+    }
+    save_memory_backing(data_dir, next.view_of())
+}
+
+pub fn memory_store_revoke_source_persisted(data_dir: str, source_id: str) -> (i64, u64) needs { std.sys.Fs } {
+    let db_path = std.path.join(data_dir, "memory.sqlite")
+    let sql_removed = memory_store_revoke_source(db_path, source_id)
+    let recs = load_memory_backing(data_dir)
+    let next: Vec<specular_core.MemoryIngestRecord> = []
+    let jsonl_removed: u64 = 0
+    for i in 0u64..recs.len() {
+        if (recs[i].source_id == source_id) {
+            jsonl_removed += 1
+        } else {
+            next.push(recs[i].clone())
+        }
+    }
+    let _ = save_memory_backing(data_dir, next.view_of())
+    let reg = load_memory_sources(data_dir)
+    let next_srcs: Vec<str> = []
+    for i in 0u64..reg.sources.len() {
+        if (reg.sources[i] != source_id) {
+            next_srcs.push(reg.sources[i].clone())
+        }
+    }
+    let _ = save_memory_sources(data_dir, MemorySourceRegistry { sources: move next_srcs })
+    (sql_removed, jsonl_removed)
+}
+
+pub fn memory_store_revoke_object_persisted(
+    data_dir: str,
+    kind_code: u32,
+    object_id: u64
+) -> (i64, u64) needs { std.sys.Fs } {
+    let db_path = std.path.join(data_dir, "memory.sqlite")
+    let sql_removed = memory_store_revoke_object(db_path, kind_code, object_id)
+    let recs = load_memory_backing(data_dir)
+    let next: Vec<specular_core.MemoryIngestRecord> = []
+    let jsonl_removed: u64 = 0
+    for i in 0u64..recs.len() {
+        if (recs[i].object_ref.kind_code == kind_code && recs[i].object_ref.id == object_id) {
+            jsonl_removed += 1
+        } else {
+            next.push(recs[i].clone())
+        }
+    }
+    let _ = save_memory_backing(data_dir, next.view_of())
+    (sql_removed, jsonl_removed)
+}
+
+pub fn memory_store_sweep_expired_persisted(data_dir: str, now_ms: u64) -> (i64, u64) needs { std.sys.Fs } {
+    let db_path = std.path.join(data_dir, "memory.sqlite")
+    let sql_removed = memory_store_sweep_expired(db_path, now_ms)
+    let recs = load_memory_backing(data_dir)
+    let next: Vec<specular_core.MemoryIngestRecord> = []
+    let jsonl_removed: u64 = 0
+    for i in 0u64..recs.len() {
+        if (specular_core.memory_is_expired(recs[i].expires_ms, now_ms)) {
+            jsonl_removed += 1
+        } else {
+            next.push(recs[i].clone())
+        }
+    }
+    let _ = save_memory_backing(data_dir, next.view_of())
+    (sql_removed, jsonl_removed)
+}
+
 pub fn memory_store_rebuild_from_sources(
     db_path: str,
     records: [specular_core.MemoryIngestRecord],
@@ -321,41 +589,273 @@ pub fn memory_store_rebuild_from_sources(
     now_ms: u64
 ) -> specular_core.MemoryRebuildReport needs { std.sys.Fs } {
     let init = memory_store_init_or_recover(db_path, now_ms)
-    let accepted: u64 = 0
-    let denied_privacy: u64 = 0
-    let denied_unlisted: u64 = 0
-    let denied_expired: u64 = 0
-    let denied_revoked: u64 = 0
+    if (!init.recovered_from_corrupt) {
+        let _ = memory_store_clear_all(db_path)
+    }
+    let cnt = RebuildCounters {
+        accepted: 0
+        denied_privacy: 0
+        denied_unlisted: 0
+        denied_expired: 0
+        denied_revoked: 0
+    }
 
     for i in 0u64..records.len {
         let rec = records[i]
-        let in_allow = for j in 0u64..allowed_sources.len {
-            if (allowed_sources[j] == rec.source_id) {
-                break true
-            }
-        } else {
-            false
-        }
-        if (!in_allow) {
-            denied_unlisted += 1
+        if (!str_slice_contains(allowed_sources, rec.source_id)) {
+            cnt.denied_unlisted += 1
             continue
         }
-        match (memory_store_upsert(db_path, rec, now_ms)) {
-            .Stored => { accepted += 1 }
-            .DeniedSensitive => { denied_privacy += 1 }
-            .DeniedExcluded => { denied_privacy += 1 }
-            .DeniedExpired => { denied_expired += 1 }
-            .DeniedRevoked => { denied_revoked += 1 }
-            .DeniedEmpty => {}
-        }
+        let st = memory_store_upsert(db_path, rec, now_ms)
+        accumulate_rebuild_status(mut cnt, st)
     }
 
     specular_core.MemoryRebuildReport {
-        accepted: accepted
-        denied_privacy: denied_privacy
-        denied_unlisted_source: denied_unlisted
-        denied_expired: denied_expired
-        denied_revoked: denied_revoked
+        accepted: cnt.accepted
+        denied_privacy: cnt.denied_privacy
+        denied_unlisted_source: cnt.denied_unlisted
+        denied_expired: cnt.denied_expired
+        denied_revoked: cnt.denied_revoked
         recovered_from_corrupt: init.recovered_from_corrupt
     }
+}
+
+pub fn memory_store_rebuild_from_persisted(
+    data_dir: str,
+    now_ms: u64
+) -> specular_core.MemoryRebuildReport needs { std.sys.Fs } {
+    let db_path = std.path.join(data_dir, "memory.sqlite")
+    let reg = load_memory_sources(data_dir)
+    let recs = load_memory_backing(data_dir)
+    memory_store_rebuild_from_sources(db_path, recs.view_of(), reg.sources.view_of(), now_ms)
+}
+
+priv fn dispatch_memory_ingest(av: [str], data_dir: str, db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if (av.len < 6) {
+        mem_println(mem_json_err("usage: memory ingest <id> <source_id> <title> <body> [privacy] [expires_ms] [created_ms] [kind_code] [source_kind]"))
+        return 1
+    }
+    let oid = mem_parse_u64(av[2], 0)
+    if (oid == 0) {
+        mem_println(mem_json_err("invalid_object_id"))
+        return 1
+    }
+    let source_id = av[3].clone()
+    let title = av[4].clone()
+    let body = av[5].clone()
+    let priv_raw = if (av.len >= 7) { av[6] } else { "Standard" }
+    let priv_opt = mem_parse_privacy(priv_raw)
+    let privacy = match (priv_opt) {
+        .Some(p) => p
+        .None => {
+            mem_println(mem_json_err("invalid_privacy_tier"))
+            return 1
+        }
+    }
+    let expires_ms = if (av.len >= 8) { mem_parse_u64(av[7], 0) } else { 0 }
+    let created_ms = if (av.len >= 9) { mem_parse_u64(av[8], 1000) } else { 1000 }
+    let kind_code = if (av.len >= 10) { mem_parse_u64(av[9], 1).to_u32() } else { 1u32 }
+    let source_kind = if (av.len >= 11) { av[10].clone() } else { "note" }
+
+    // Enforce opt-in source registry check AND privacy gate before touching disk.
+    if (!specular_core.memory_privacy_allowed(privacy)) {
+        let label = match (privacy) {
+            .Sensitive => "DeniedSensitive"
+            _ => "DeniedExcluded"
+        }
+        mem_println("{\"ok\":false,\"executed\":false,\"op\":\"memory\",\"sub\":\"ingest\",\"status\":\"$label\",\"bytes_written\":0}")
+        return 1
+    }
+    let reg = load_memory_sources(data_dir)
+    if (!str_slice_contains(reg.sources.view_of(), source_id)) {
+        mem_println("{\"ok\":false,\"executed\":false,\"op\":\"memory\",\"sub\":\"ingest\",\"error\":\"source_not_opted_in\",\"source_id\":\"$source_id\"}")
+        return 1
+    }
+
+    let rec = specular_core.MemoryIngestRecord {
+        object_ref: specular_core.MemoryObjectRef { kind_code: kind_code, id: oid, generation: 1 }
+        source_kind: source_kind
+        source_id: source_id
+        title: title
+        body: body
+        created_ms: created_ms
+        expires_ms: expires_ms
+        privacy_class: privacy
+        revoked: false
+    }
+    let _ = memory_store_init_or_recover(db_path, created_ms)
+    let st = memory_store_upsert(db_path, rec, created_ms)
+    if (st != .Stored) {
+        mem_println("{\"ok\":false,\"executed\":false,\"op\":\"memory\",\"sub\":\"ingest\",\"status\":\"$st\"}")
+        return 1
+    }
+    let backing_ok = memory_backing_upsert(data_dir, rec)
+    mem_println("{\"ok\":true,\"executed\":true,\"op\":\"memory\",\"sub\":\"ingest\",\"id\":$oid,\"backing_saved\":$backing_ok}")
+    0
+}
+
+priv fn dispatch_memory_revoke_object(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if (av.len < 3) {
+        mem_println(mem_json_err("missing_object_id"))
+        return 1
+    }
+    let oid = mem_parse_u64(av[2], 0)
+    if (oid == 0) {
+        mem_println(mem_json_err("invalid_object_id"))
+        return 1
+    }
+    let kind_code = if (av.len >= 4) { mem_parse_u64(av[3], 1).to_u32() } else { 1u32 }
+    let (sql_rm, jsonl_rm) = memory_store_revoke_object_persisted(data_dir, kind_code, oid)
+    let ok = sql_rm >= 0
+    mem_println("{\"ok\":$ok,\"executed\":$ok,\"op\":\"memory\",\"sub\":\"revoke-object\",\"kind_code\":$kind_code,\"id\":$oid,\"removed\":$sql_rm,\"backing_removed\":$jsonl_rm}")
+    if (ok) { 0 } else { 1 }
+}
+
+priv fn dispatch_memory_search_cmd(av: [str], db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if (av.len < 3) {
+        mem_println(mem_json_err("missing_search_query"))
+        return 1
+    }
+    let now_ms = if (av.len >= 4) { mem_parse_u64(av[3], 0) } else { 0 }
+    let lim = if (av.len >= 5) { mem_parse_u64(av[4], 10).to_i64() } else { 10i64 }
+    let hits = memory_store_search_fts(db_path, av[2], now_ms, lim)
+    mem_println("{\"ok\":true,\"op\":\"memory\",\"sub\":\"search\",\"count\":${hits.len()},\"hits\":${std.json.encode(hits)}}")
+    0
+}
+
+priv fn dispatch_memory_revoke_source_cmd(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if (av.len < 3) {
+        mem_println(mem_json_err("missing_source_id"))
+        return 1
+    }
+    let (sql_rm, jsonl_rm) = memory_store_revoke_source_persisted(data_dir, av[2])
+    let ok = sql_rm >= 0
+    mem_println("{\"ok\":$ok,\"executed\":$ok,\"op\":\"memory\",\"sub\":\"revoke\",\"source_id\":\"${av[2]}\",\"removed\":$sql_rm,\"backing_removed\":$jsonl_rm}")
+    if (ok) { 0 } else { 1 }
+}
+
+pub fn dispatch_memory_store_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let db_path = std.path.join(data_dir, "memory.sqlite")
+    let sub = if (av.len >= 2) { av[1] } else { "count" }
+    if (sub == "init") {
+        let now_ms = if (av.len >= 3) { mem_parse_u64(av[2], 0) } else { 0 }
+        let r = memory_store_init_or_recover(db_path, now_ms)
+        mem_println("{\"ok\":${r.ok},\"executed\":${r.ok},\"op\":\"memory\",\"sub\":\"init\",\"recovered\":${r.recovered_from_corrupt},\"renamed_corrupt_path\":\"${r.renamed_corrupt_path}\",\"error_text\":\"${r.error_text}\"}")
+        return if (r.ok) { 0 } else { 1 }
+    }
+    if (sub == "source-add") {
+        if (av.len < 3) {
+            mem_println(mem_json_err("missing_source_id"))
+            return 1
+        }
+        let ok = memory_source_add(data_dir, av[2])
+        mem_println("{\"ok\":$ok,\"executed\":$ok,\"op\":\"memory\",\"sub\":\"source-add\",\"source_id\":\"${av[2]}\"}")
+        return if (ok) { 0 } else { 1 }
+    }
+    if (sub == "source-list") {
+        let reg = load_memory_sources(data_dir)
+        mem_println("{\"ok\":true,\"op\":\"memory\",\"sub\":\"source-list\",\"sources\":${std.json.encode(reg.sources)}}")
+        return 0
+    }
+    if (sub == "ingest") { return dispatch_memory_ingest(av, data_dir, db_path) }
+    if (sub == "search") { return dispatch_memory_search_cmd(av, db_path) }
+    if (sub == "sweep") {
+        let now_ms = if (av.len >= 3) { mem_parse_u64(av[2], 0) } else { 0 }
+        let (sql_rm, jsonl_rm) = memory_store_sweep_expired_persisted(data_dir, now_ms)
+        mem_println("{\"ok\":${sql_rm >= 0},\"executed\":${sql_rm >= 0},\"op\":\"memory\",\"sub\":\"sweep\",\"removed\":$sql_rm,\"backing_removed\":$jsonl_rm}")
+        return if (sql_rm >= 0) { 0 } else { 1 }
+    }
+    if (sub == "revoke") { return dispatch_memory_revoke_source_cmd(av, data_dir) }
+    if (sub == "revoke-object") { return dispatch_memory_revoke_object(av, data_dir) }
+    if (sub == "rebuild") {
+        let now_ms = if (av.len >= 3) { mem_parse_u64(av[2], 0) } else { 0 }
+        let rep = memory_store_rebuild_from_persisted(data_dir, now_ms)
+        mem_println("{\"ok\":true,\"executed\":true,\"op\":\"memory\",\"sub\":\"rebuild\",\"report\":${std.json.encode(rep)}}")
+        return 0
+    }
+    if (sub == "count") {
+        let cnt = memory_store_count_docs(db_path)
+        let backing = load_memory_backing(data_dir).len()
+        mem_println("{\"ok\":${cnt >= 0},\"op\":\"memory\",\"sub\":\"count\",\"driver\":\"bsqlite\",\"docs\":$cnt,\"backing_docs\":$backing}")
+        return if (cnt >= 0) { 0 } else { 1 }
+    }
+    mem_println(mem_json_err("unknown_memory_subcommand:$sub"))
+    1
+}
+
+@derive(std.Json)
+pub struct LiveRetrievalEvalReport {
+    pub corpus_docs: u64
+    pub query_count: u64
+    pub answerable_queries: u64
+    pub negative_queries: u64
+    pub lexical: specular_core.EvalMetricsV2
+    pub hybrid: specular_core.EvalMetricsV2
+    pub sqlite_fts5: specular_core.EvalMetricsV2
+    pub selected_default: str
+}
+
+priv fn file_size_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(path)
+    match (st) {
+        .Ok(info) => info.len
+        .Err(_) => 0u64
+    }
+}
+
+pub fn run_live_retrieval_eval(data_dir: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let cmp = specular_core.eval_run_retrieval_comparison_v2()
+    let corpus = specular_core.eval_frozen_corpus()
+    let queries = specular_core.eval_frozen_queries()
+
+    let eval_db = std.path.join(data_dir, "memory_eval_k01.sqlite")
+    let _ = try std.sys.Fs.remove(eval_db)
+    let _ = memory_store_init_or_recover(eval_db, 5000)
+
+    let open_res = try bsqlite.Database.open_rw(eval_db)
+    match (open_res) {
+        .Ok(db) => {
+            let _ = try db.exec("BEGIN TRANSACTION;")
+            let sql = specular_core.memory_sqlite_upsert_sql()
+            for i in 0u64..corpus.len() {
+                let rec = corpus[i]
+                let params = build_memory_upsert_params(rec, 0)
+                let _ = try db.exec_params(sql, params.view_of())
+            }
+            let _ = try db.exec("COMMIT;")
+            bsqlite.Database.close(move db)
+        }
+        .Err(_) => {}
+    }
+
+    let db_bytes = file_size_bytes(eval_db)
+    let fts_acc = specular_core.eval_accum_new(corpus.len(), db_bytes)
+    for q in 0u64..queries.len() {
+        let qc = queries[q]
+        let t0 = std.sys.Clock.now()
+        let hits = memory_store_search_fts(eval_db, qc.query, 6000, 5)
+        let t1 = std.sys.Clock.now()
+        let dt_us = if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 }
+        let ids: Vec<u64> = []
+        for k in 0u64..hits.len() {
+            if (hits[k].score >= specular_core.EVAL_FTS5_MIN_SCORE) {
+                ids.push(hits[k].object_ref.id)
+            }
+        }
+        specular_core.eval_accum_record(mut fts_acc, ids.view_of(), qc.relevant_ids.view_of(), dt_us)
+    }
+    let fts_m = specular_core.eval_accum_finalize(mut fts_acc)
+    let _ = try std.sys.Fs.remove(eval_db)
+
+    let report = LiveRetrievalEvalReport {
+        corpus_docs: corpus.len()
+        query_count: queries.len()
+        answerable_queries: specular_core.EVAL_ANSWERABLE_LEN
+        negative_queries: specular_core.EVAL_NEGATIVE_LEN
+        lexical: cmp.lexical
+        hybrid: cmp.hybrid
+        sqlite_fts5: fts_m
+        selected_default: cmp.selected_default
+    }
+    std.json.encode(report)
 }
