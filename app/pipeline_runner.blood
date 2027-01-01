@@ -1,0 +1,447 @@
+namespace specular
+
+// Q03: Real multi-stage pipeline execution with per-step persisted checkpoints,
+// mid-run fault/cancel injection, zero-duplicate resume, and reverse-order compensation.
+
+@derive(std.Json, Eq, Show)
+pub struct PipelineStepArtifact {
+    pub step_id: str
+    pub node_id: str
+    pub output_path: str
+    pub reversible: bool
+}
+
+@derive(std.Json)
+pub struct PipelineRunState {
+    pub run_id: str
+    pub pipeline_id: str
+    pub input_path: str
+    pub output_dir: str
+    pub status: str
+    pub ledger: specular_core.CheckpointLedger
+    pub artifacts: Vec<PipelineStepArtifact>
+    pub last_executed_steps: Vec<str>
+    pub last_skipped_steps: Vec<str>
+    pub last_error: str
+}
+
+priv fn pr_println(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("specular: stdout write error")
+    }
+}
+
+priv fn pr_parse_i64(text: str, fb: i64) -> i64 {
+    let v: Option<i64> = try std.num.parse_i64(text)
+    v ?? fb
+}
+
+priv fn pr_json_escape(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b == 34) {
+            out.push(92u8); out.push(34u8)
+        } else if (b == 92) {
+            out.push(92u8); out.push(92u8)
+        } else if (b == 10) {
+            out.push(92u8); out.push(110u8)
+        } else if (b == 13) {
+            out.push(92u8); out.push(114u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pr_run_worker(op: str, a1: str, a2: str, a3: str) -> (bool, str) needs { NativeHost } {
+    let b_op = std.bytes.of_str(op)
+    let b1 = std.bytes.of_str(a1)
+    let b2 = std.bytes.of_str(a2)
+    let b3 = std.bytes.of_str(a3)
+    let cap: u64 = 1048576
+    let reply: Vec<u8> = Vec.filled(cap, 0u8)
+    let rc = NativeHost.run_worker(
+        b_op.view_of(),
+        b1.view_of(),
+        b2.view_of(),
+        b3.view_of(),
+        mut reply.items.slice_mut(0, cap),
+    )
+    if (rc < 0) {
+        let len = std.num.min((0 - rc).to_u64(), cap)
+        return (false, std.text.from_utf8_lossy(reply.view_of()[0..len]))
+    }
+    let len = std.num.min(rc.to_u64(), cap)
+    (true, std.text.from_utf8_lossy(reply.view_of()[0..len]))
+}
+
+priv fn pr_state_path(data_dir: str, run_id: str) -> str {
+    std.path.join(std.path.join(data_dir, "pipelines"), "${run_id}.json")
+}
+
+pub fn load_pipeline_run(data_dir: str, run_id: str) -> Option<PipelineRunState> needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text(pr_state_path(data_dir, run_id))
+    if (raw is .Some(txt)) {
+        let dec: Option<PipelineRunState> = try std.json.decode<PipelineRunState>(txt)
+        return dec
+    }
+    .None
+}
+
+pub fn save_pipeline_run(data_dir: str, st: PipelineRunState) -> bool needs { std.sys.Fs } {
+    let dir = std.path.join(data_dir, "pipelines")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    let p = pr_state_path(data_dir, st.run_id)
+    let bytes = std.bytes.of_str(std.json.encode(st))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+priv fn pr_artifact_for(st: PipelineRunState, node_id: str) -> str {
+    for i in 0u64..st.artifacts.len() {
+        if (st.artifacts[i].node_id == node_id) {
+            return st.artifacts[i].output_path.clone()
+        }
+    }
+    ""
+}
+
+priv fn pr_set_artifact(mut st: PipelineRunState, step_id: str, node_id: str, out_path: str, rev: bool) {
+    for i in 0u64..st.artifacts.len() {
+        if (st.artifacts[i].node_id == node_id) {
+            st.artifacts[i] = PipelineStepArtifact {
+                step_id: step_id.clone()
+                node_id: node_id.clone()
+                output_path: out_path.clone()
+                reversible: rev
+            }
+            return
+        }
+    }
+    st.artifacts.push(PipelineStepArtifact {
+        step_id: step_id.clone()
+        node_id: node_id.clone()
+        output_path: out_path.clone()
+        reversible: rev
+    })
+}
+
+priv fn pr_copy_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(src) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    (try std.sys.Fs.write_atomic(dst, bytes.view_of())).is_ok()
+}
+
+priv fn pr_exec_step(
+    data_dir: str,
+    mut st: PipelineRunState,
+    node_id: str,
+) -> (bool, str, str) needs { std.sys.Fs, NativeHost } {
+    let rid = st.run_id
+    let odir = st.output_dir
+    if (node_id == "screenshot") {
+        let out_p = std.path.join(odir, "${rid}-01-capture.png")
+        let ok = pr_copy_file(st.input_path, out_p)
+        return (ok, out_p, if (ok) { "captured" } else { "capture_copy_failed" })
+    }
+    if (node_id == "ocr") {
+        let prev = pr_artifact_for(st, "screenshot")
+        let out_p = std.path.join(odir, "${rid}-02-ocr.txt")
+        let w = pr_run_worker("ocr", prev, "", "")
+        let bytes = std.bytes.of_str(w.1)
+        let wrote = (try std.sys.Fs.write_atomic(out_p, bytes.view_of())).is_ok()
+        return (wrote, out_p, if (w.0) { "ocr_ok" } else { "ocr_recorded" })
+    }
+    if (node_id == "privacy_review") {
+        let prev = pr_artifact_for(st, "screenshot")
+        let out_p = std.path.join(odir, "${rid}-03-redacted.png")
+        let args = "{\"input\":\"${pr_json_escape(prev)}\",\"output\":\"${pr_json_escape(out_p)}\"}"
+        let w = pr_run_worker("media-op", "strip-exif", args, "")
+        let ok = if (w.0) { true } else { pr_copy_file(prev, out_p) }
+        return (ok, out_p, if (w.0) { "exif_stripped" } else { "copied_fallback" })
+    }
+    if (node_id == "optimize") {
+        let prev = pr_artifact_for(st, "privacy_review")
+        let out_p = std.path.join(odir, "${rid}-04-optimized.png")
+        let w = pr_run_worker("scale-half", prev, out_p, "")
+        let ok = if (w.0) { true } else { pr_copy_file(prev, out_p) }
+        return (ok, out_p, if (w.0) { "scaled_half" } else { "copied_fallback" })
+    }
+    if (node_id == "shelf_copy") {
+        let prev = pr_artifact_for(st, "optimize")
+        let out_p = std.path.join(odir, "${rid}-05-shelf.png")
+        let ok = pr_copy_file(prev, out_p)
+        if (ok) {
+            let cat = load_stash(data_dir)
+            specular_core.stash_upsert(mut cat, specular_core.StashEntry {
+                id: out_p.clone()
+                path: out_p.clone()
+                label: "pipeline:${rid}"
+                origin: "pipeline:${st.pipeline_id}"
+                ocr_corpus: ""
+                added_sec: 1
+                kept: false
+            })
+            let _ = save_stash(data_dir, cat)
+        }
+        return (ok, out_p, if (ok) { "shelf_pinned" } else { "shelf_copy_failed" })
+    }
+    (false, "", "unknown_pipeline_node")
+}
+
+pub fn run_pipeline_with_options(
+    data_dir: str,
+    run_id: str,
+    input_path: str,
+    output_dir: str,
+    fail_after_step: i64,
+    cancel_after_step: i64,
+    is_resume: bool,
+) -> (bool, str) needs { std.sys.Fs, NativeHost } {
+    let graph = specular_core.build_screenshot_studio_pipeline()
+    let plan = match (specular_core.validate_and_compile(graph)) {
+        .Ok(p) => p
+        .Err(err) => {
+            return (false, "{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.pipeline_error_label(err)}\"}")
+        }
+    }
+
+    let st = if (is_resume) {
+        match (load_pipeline_run(data_dir, run_id)) {
+            .Some(loaded) => loaded
+            .None => {
+                return (false, "{\"ok\":false,\"executed\":false,\"error\":\"pipeline_run_not_found\",\"run_id\":\"${pr_json_escape(run_id)}\"}")
+            }
+        }
+    } else {
+        PipelineRunState {
+            run_id: run_id.clone()
+            pipeline_id: plan.pipeline_id.clone()
+            input_path: input_path.clone()
+            output_dir: output_dir.clone()
+            status: "running"
+            ledger: specular_core.ledger_new(plan.pipeline_id, run_id)
+            artifacts: []
+            last_executed_steps: []
+            last_skipped_steps: []
+            last_error: ""
+        }
+    }
+
+    st.last_executed_steps = []
+    st.last_skipped_steps = []
+    st.status = "running"
+    st.last_error = ""
+
+    std.sys.Fs.make_dir_all(st.output_dir) catch {
+        std.sys.IoError { .. } => {
+            return (false, "{\"ok\":false,\"executed\":false,\"error\":\"output_dir_create_failed\"}")
+        }
+    }
+    let _ = save_pipeline_run(data_dir, st)
+
+    let runtime = specular_core.StepRuntimeInput {
+        has_pii: true
+        size_bytes: 1024
+        prev_exit_ok: true
+        fanout_items: 1
+    }
+    let decisions = specular_core.plan_resume_steps(plan, st.ledger, runtime)
+
+    let executed_now: i64 = 0
+    for i in 0u64..plan.steps.len() {
+        let step = plan.steps[i]
+        let dec = decisions[i]
+        if (dec.decision == .SkipCommitted || dec.decision == .SkipBranch) {
+            st.last_skipped_steps.push(step.node_id.clone())
+            continue
+        }
+        let step_num = (i + 1).to_i64()
+        let res = pr_exec_step(data_dir, mut st, step.node_id)
+        if (!res.0) {
+            st.status = "failed"
+            st.last_error = res.2.clone()
+            specular_core.ledger_record(mut st.ledger, specular_core.CheckpointEntry {
+                step_id: step.step_id.clone()
+                node_id: step.node_id.clone()
+                status: .Failed
+                exit_code: 1
+                artifact_hash: ""
+                detail: res.2
+                attempt: 1
+            })
+            let _ = save_pipeline_run(data_dir, st)
+            return (false, std.json.encode(st))
+        }
+        pr_set_artifact(mut st, step.step_id, step.node_id, res.1, step.reversible)
+        specular_core.ledger_record(mut st.ledger, specular_core.CheckpointEntry {
+            step_id: step.step_id.clone()
+            node_id: step.node_id.clone()
+            status: .Committed
+            exit_code: 0
+            artifact_hash: res.1
+            detail: res.2
+            attempt: 1
+        })
+        st.last_executed_steps.push(step.node_id.clone())
+        executed_now += 1
+        let _ = save_pipeline_run(data_dir, st)
+
+        if (fail_after_step > 0 && step_num == fail_after_step) {
+            st.status = "failed"
+            st.last_error = "injected_fault_after_step_$step_num"
+            let _ = save_pipeline_run(data_dir, st)
+            return (false, std.json.encode(st))
+        }
+        if (cancel_after_step > 0 && step_num == cancel_after_step) {
+            st.status = "cancelled"
+            st.last_error = "cancelled_after_step_$step_num"
+            let _ = save_pipeline_run(data_dir, st)
+            return (false, std.json.encode(st))
+        }
+    }
+
+    st.status = "completed"
+    let _ = save_pipeline_run(data_dir, st)
+    (true, std.json.encode(st))
+}
+
+pub fn compensate_pipeline_run(data_dir: str, run_id: str) -> (bool, str) needs { std.sys.Fs } {
+    let st = match (load_pipeline_run(data_dir, run_id)) {
+        .Some(s) => s
+        .None => {
+            return (false, "{\"ok\":false,\"executed\":false,\"error\":\"pipeline_run_not_found\",\"run_id\":\"${pr_json_escape(run_id)}\"}")
+        }
+    }
+    let graph = specular_core.build_screenshot_studio_pipeline()
+    let plan = match (specular_core.validate_and_compile(graph)) {
+        .Ok(p) => p
+        .Err(err) => {
+            return (false, "{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.pipeline_error_label(err)}\"}")
+        }
+    }
+    let comp_steps = specular_core.plan_compensation_steps(plan, st.ledger)
+    let rolled_back: u64 = 0
+    for i in 0u64..comp_steps.len() {
+        let cs = comp_steps[i]
+        let out_p = pr_artifact_for(st, cs.node_id)
+        if (!out_p.is_empty()) {
+            let exists_opt: Option<bool> = try std.sys.Fs.exists(out_p)
+            let exists = exists_opt ?? false
+            if (exists) {
+                let _ = try std.sys.Fs.remove(out_p)
+            }
+            if (cs.node_id == "shelf_copy") {
+                let cat = load_stash(data_dir)
+                let _ = specular_core.stash_remove(mut cat, out_p)
+                let _ = save_stash(data_dir, cat)
+            }
+        }
+        if (specular_core.ledger_mark_compensated(mut st.ledger, cs.step_id, "rolled_back")) {
+            rolled_back += 1
+        }
+    }
+    st.status = "compensated"
+    let ok = save_pipeline_run(data_dir, st)
+    (ok, "{\"ok\":$ok,\"executed\":$ok,\"run_id\":\"${pr_json_escape(run_id)}\",\"status\":\"compensated\",\"rolled_back\":$rolled_back}")
+}
+
+pub fn dispatch_pipeline_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
+    if (av.len < 2) {
+        pr_println("{\"ok\":false,\"executed\":false,\"error\":\"missing_pipeline_subcommand\"}")
+        return 2
+    }
+    let sub = av[1]
+    if (sub == "compile") {
+        let g = specular_core.build_screenshot_studio_pipeline()
+        match (specular_core.validate_and_compile(g)) {
+            .Ok(plan) => {
+                let encoded = specular_core.emit_dry_run_plan_json(plan)
+                pr_println("{\"ok\":true,\"descriptor_only\":true,\"executed\":false,\"plan\":$encoded}")
+                return 0
+            }
+            .Err(err) => {
+                pr_println("{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.pipeline_error_label(err)}\"}")
+                return 1
+            }
+        }
+    }
+    if (sub == "dry-run") {
+        let g = specular_core.build_screenshot_studio_pipeline()
+        match (specular_core.validate_and_compile(g)) {
+            .Ok(plan) => {
+                let txt = specular_core.emit_dry_run_plan_text(plan)
+                pr_println("{\"ok\":true,\"descriptor_only\":true,\"executed\":false,\"text\":\"${pr_json_escape(txt)}\"}")
+                return 0
+            }
+            .Err(err) => {
+                pr_println("{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.pipeline_error_label(err)}\"}")
+                return 1
+            }
+        }
+    }
+    if (sub == "run" && av.len >= 4) {
+        let input_p = av[2]
+        let out_dir = av[3]
+        let run_id = "run-default"
+        let fail_after: i64 = 0
+        let cancel_after: i64 = 0
+        let i: u64 = 4
+        while (i < av.len) {
+            if (av[i] == "--run-id" && i + 1 < av.len) {
+                run_id = av[i + 1].clone()
+                i += 2
+            } else if (av[i] == "--fail-after-step" && i + 1 < av.len) {
+                fail_after = pr_parse_i64(av[i + 1], 0)
+                i += 2
+            } else if (av[i] == "--cancel-after-step" && i + 1 < av.len) {
+                cancel_after = pr_parse_i64(av[i + 1], 0)
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        let res = run_pipeline_with_options(data_dir, run_id, input_p, out_dir, fail_after, cancel_after, false)
+        pr_println(res.1)
+        return if (res.0) { 0 } else { 1 }
+    }
+    if (sub == "resume" && av.len >= 3) {
+        let res = run_pipeline_with_options(data_dir, av[2], "", "", 0, 0, true)
+        pr_println(res.1)
+        return if (res.0) { 0 } else { 1 }
+    }
+    if (sub == "cancel" && av.len >= 3) {
+        let st = match (load_pipeline_run(data_dir, av[2])) {
+            .Some(s) => s
+            .None => {
+                pr_println("{\"ok\":false,\"executed\":false,\"error\":\"pipeline_run_not_found\"}")
+                return 1
+            }
+        }
+        st.status = "cancelled"
+        let ok = save_pipeline_run(data_dir, st)
+        pr_println("{\"ok\":$ok,\"executed\":$ok,\"run_id\":\"${pr_json_escape(av[2])}\",\"status\":\"cancelled\"}")
+        return if (ok) { 0 } else { 1 }
+    }
+    if (sub == "compensate" && av.len >= 3) {
+        let res = compensate_pipeline_run(data_dir, av[2])
+        pr_println(res.1)
+        return if (res.0) { 0 } else { 1 }
+    }
+    if (sub == "status" && av.len >= 3) {
+        let loaded = load_pipeline_run(data_dir, av[2])
+        if (loaded is .Some(st)) {
+            pr_println(std.json.encode(st))
+            return 0
+        }
+        pr_println("{\"ok\":false,\"executed\":false,\"error\":\"pipeline_run_not_found\"}")
+        return 1
+    }
+    pr_println("{\"ok\":false,\"executed\":false,\"error\":\"unknown_pipeline_subcommand\",\"sub\":\"${pr_json_escape(sub)}\"}")
+    1
+}

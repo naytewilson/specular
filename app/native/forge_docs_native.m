@@ -1,4 +1,5 @@
 #import "forge_docs_native.h"
+#import "worker_supervisor.h"
 
 #import <AppKit/AppKit.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -277,4 +278,101 @@ BOOL SpecularDocsPathsCollideUnicode(NSString *a, NSString *b) {
     if (!a || !b) return NO;
     return [[a precomposedStringWithCanonicalMapping]
             isEqualToString:[b precomposedStringWithCanonicalMapping]];
+}
+
+static NSString *sdn_dict_to_json(NSDictionary *dict) {
+    if (!dict) return @"{\"ok\":false,\"executed\":false,\"error\":\"null_result\"}";
+    NSData *d = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
+    if (!d) return @"{\"ok\":false,\"executed\":false,\"error\":\"json_encode_failed\"}";
+    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+}
+
+static NSDictionary *sdn_parse_args(NSString *argsJson) {
+    if (!argsJson || argsJson.length == 0) return @{};
+    NSData *d = [argsJson dataUsingEncoding:NSUTF8StringEncoding];
+    if (!d) return @{};
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+}
+
+NSString *SpecularDocsDispatchWorkerJSON(NSString *subOp, NSString *argsJson, BOOL *okOut) {
+    NSString *op = subOp ?: @"";
+    NSDictionary *args = sdn_parse_args(argsJson);
+    NSDictionary *res = nil;
+
+    if ([op isEqualToString:@"pdf-merge"]) {
+        NSArray *inputs = [args[@"inputs"] isKindOfClass:[NSArray class]] ? args[@"inputs"] : @[];
+        NSString *outPath = [args[@"output"] isKindOfClass:[NSString class]] ? args[@"output"] : @"";
+        BOOL overwrite = args[@"overwrite"] ? [args[@"overwrite"] boolValue] : NO;
+        res = SpecularDocsMergePDFs(inputs, outPath, overwrite);
+    } else if ([op isEqualToString:@"pdf-split"]) {
+        NSString *inPath = [args[@"input"] isKindOfClass:[NSString class]] ? args[@"input"] : @"";
+        NSString *outPath = [args[@"output"] isKindOfClass:[NSString class]] ? args[@"output"] : @"";
+        NSInteger startP = args[@"start_page"] ? [args[@"start_page"] integerValue] : 1;
+        NSInteger endP = args[@"end_page"] ? [args[@"end_page"] integerValue] : startP;
+        BOOL overwrite = args[@"overwrite"] ? [args[@"overwrite"] boolValue] : NO;
+        res = SpecularDocsSplitPDF(inPath, outPath, startP, endP, overwrite);
+    } else if ([op isEqualToString:@"pdf-annotate"]) {
+        NSString *inPath = [args[@"input"] isKindOfClass:[NSString class]] ? args[@"input"] : @"";
+        NSString *outPath = [args[@"output"] isKindOfClass:[NSString class]] ? args[@"output"] : @"";
+        NSInteger page = args[@"page"] ? [args[@"page"] integerValue] : 1;
+        NSString *kind = [args[@"kind"] isKindOfClass:[NSString class]] ? args[@"kind"] : @"note";
+        NSString *text = [args[@"text"] isKindOfClass:[NSString class]] ? args[@"text"] : @"";
+        BOOL overwrite = args[@"overwrite"] ? [args[@"overwrite"] boolValue] : NO;
+        CGRect rect = CGRectMake(
+            args[@"x"] ? [args[@"x"] doubleValue] : 72.0,
+            args[@"y"] ? [args[@"y"] doubleValue] : 720.0,
+            args[@"w"] ? [args[@"w"] doubleValue] : 220.0,
+            args[@"h"] ? [args[@"h"] doubleValue] : 36.0
+        );
+        res = SpecularDocsAnnotatePDF(inPath, outPath, page, kind, text, rect, overwrite);
+    } else if ([op isEqualToString:@"pdf-ocr"]) {
+        NSString *inPath = [args[@"input"] isKindOfClass:[NSString class]] ? args[@"input"] : @"";
+        NSInteger maxPages = args[@"max_pages"] ? [args[@"max_pages"] integerValue] : 0;
+        res = SpecularDocsOCRPDFToJSON(inPath, maxPages);
+    } else if ([op isEqualToString:@"checksum"]) {
+        NSString *inPath = [args[@"input"] isKindOfClass:[NSString class]] ? args[@"input"] : @"";
+        res = SpecularDocsChecksumFile(inPath);
+    } else if ([op isEqualToString:@"zip-extract"] || [op isEqualToString:@"tar-extract"]) {
+        NSString *inPath = [args[@"input"] isKindOfClass:[NSString class]] ? args[@"input"] : @"";
+        NSString *destDir = [args[@"output"] isKindOfClass:[NSString class]] ? args[@"output"] : @"";
+        if (inPath.length == 0 || destDir.length == 0) {
+            if (okOut) *okOut = NO;
+            return sdn_dict_to_json(@{@"ok": @NO, @"executed": @NO, @"error": @"missing_input_or_output"});
+        }
+        [[NSFileManager defaultManager] createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
+        SpecularSupervisorOptions *opts = [[SpecularSupervisorOptions alloc] init];
+        opts.timeoutSeconds = 30.0;
+        opts.maxStdoutBytes = 512U * 1024U;
+        opts.maxStderrBytes = 256U * 1024U;
+        opts.requireJsonOk = NO;
+        SpecularSupervisorResult *sr = nil;
+        if ([op isEqualToString:@"zip-extract"]) {
+            sr = SpecularSupervisorRun(@"/usr/bin/unzip", @[@"-o", @"-q", inPath, @"-d", destDir], opts);
+        } else {
+            sr = SpecularSupervisorRun(@"/usr/bin/tar", @[@"-xf", inPath, @"-C", destDir], opts);
+        }
+        res = @{
+            @"ok": @(sr.ok),
+            @"op": op,
+            @"output": destDir,
+            @"exit_code": @(sr.exitCode),
+            @"error": sr.ok ? @"" : (sr.errorReason ?: sr.stderrString ?: @"extract_failed")
+        };
+    } else {
+        if (okOut) *okOut = NO;
+        return sdn_dict_to_json(@{
+            @"ok": @NO,
+            @"executed": @NO,
+            @"error": @"unknown_docs_subcommand",
+            @"sub": op
+        });
+    }
+
+    NSMutableDictionary *out = [res mutableCopy];
+    BOOL ok = [out[@"ok"] boolValue];
+    out[@"executed"] = @(ok);
+    out[@"descriptor_only"] = @(NO);
+    if (okOut) *okOut = ok;
+    return sdn_dict_to_json(out);
 }

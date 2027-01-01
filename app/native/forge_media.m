@@ -685,3 +685,93 @@ NSDictionary *SpecularMediaExtractNormalizeAudio(NSString *inPath,
 
     return @{ @"ok": @(NO), @"error": @"unsupported_audio_format", @"format": format ?: @"" };
 }
+
+static NSString *sm_dict_to_json(NSDictionary *dict) {
+    if (!dict) return @"{\"ok\":false,\"executed\":false,\"error\":\"null_result\"}";
+    NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
+    if (!data) return @"{\"ok\":false,\"executed\":false,\"error\":\"json_encode_failed\"}";
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+static NSDictionary *sm_parse_json_dict(NSString *raw) {
+    if (!raw || raw.length == 0) return @{};
+    NSData *d = [raw dataUsingEncoding:NSUTF8StringEncoding];
+    if (!d) return @{};
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : @{};
+}
+
+NSString *SpecularMediaDispatchWorkerJSON(NSString *subOp, NSString *argsJson, BOOL *okOut) {
+    NSString *op = subOp ?: @"";
+    if ([op isEqualToString:@"capabilities"]) {
+        NSString *base = SpecularMediaProbeCapabilitiesJSON();
+        NSMutableDictionary *d = [sm_parse_json_dict(base) mutableCopy];
+        d[@"descriptor_only"] = @(YES);
+        d[@"executed"] = @(NO);
+        if (okOut) *okOut = [d[@"ok"] boolValue];
+        return sm_dict_to_json(d);
+    }
+
+    NSDictionary *args = sm_parse_json_dict(argsJson);
+    NSString *inPath = [args[@"input"] isKindOfClass:[NSString class]] ? args[@"input"] : @"";
+    NSString *outPath = [args[@"output"] isKindOfClass:[NSString class]] ? args[@"output"] : @"";
+    NSDictionary *res = nil;
+
+    if ([op isEqualToString:@"convert"]) {
+        NSString *fmt = [args[@"format"] isKindOfClass:[NSString class]] ? args[@"format"] : @"";
+        if (fmt.length == 0) fmt = [[outPath pathExtension] lowercaseString];
+        int maxW = args[@"max_width"] ? [args[@"max_width"] intValue] : 0;
+        int maxH = args[@"max_height"] ? [args[@"max_height"] intValue] : 0;
+        double q = args[@"quality"] ? [args[@"quality"] doubleValue] : 0.92;
+        BOOL strip = args[@"strip_metadata"] ? [args[@"strip_metadata"] boolValue] : NO;
+        res = SpecularMediaConvertImage(inPath, outPath, fmt, maxW, maxH, q, strip);
+    } else if ([op isEqualToString:@"resize"]) {
+        NSString *fmt = [args[@"format"] isKindOfClass:[NSString class]] ? args[@"format"] : @"";
+        if (fmt.length == 0) fmt = [[outPath pathExtension] lowercaseString];
+        if (fmt.length == 0) fmt = @"png";
+        int maxW = args[@"max_width"] ? [args[@"max_width"] intValue] : 0;
+        int maxH = args[@"max_height"] ? [args[@"max_height"] intValue] : 0;
+        res = SpecularMediaConvertImage(inPath, outPath, fmt, maxW, maxH, 0.92, NO);
+    } else if ([op isEqualToString:@"strip-exif"]) {
+        res = SpecularMediaStripMetadata(inPath, outPath);
+    } else if ([op isEqualToString:@"transcode"]) {
+        NSString *codec = [args[@"codec"] isKindOfClass:[NSString class]] ? args[@"codec"] : @"h264";
+        res = SpecularMediaTranscodeVideo(inPath, outPath, codec, 0.0, 0.0);
+    } else if ([op isEqualToString:@"trim"]) {
+        NSString *codec = [args[@"codec"] isKindOfClass:[NSString class]] ? args[@"codec"] : @"h264";
+        double startSec = args[@"start_sec"] ? [args[@"start_sec"] doubleValue] : 0.0;
+        double durSec = args[@"duration_sec"] ? [args[@"duration_sec"] doubleValue] : 0.0;
+        res = SpecularMediaTranscodeVideo(inPath, outPath, codec, startSec, durSec);
+    } else if ([op isEqualToString:@"extract-audio"]) {
+        NSString *fmt = [args[@"format"] isKindOfClass:[NSString class]] ? args[@"format"] : @"";
+        if (fmt.length == 0) fmt = [[outPath pathExtension] lowercaseString];
+        if (fmt.length == 0) fmt = @"m4a";
+        res = SpecularMediaExtractNormalizeAudio(inPath, outPath, fmt, NO, -1.0, -14.0);
+    } else if ([op isEqualToString:@"normalize-audio"]) {
+        NSString *fmt = [args[@"format"] isKindOfClass:[NSString class]] ? args[@"format"] : @"";
+        if (fmt.length == 0) fmt = [[outPath pathExtension] lowercaseString];
+        if (fmt.length == 0) fmt = @"wav";
+        double tp = args[@"target_peak_db"] ? [args[@"target_peak_db"] doubleValue] : -1.0;
+        double tr = args[@"target_rms_db"] ? [args[@"target_rms_db"] doubleValue] : -14.0;
+        res = SpecularMediaExtractNormalizeAudio(inPath, outPath, fmt, YES, tp, tr);
+    } else if ([op isEqualToString:@"verify-image"]) {
+        res = SpecularMediaVerifyImage(inPath);
+    } else if ([op isEqualToString:@"verify-av"]) {
+        res = SpecularMediaVerifyAV(inPath);
+    } else {
+        if (okOut) *okOut = NO;
+        return sm_dict_to_json(@{
+            @"ok": @(NO),
+            @"executed": @(NO),
+            @"error": @"unknown_media_subcommand",
+            @"sub": op
+        });
+    }
+
+    NSMutableDictionary *out = [res mutableCopy];
+    BOOL ok = [out[@"ok"] boolValue];
+    out[@"executed"] = @(ok);
+    out[@"descriptor_only"] = @(NO);
+    if (okOut) *okOut = ok;
+    return sm_dict_to_json(out);
+}
