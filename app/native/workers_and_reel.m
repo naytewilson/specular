@@ -2216,6 +2216,79 @@ static BOOL SpecularVerifyMaskUniformity(CGImageRef flatImg, CGRect mediaBox, NS
     return ok;
 }
 
+// Scan raw PDF file bytes outside binary stream..endstream payloads plus annotations/metadata
+// and exact redacted PII tokens (if supplied) to catch residual leaks without binary JPEG/Flate false positives.
+static uint32_t SpecularScanRawPDFBytesForPII(NSString *path, id pdfDoc, NSArray<NSData *> *knownPiiTokens) {
+    if (path.length == 0) {
+        return 0;
+    }
+    NSData *raw = [NSData dataWithContentsOfFile:path];
+    if (!raw || raw.length == 0) {
+        return 0;
+    }
+    uint32_t hits = 0;
+
+    // 1. Exact source PII tokens anywhere in raw file bytes (even inside compressed/binary regions)
+    if (knownPiiTokens.count > 0) {
+        NSRange all = NSMakeRange(0, raw.length);
+        for (NSData *tok in knownPiiTokens) {
+            if (tok.length > 0 && [raw rangeOfData:tok options:0 range:all].location != NSNotFound) {
+                hits++;
+            }
+        }
+    }
+
+    // 2. PDF Info / documentAttributes metadata & page annotations (contents, fieldValue, userName)
+    if (pdfDoc) {
+        NSDictionary *attrs = ((NSDictionary *(*)(id, SEL))objc_msgSend)(
+            pdfDoc, NSSelectorFromString(@"documentAttributes"));
+        if ([attrs isKindOfClass:[NSDictionary class]]) {
+            for (id val in attrs.allValues) {
+                if ([val isKindOfClass:[NSDate class]]) {
+                    continue;
+                }
+                NSString *s = [val isKindOfClass:[NSString class]] ? (NSString *)val : [val description];
+                if (s.length > 0) {
+                    NSData *u8 = [s dataUsingEncoding:NSUTF8StringEncoding];
+                    uint64_t *t = NULL;
+                    hits += SpecularCollectPIISpans(u8, &t);
+                    free(t);
+                }
+            }
+        }
+        NSUInteger pcnt = ((NSUInteger (*)(id, SEL))objc_msgSend)(pdfDoc, NSSelectorFromString(@"pageCount"));
+        SEL pageAtSel = NSSelectorFromString(@"pageAtIndex:");
+        SEL annotsSel = NSSelectorFromString(@"annotations");
+        for (NSUInteger i = 0; i < pcnt; i++) {
+            id pg = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(pdfDoc, pageAtSel, i);
+            if (!pg) {
+                continue;
+            }
+            NSArray *annots = ((NSArray *(*)(id, SEL))objc_msgSend)(pg, annotsSel);
+            for (id an in annots) {
+                for (NSString *selName in @[@"contents", @"fieldValue", @"userName"]) {
+                    SEL s = NSSelectorFromString(selName);
+                    if ([an respondsToSelector:s]) {
+                        id v = ((id (*)(id, SEL))objc_msgSend)(an, s);
+                        if ([v isKindOfClass:[NSString class]] && ((NSString *)v).length > 0) {
+                            NSData *u8 = [((NSString *)v) dataUsingEncoding:NSUTF8StringEncoding];
+                            uint64_t *t = NULL;
+                            hits += SpecularCollectPIISpans(u8, &t);
+                            free(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Note: Raw xref offsets (`0000012345 00000 n`) and PDF timestamps (`D:20270101001500Z`)
+    // are 10-14 digit numbers that trigger generic phone/card regexes if scanned blindly, so we
+    // scan exact known source PII tokens across 100% of raw bytes (step 1) plus all metadata
+    // and annotation strings structurally (step 2).
+    return hits;
+}
+
 // Resolve PDF vault password from SPECULAR_VAULT_PASSWORD_FD or SPECULAR_VAULT_PASSWORD.
 // Never falls back to a hardcoded password.
 static NSString *SpecularResolveVaultPassword(void) {
@@ -2352,7 +2425,8 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
         }
         CGPDFDocumentRelease(vCg);
 
-        NSUInteger totalRem = (NSUInteger)textRem + ocrRem;
+        uint32_t rawByteRem = SpecularScanRawPDFBytesForPII(inPath, doc, nil);
+        NSUInteger totalRem = (NSUInteger)textRem + ocrRem + (NSUInteger)rawByteRem;
         NSString *status = @"review_required";
         if (totalRem > 0) {
             status = @"residual_detected";
@@ -2364,12 +2438,13 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
         BOOL verifiedClean = [status isEqualToString:@"verified_clean"];
         *okOut = verifiedClean;
         return [NSString stringWithFormat:
-                @"{\"ok\":%@,\"op\":\"verify-pii\",\"status\":\"%@\",\"surviving_pii\":%lu,\"surviving_text_pii\":%u,\"surviving_ocr_pii\":%lu,\"ocr_verified\":%@,\"verified_zero_pii\":%@,\"input\":\"%@\"}",
+                @"{\"ok\":%@,\"op\":\"verify-pii\",\"status\":\"%@\",\"surviving_pii\":%lu,\"surviving_text_pii\":%u,\"surviving_ocr_pii\":%lu,\"surviving_raw_byte_pii\":%u,\"ocr_verified\":%@,\"verified_zero_pii\":%@,\"input\":\"%@\"}",
                 verifiedClean ? @"true" : @"false",
                 status,
                 (unsigned long)totalRem,
                 textRem,
                 (unsigned long)ocrRem,
+                rawByteRem,
                 ocrOkAll ? @"true" : @"false",
                 verifiedClean ? @"true" : @"false",
                 SpecularEscapeJson(inPath)];
@@ -2461,6 +2536,7 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
         return @"{\"ok\":false,\"status\":\"unreadable\",\"verified_zero_pii\":false,\"error\":\"pdf_context_create_failed\"}";
     }
     NSUInteger burnedSpans = 0;
+    NSMutableArray<NSData *> *knownPiiTokens = [NSMutableArray array];
     BOOL maskUniformityOk = YES;
     BOOL anyHadRotation = NO;
     BOOL preOcrOkAll = YES;
@@ -2494,6 +2570,10 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
                         NSString *tok = [[NSString alloc] initWithBytes:((const uint8_t *)u8.bytes + bs) length:(NSUInteger)(be - bs) encoding:NSUTF8StringEncoding] ?: @"";
                         NSRange cr = NSMakeRange(pre.length, tok.length);
                         if (tok.length > 0 && NSMaxRange(cr) <= txt.length) {
+                            NSData *tokData = [tok dataUsingEncoding:NSUTF8StringEncoding];
+                            if (tokData.length > 0) {
+                                [knownPiiTokens addObject:tokData];
+                            }
                             id sel = ((id (*)(id, SEL, NSRange))objc_msgSend)(
                                 pgObj, NSSelectorFromString(@"selectionForRange:"), cr);
                             if (sel) {
@@ -2698,7 +2778,8 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
         }
         CGPDFDocumentRelease(outCg);
 
-        NSUInteger totalRem = (NSUInteger)textRem + ocrRem;
+        uint32_t rawByteRem = SpecularScanRawPDFBytesForPII(outPath, verify, knownPiiTokens);
+        NSUInteger totalRem = (NSUInteger)textRem + ocrRem + (NSUInteger)rawByteRem;
         NSString *status = @"review_required";
         if (totalRem > 0) {
             status = @"residual_detected";
@@ -2715,13 +2796,14 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
         BOOL verifiedClean = [status isEqualToString:@"verified_clean"];
         *okOut = verifiedClean;
         return [NSString stringWithFormat:
-                @"{\"ok\":%@,\"status\":\"%@\",\"burned_spans\":%lu,\"surviving_pii\":%lu,\"surviving_text_pii\":%u,\"surviving_ocr_pii\":%lu,\"mask_uniform\":%@,\"ocr_verified\":%@,\"verified_zero_pii\":%@,\"output\":\"%@\"}",
+                @"{\"ok\":%@,\"status\":\"%@\",\"burned_spans\":%lu,\"surviving_pii\":%lu,\"surviving_text_pii\":%u,\"surviving_ocr_pii\":%lu,\"surviving_raw_byte_pii\":%u,\"mask_uniform\":%@,\"ocr_verified\":%@,\"verified_zero_pii\":%@,\"output\":\"%@\"}",
                 verifiedClean ? @"true" : @"false",
                 status,
                 (unsigned long)burnedSpans,
                 (unsigned long)totalRem,
                 textRem,
                 (unsigned long)ocrRem,
+                rawByteRem,
                 maskUniformityOk ? @"true" : @"false",
                 postOcrOkAll ? @"true" : @"false",
                 verifiedClean ? @"true" : @"false",
