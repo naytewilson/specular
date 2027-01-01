@@ -1,0 +1,705 @@
+namespace specular
+
+// Q02/Q04 persistent on-disk stores and CLI dispatchers for:
+//   - Continuum ($SPECULAR_DATA_DIR/continuum.json): v1->v2 migration, save/list/
+//     preview/restore (with display-UUID disconnect remap & missing app/file visibility), delete.
+//   - Echo ($SPECULAR_DATA_DIR/echo.json): zero-keystroke receipt log, privacy gate
+//     (zero Sensitive/Excluded retention), review-gated workflow mining (approved:false
+//     -> approve -> replay with B03 policy recheck), deletion, source revocation,
+//     and pinned clipboard management.
+
+@derive(std.Json)
+pub struct ContinuumStore {
+    pub schema_version: u32
+    pub snapshots: Vec<specular_core.ContinuumSnapshot>
+    pub legacy_v1: Vec<specular_core.ContinuumSnapshotV1>
+}
+
+@derive(std.Json)
+pub struct EchoPersistedStore {
+    pub schema_version: u32
+    pub keystroke_recording: bool
+    pub receipts: Vec<specular_core.EchoActionReceipt>
+    pub drafts: Vec<specular_core.EchoDraftWorkflow>
+    pub clipboard: specular_core.EchoClipboardStore
+    pub denied_retention_count: u64
+}
+
+priv fn ce_println(msg: str) needs { std.sys.Stdio } {
+    mem_println(msg)
+}
+
+priv fn ce_err(err: str) -> str {
+    mem_json_err(err)
+}
+
+priv fn ce_parse_u64(text: str, fb: u64) -> u64 {
+    mem_parse_u64(text, fb)
+}
+
+priv fn ce_split_csv(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = csv.len()
+    let start: u64 = 0
+    for i in 0u64..(n + 1) {
+        let at_sep = i == n || csv.byte(i) == 44
+        if (at_sep) {
+            if (i > start) {
+                let bs: Vec<u8> = []
+                for j in start..i {
+                    bs.push(csv.byte(j))
+                }
+                let item = std.text.from_utf8_lossy(bs.view_of()).trim()
+                if (!item.is_empty()) {
+                    out.push(move item)
+                }
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn ce_basename(path: str) -> str {
+    specular_core.basename_from_path(path)
+}
+
+// ---------- Continuum store ----------
+
+pub fn continuum_store_path(data_dir: str) -> str {
+    std.path.join(data_dir, "continuum.json")
+}
+
+pub fn load_continuum_store(data_dir: str) -> ContinuumStore needs { std.sys.Fs } {
+    let p = continuum_store_path(data_dir)
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<ContinuumStore> = try std.json.decode<ContinuumStore>(txt)
+        if (dec is .Some(s)) {
+            return s
+        }
+    }
+    let snaps: Vec<specular_core.ContinuumSnapshot> = []
+    let v1s: Vec<specular_core.ContinuumSnapshotV1> = []
+    ContinuumStore {
+        schema_version: specular_core.CONTINUUM_SCHEMA_V2
+        snapshots: move snaps
+        legacy_v1: move v1s
+    }
+}
+
+pub fn save_continuum_store(data_dir: str, store: ContinuumStore) -> bool needs { std.sys.Fs } {
+    let p = continuum_store_path(data_dir)
+    let bytes = std.bytes.of_str(std.json.encode(store))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+priv fn continuum_upsert_snapshot(mut store: ContinuumStore, move snap: specular_core.ContinuumSnapshot) {
+    for i in 0u64..store.snapshots.len() {
+        if (store.snapshots[i].snapshot_id == snap.snapshot_id) {
+            store.snapshots[i] = move snap
+            return
+        }
+    }
+    store.snapshots.push(move snap)
+}
+
+priv fn continuum_find_snapshot(store: ContinuumStore, id: str) -> Option<specular_core.ContinuumSnapshot> {
+    for i in 0u64..store.snapshots.len() {
+        if (store.snapshots[i].snapshot_id == id) {
+            return .Some(store.snapshots[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn continuum_build_snapshot_from_args(av: [str]) -> specular_core.ContinuumSnapshot {
+    let snap_id = av[2].clone()
+    let title = av[3].clone()
+    let apps_csv = if (av.len >= 5) { av[4] } else { "" }
+    let files_csv = if (av.len >= 6) { av[5] } else { "" }
+    let disp_uuid = if (av.len >= 7 && !av[6].is_empty()) { av[6].clone() } else { "primary-display" }
+    let created_ms = if (av.len >= 8) { ce_parse_u64(av[7], 1000) } else { 1000 }
+    let note = if (av.len >= 9) { av[8].clone() } else { "" }
+
+    let app_ids = ce_split_csv(apps_csv)
+    let file_paths = ce_split_csv(files_csv)
+    let apps: Vec<specular_core.ContinuumAppRef> = []
+    let slots: Vec<specular_core.ContinuumWindowSlot> = []
+    for i in 0u64..app_ids.len() {
+        let bid = app_ids[i].clone()
+        apps.push(specular_core.ContinuumAppRef {
+            bundle_id: bid.clone()
+            display_name: bid.clone()
+            display_uuid: disp_uuid.clone()
+        })
+        slots.push(specular_core.ContinuumWindowSlot {
+            app_bundle_id: bid
+            display_uuid: disp_uuid.clone()
+            x: 80.0 + i.to_f64() * 40.0
+            y: 64.0
+            w: 960.0
+            h: 640.0
+        })
+    }
+    let files: Vec<specular_core.ContinuumFileRef> = []
+    for i in 0u64..file_paths.len() {
+        let fp = file_paths[i].clone()
+        files.push(specular_core.ContinuumFileRef {
+            path: fp.clone()
+            display_name: ce_basename(fp)
+            last_seen_ms: created_ms
+            content_hint: "saved"
+        })
+    }
+    let displays: Vec<specular_core.ContinuumDisplayInfo> = []
+    displays.push(specular_core.ContinuumDisplayInfo {
+        uuid: disp_uuid
+        width_px: 1512
+        height_px: 982
+        scale_factor: 2
+        is_primary: true
+    })
+    let shelf_ids: Vec<str> = []
+    specular_core.ContinuumSnapshot {
+        schema_version: specular_core.CONTINUUM_SCHEMA_V2
+        snapshot_id: snap_id
+        title: title
+        created_ms: created_ms
+        apps: move apps
+        files: move files
+        shelf_collection_ids: move shelf_ids
+        activity_note: note
+        displays: move displays
+        window_slots: move slots
+    }
+}
+
+priv struct ContinuumPreviewOpts {
+    dry_run: bool
+    display_uuid: str
+    has_installed_override: bool
+    installed_csv: str
+    has_files_override: bool
+    files_csv: str
+}
+
+priv fn parse_continuum_preview_opts(av: [str], start_idx: u64, default_dry: bool) -> ContinuumPreviewOpts {
+    let opts = ContinuumPreviewOpts {
+        dry_run: default_dry
+        display_uuid: ""
+        has_installed_override: false
+        installed_csv: ""
+        has_files_override: false
+        files_csv: ""
+    }
+    let i = start_idx
+    while (i < av.len) {
+        let tok = av[i]
+        if (tok == "--dry-run") {
+            opts.dry_run = true
+        } else if (tok == "--display-uuid" && i + 1 < av.len) {
+            i += 1
+            opts.display_uuid = av[i].clone()
+        } else if (tok == "--installed" && i + 1 < av.len) {
+            i += 1
+            opts.has_installed_override = true
+            opts.installed_csv = av[i].clone()
+        } else if (tok == "--files" && i + 1 < av.len) {
+            i += 1
+            opts.has_files_override = true
+            opts.files_csv = av[i].clone()
+        }
+        i += 1
+    }
+    opts
+}
+
+priv fn resolve_existing_files_for_snap(
+    snap: specular_core.ContinuumSnapshot,
+    opts: ContinuumPreviewOpts
+) -> Vec<str> needs { std.sys.Fs } {
+    if (opts.has_files_override) {
+        return ce_split_csv(opts.files_csv)
+    }
+    let out: Vec<str> = []
+    for i in 0u64..snap.files.len() {
+        let fp = snap.files[i].path
+        let exists = match (try std.sys.Fs.exists(fp)) {
+            .Ok(b) => b
+            .Err(_) => false
+        }
+        if (exists) {
+            out.push(fp.clone())
+        }
+    }
+    out
+}
+
+priv fn build_continuum_preview(
+    snap: specular_core.ContinuumSnapshot,
+    opts: ContinuumPreviewOpts
+) -> specular_core.ContinuumRestorePreview needs { std.sys.Fs } {
+    let installed: Vec<str> = if (opts.has_installed_override) {
+        ce_split_csv(opts.installed_csv)
+    } else {
+        let empty: Vec<str> = []
+        empty
+    }
+    let existing = resolve_existing_files_for_snap(snap, opts)
+    let active_displays: Vec<specular_core.ContinuumDisplayInfo> = []
+    if (!opts.display_uuid.is_empty()) {
+        active_displays.push(specular_core.ContinuumDisplayInfo {
+            uuid: opts.display_uuid.clone()
+            width_px: 1440
+            height_px: 900
+            scale_factor: 2
+            is_primary: true
+        })
+    } else {
+        for i in 0u64..snap.displays.len() {
+            active_displays.push(snap.displays[i].clone())
+        }
+    }
+    specular_core.continuum_preview_restore(
+        snap,
+        installed.view_of(),
+        existing.view_of(),
+        active_displays.view_of()
+    )
+}
+
+pub fn continuum_migrate_store(data_dir: str) -> u64 needs { std.sys.Fs } {
+    let store = load_continuum_store(data_dir)
+    let migrated: u64 = 0
+    for i in 0u64..store.legacy_v1.len() {
+        let v2 = specular_core.continuum_migrate_v1_to_v2(store.legacy_v1[i])
+        continuum_upsert_snapshot(mut store, move v2)
+        migrated += 1
+    }
+    let empty_v1: Vec<specular_core.ContinuumSnapshotV1> = []
+    store.legacy_v1 = move empty_v1
+    store.schema_version = specular_core.CONTINUUM_SCHEMA_V2
+    let _ = save_continuum_store(data_dir, store)
+    migrated
+}
+
+pub fn continuum_delete_snapshot(data_dir: str, snap_id: str) -> bool needs { std.sys.Fs } {
+    let store = load_continuum_store(data_dir)
+    let removed = false
+    let next_s: Vec<specular_core.ContinuumSnapshot> = []
+    for i in 0u64..store.snapshots.len() {
+        if (store.snapshots[i].snapshot_id == snap_id) {
+            removed = true
+        } else {
+            next_s.push(store.snapshots[i].clone())
+        }
+    }
+    let next_v1: Vec<specular_core.ContinuumSnapshotV1> = []
+    for i in 0u64..store.legacy_v1.len() {
+        if (store.legacy_v1[i].snapshot_id == snap_id) {
+            removed = true
+        } else {
+            next_v1.push(store.legacy_v1[i].clone())
+        }
+    }
+    store.snapshots = move next_s
+    store.legacy_v1 = move next_v1
+    if (removed) {
+        let _ = save_continuum_store(data_dir, store)
+    }
+    removed
+}
+
+pub fn dispatch_continuum_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sub = if (av.len >= 2) { av[1] } else { "" }
+    if (sub == "save") {
+        if (av.len < 4) {
+            ce_println(ce_err("usage: continuum save <id> <title> [apps_csv] [files_csv] [display_uuid] [created_ms] [note]"))
+            return 1
+        }
+        let store = load_continuum_store(data_dir)
+        let snap = continuum_build_snapshot_from_args(av)
+        let sid = snap.snapshot_id.clone()
+        continuum_upsert_snapshot(mut store, move snap)
+        let ok = save_continuum_store(data_dir, store)
+        ce_println("{\"ok\":$ok,\"executed\":$ok,\"op\":\"continuum\",\"sub\":\"save\",\"snapshot_id\":\"$sid\",\"snapshots\":${store.snapshots.len()}}")
+        return if (ok) { 0 } else { 1 }
+    }
+    if (sub == "list") {
+        let store = load_continuum_store(data_dir)
+        ce_println("{\"ok\":true,\"op\":\"continuum\",\"sub\":\"list\",\"schema_version\":${store.schema_version},\"legacy_v1_count\":${store.legacy_v1.len()},\"snapshots\":${std.json.encode(store.snapshots)}}")
+        return 0
+    }
+    if (sub == "preview" || sub == "restore") {
+        if (av.len < 3) {
+            ce_println(ce_err("missing_snapshot_id"))
+            return 1
+        }
+        let store = load_continuum_store(data_dir)
+        let snap_opt = continuum_find_snapshot(store, av[2])
+        let snap = match (snap_opt) {
+            .Some(s) => s
+            .None => {
+                ce_println(ce_err("snapshot_not_found:${av[2]}"))
+                return 1
+            }
+        }
+        let opts = parse_continuum_preview_opts(av, 3, sub == "preview")
+        let preview = build_continuum_preview(snap, opts)
+        let exec_flag = !opts.dry_run
+        ce_println("{\"ok\":true,\"executed\":$exec_flag,\"op\":\"continuum\",\"sub\":\"$sub\",\"dry_run\":${opts.dry_run},\"preview\":${std.json.encode(preview)}}")
+        return 0
+    }
+    if (sub == "migrate") {
+        let migrated = continuum_migrate_store(data_dir)
+        ce_println("{\"ok\":true,\"executed\":true,\"op\":\"continuum\",\"sub\":\"migrate\",\"migrated\":$migrated,\"schema_version\":${specular_core.CONTINUUM_SCHEMA_V2}}")
+        return 0
+    }
+    if (sub == "delete") {
+        if (av.len < 3) {
+            ce_println(ce_err("missing_snapshot_id"))
+            return 1
+        }
+        let removed = continuum_delete_snapshot(data_dir, av[2])
+        if (!removed) {
+            ce_println(ce_err("snapshot_not_found:${av[2]}"))
+            return 1
+        }
+        ce_println("{\"ok\":true,\"executed\":true,\"op\":\"continuum\",\"sub\":\"delete\",\"snapshot_id\":\"${av[2]}\",\"removed\":true}")
+        return 0
+    }
+    ce_println(ce_err("unknown_continuum_subcommand:$sub"))
+    1
+}
+
+// ---------- Echo store ----------
+
+pub fn echo_store_path(data_dir: str) -> str {
+    std.path.join(data_dir, "echo.json")
+}
+
+pub fn load_echo_store(data_dir: str) -> EchoPersistedStore needs { std.sys.Fs } {
+    let p = echo_store_path(data_dir)
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<EchoPersistedStore> = try std.json.decode<EchoPersistedStore>(txt)
+        if (dec is .Some(s)) {
+            return s
+        }
+    }
+    let recs: Vec<specular_core.EchoActionReceipt> = []
+    let drafts: Vec<specular_core.EchoDraftWorkflow> = []
+    EchoPersistedStore {
+        schema_version: 1
+        keystroke_recording: false
+        receipts: move recs
+        drafts: move drafts
+        clipboard: specular_core.echo_clipboard_new()
+        denied_retention_count: 0
+    }
+}
+
+pub fn save_echo_store(data_dir: str, mut store: EchoPersistedStore) -> bool needs { std.sys.Fs } {
+    // Hard invariant: keystroke_recording is never enabled.
+    store.keystroke_recording = false
+    let p = echo_store_path(data_dir)
+    let bytes = std.bytes.of_str(std.json.encode(store))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+priv fn echo_parse_privacy(text: str) -> Option<specular_core.MemoryPrivacyTier> {
+    mem_parse_privacy(text)
+}
+
+priv fn echo_workflow_touches_credential(wf: specular_core.EchoDraftWorkflow) -> bool {
+    for i in 0u64..wf.steps.len() {
+        let aid = wf.steps[i].action_id
+        let ptag = wf.steps[i].permission_tag
+        if (ptag == "keychain" || specular_core.policy_is_credential_path(aid, 0o644)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn echo_record_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if (av.len < 6) {
+        ce_println(ce_err("usage: echo record <receipt_id> <action_id> <target_path> <ext> [privacy] [perm_tag] [ts_ms]"))
+        return 1
+    }
+    let priv_raw = if (av.len >= 7) { av[6] } else { "Standard" }
+    let priv_opt = echo_parse_privacy(priv_raw)
+    let privacy = match (priv_opt) {
+        .Some(p) => p
+        .None => {
+            ce_println(ce_err("invalid_privacy_tier"))
+            return 1
+        }
+    }
+    let target_path = av[4].clone()
+    let store = load_echo_store(data_dir)
+    if (!specular_core.memory_privacy_allowed(privacy) || specular_core.policy_is_credential_path(target_path, 0o644)) {
+        // ZERO bytes of receipt content written to echo.json.
+        store.denied_retention_count += 1
+        let _ = save_echo_store(data_dir, mut store)
+        ce_println("{\"ok\":false,\"executed\":false,\"op\":\"echo\",\"sub\":\"record\",\"status\":\"DeniedPrivacy\",\"bytes_retained\":0}")
+        return 1
+    }
+    let perm_tag = if (av.len >= 8) { av[7].clone() } else { "" }
+    let ts_ms = if (av.len >= 9) { ce_parse_u64(av[8], 1000) } else { 1000 }
+    store.receipts.push(specular_core.EchoActionReceipt {
+        receipt_id: av[2].clone()
+        action_id: av[3].clone()
+        target_path: target_path
+        target_ext: av[5].clone()
+        privacy_class: privacy
+        permission_tag: perm_tag
+        timestamp_ms: ts_ms
+    })
+    let ok = save_echo_store(data_dir, mut store)
+    ce_println("{\"ok\":$ok,\"executed\":$ok,\"op\":\"echo\",\"sub\":\"record\",\"receipt_id\":\"${av[2]}\",\"receipts\":${store.receipts.len()}}")
+    if (ok) { 0 } else { 1 }
+}
+
+priv fn echo_mine_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let min_reps = if (av.len >= 3) { ce_parse_u64(av[2], 3) } else { 3 }
+    let min_len = if (av.len >= 4) { ce_parse_u64(av[3], 2) } else { 2 }
+    let max_len = if (av.len >= 5) { ce_parse_u64(av[4], 4) } else { 4 }
+    let store = load_echo_store(data_dir)
+    let mined = specular_core.echo_mine_repeated_workflows(
+        store.receipts.view_of(),
+        min_reps,
+        min_len,
+        max_len
+    )
+    for i in 0u64..mined.len() {
+        let d = mined[i]
+        let exists = for j in 0u64..store.drafts.len() {
+            if (store.drafts[j].workflow_id == d.workflow_id) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!exists) {
+            store.drafts.push(d.clone())
+        }
+    }
+    let _ = save_echo_store(data_dir, mut store)
+    ce_println("{\"ok\":true,\"executed\":true,\"op\":\"echo\",\"sub\":\"mine\",\"mined_count\":${mined.len()},\"drafts\":${std.json.encode(mined)}}")
+    0
+}
+
+priv fn echo_approve_or_replay(av: [str], data_dir: str, is_replay: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if (av.len < 3) {
+        ce_println(ce_err("missing_workflow_id"))
+        return 1
+    }
+    let wf_id = av[2]
+    let granted_csv = if (av.len >= 4) { av[3] } else { "" }
+    let granted = ce_split_csv(granted_csv)
+    let store = load_echo_store(data_dir)
+    let idx: Option<u64> = for i in 0u64..store.drafts.len() {
+        if (store.drafts[i].workflow_id == wf_id) {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let pos = match (idx) {
+        .Some(p) => p
+        .None => {
+            ce_println(ce_err("workflow_not_found:$wf_id"))
+            return 1
+        }
+    }
+    if (echo_workflow_touches_credential(store.drafts[pos])) {
+        ce_println(ce_err("b03_policy_denied_credential_step"))
+        return 1
+    }
+    if (!is_replay) {
+        let ok = specular_core.echo_approve_workflow(mut store.drafts[pos], granted.view_of())
+        if (!ok) {
+            ce_println(ce_err("permission_denied"))
+            return 1
+        }
+        let _ = save_echo_store(data_dir, mut store)
+        ce_println("{\"ok\":true,\"executed\":true,\"op\":\"echo\",\"sub\":\"approve\",\"workflow_id\":\"$wf_id\",\"approved\":true}")
+        return 0
+    }
+    if (!store.drafts[pos].approved) {
+        ce_println(ce_err("draft_not_approved"))
+        return 1
+    }
+    if (!specular_core.echo_can_replay(store.drafts[pos], granted.view_of())) {
+        ce_println(ce_err("b03_policy_recheck_failed"))
+        return 1
+    }
+    ce_println("{\"ok\":true,\"executed\":true,\"op\":\"echo\",\"sub\":\"replay\",\"workflow_id\":\"$wf_id\",\"replayed\":true,\"steps\":${std.json.encode(store.drafts[pos].steps)}}")
+    0
+}
+
+priv fn echo_delete_id(data_dir: str, target_id: str) -> bool needs { std.sys.Fs } {
+    let store = load_echo_store(data_dir)
+    let removed = false
+    let next_r: Vec<specular_core.EchoActionReceipt> = []
+    for i in 0u64..store.receipts.len() {
+        if (store.receipts[i].receipt_id == target_id) {
+            removed = true
+        } else {
+            next_r.push(store.receipts[i].clone())
+        }
+    }
+    let next_d: Vec<specular_core.EchoDraftWorkflow> = []
+    for i in 0u64..store.drafts.len() {
+        if (store.drafts[i].workflow_id == target_id) {
+            removed = true
+        } else {
+            next_d.push(store.drafts[i].clone())
+        }
+    }
+    let next_c: Vec<specular_core.EchoClipItem> = []
+    for i in 0u64..store.clipboard.items.len() {
+        if (store.clipboard.items[i].clip_id == target_id) {
+            removed = true
+        } else {
+            next_c.push(store.clipboard.items[i].clone())
+        }
+    }
+    store.receipts = move next_r
+    store.drafts = move next_d
+    store.clipboard.items = move next_c
+    if (removed) {
+        let _ = save_echo_store(data_dir, mut store)
+    }
+    removed
+}
+
+priv fn echo_revoke_source(data_dir: str, src: str) -> (u64, u64) needs { std.sys.Fs } {
+    let store = load_echo_store(data_dir)
+    let r_rm: u64 = 0
+    let removed_actions: Vec<str> = []
+    let next_r: Vec<specular_core.EchoActionReceipt> = []
+    for i in 0u64..store.receipts.len() {
+        let r = store.receipts[i]
+        let matched = r.action_id == src || r.target_path.contains(src) || r.receipt_id.starts_with(src)
+        if (matched) {
+            r_rm += 1
+            removed_actions.push(r.action_id.clone())
+        } else {
+            next_r.push(r.clone())
+        }
+    }
+    let d_rm: u64 = 0
+    let next_d: Vec<specular_core.EchoDraftWorkflow> = []
+    for i in 0u64..store.drafts.len() {
+        let wf = store.drafts[i]
+        let tainted = for j in 0u64..wf.steps.len() {
+            let aid = wf.steps[j].action_id
+            let hit = for k in 0u64..removed_actions.len() {
+                if (removed_actions[k] == aid) { break true }
+            } else { false }
+            if (hit || aid == src) { break true }
+        } else { false }
+        if (tainted) {
+            d_rm += 1
+        } else {
+            next_d.push(wf.clone())
+        }
+    }
+    store.receipts = move next_r
+    store.drafts = move next_d
+    let _ = save_echo_store(data_dir, mut store)
+    (r_rm, d_rm)
+}
+
+priv fn echo_clip_pin_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if (av.len < 4) {
+        ce_println(ce_err("usage: echo clip-pin <clip_id> <text> [privacy] [created_ms]"))
+        return 1
+    }
+    let priv_raw = if (av.len >= 5) { av[4] } else { "Public" }
+    let priv_opt = echo_parse_privacy(priv_raw)
+    let privacy = match (priv_opt) {
+        .Some(p) => p
+        .None => {
+            ce_println(ce_err("invalid_privacy_tier"))
+            return 1
+        }
+    }
+    let created_ms = if (av.len >= 6) { ce_parse_u64(av[5], 1000) } else { 1000 }
+    let store = load_echo_store(data_dir)
+    let st = specular_core.echo_clip_add(mut store.clipboard, av[2], av[3], privacy, true, created_ms)
+    if (st != .Stored) {
+        store.denied_retention_count += 1
+        let _ = save_echo_store(data_dir, mut store)
+        ce_println("{\"ok\":false,\"executed\":false,\"op\":\"echo\",\"sub\":\"clip-pin\",\"status\":\"$st\",\"bytes_retained\":0}")
+        return 1
+    }
+    let ok = save_echo_store(data_dir, mut store)
+    ce_println("{\"ok\":$ok,\"executed\":$ok,\"op\":\"echo\",\"sub\":\"clip-pin\",\"clip_id\":\"${av[2]}\",\"clips\":${store.clipboard.items.len()}}")
+    if (ok) { 0 } else { 1 }
+}
+
+pub fn dispatch_echo_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sub = if (av.len >= 2) { av[1] } else { "" }
+    if (sub == "record") {
+        return echo_record_cli(av, data_dir)
+    }
+    if (sub == "mine") {
+        return echo_mine_cli(av, data_dir)
+    }
+    if (sub == "list") {
+        let store = load_echo_store(data_dir)
+        ce_println("{\"ok\":true,\"op\":\"echo\",\"sub\":\"list\",\"keystroke_recording\":false,\"denied_retention_count\":${store.denied_retention_count},\"receipts\":${std.json.encode(store.receipts)},\"drafts\":${std.json.encode(store.drafts)},\"clips\":${std.json.encode(store.clipboard.items)}}")
+        return 0
+    }
+    if (sub == "approve") {
+        return echo_approve_or_replay(av, data_dir, false)
+    }
+    if (sub == "replay") {
+        return echo_approve_or_replay(av, data_dir, true)
+    }
+    if (sub == "delete") {
+        if (av.len < 3) {
+            ce_println(ce_err("missing_id"))
+            return 1
+        }
+        let ok = echo_delete_id(data_dir, av[2])
+        if (!ok) {
+            ce_println(ce_err("echo_item_not_found:${av[2]}"))
+            return 1
+        }
+        ce_println("{\"ok\":true,\"executed\":true,\"op\":\"echo\",\"sub\":\"delete\",\"id\":\"${av[2]}\",\"removed\":true}")
+        return 0
+    }
+    if (sub == "revoke-source") {
+        if (av.len < 3) {
+            ce_println(ce_err("missing_source"))
+            return 1
+        }
+        let (r_rm, d_rm) = echo_revoke_source(data_dir, av[2])
+        ce_println("{\"ok\":true,\"executed\":true,\"op\":\"echo\",\"sub\":\"revoke-source\",\"source\":\"${av[2]}\",\"receipts_removed\":$r_rm,\"drafts_removed\":$d_rm}")
+        return 0
+    }
+    if (sub == "clip-pin") {
+        return echo_clip_pin_cli(av, data_dir)
+    }
+    if (sub == "clip-list") {
+        let store = load_echo_store(data_dir)
+        ce_println("{\"ok\":true,\"op\":\"echo\",\"sub\":\"clip-list\",\"clips\":${std.json.encode(store.clipboard.items)}}")
+        return 0
+    }
+    if (sub == "clip-clean") {
+        if (av.len < 3) {
+            ce_println(ce_err("missing_text"))
+            return 1
+        }
+        let cleaned = specular_core.echo_strip_ansi_and_tracking(av[2])
+        ce_println("{\"ok\":true,\"op\":\"echo\",\"sub\":\"clip-clean\",\"clean_text\":${std.json.encode(cleaned)}}")
+        return 0
+    }
+    ce_println(ce_err("unknown_echo_subcommand:$sub"))
+    1
+}

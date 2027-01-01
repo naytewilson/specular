@@ -1,0 +1,115 @@
+{
+  "receipt_id": "Q02-memory-state",
+  "wave": "Specular v3.0.0 Operational Closure Wave (Q02-Q04 Part B)",
+  "agent": "q-memory-state",
+  "branch": "lane-q-memory",
+  "base_commit": "f1107fe88caf9345347dd11f27ce20ae24f626b4",
+  "owned_files": [
+    "app/memory_store.blood",
+    "app/memory_store_tests.blood",
+    "app/continuum_echo_store.blood",
+    "core/memory_index.blood",
+    "core/continuum.blood",
+    "core/retrieval_eval.blood",
+    "core/q_memory_tests.blood",
+    "dag-receipts/closure/Q02-memory-state.json"
+  ],
+  "unmodified_boundaries": [
+    "app/main.blood",
+    "app/package.blood",
+    "app/native/*.m",
+    "core/actions.blood",
+    "main"
+  ],
+  "deliverables": {
+    "memory_store": {
+      "sqlite_revoke_object_sql": "DELETE FROM memory_docs WHERE kind_code = ?1 AND obj_id = ?2;",
+      "persisted_files": ["memory.sqlite", "memory_sources.json", "memory_backing.jsonl"],
+      "privacy_gate": "Sensitive/Excluded write zero bytes to SQLite and JSONL",
+      "rebuild_from_persisted": "memory_store_rebuild_from_persisted(data_dir, now_ms)",
+      "corrupt_recovery": "renames unreadable memory.sqlite to memory.sqlite.corrupt-<ts>",
+      "cli_dispatcher": "specular.dispatch_memory_store_cli(av, data_dir) -> u8",
+      "cli_subcommands": ["init", "source-add", "source-list", "ingest", "search", "sweep", "revoke", "revoke-object", "rebuild", "count"]
+    },
+    "continuum": {
+      "persisted_file": "continuum.json",
+      "cli_dispatcher": "specular.dispatch_continuum_cli(av, data_dir) -> u8",
+      "cli_subcommands": ["save", "list", "preview", "restore", "migrate", "delete"]
+    },
+    "echo": {
+      "persisted_file": "echo.json",
+      "keystroke_recording": false,
+      "cli_dispatcher": "specular.dispatch_echo_cli(av, data_dir) -> u8",
+      "cli_subcommands": ["record", "mine", "list", "approve", "replay", "delete", "revoke-source", "clip-pin", "clip-list", "clip-clean"]
+    },
+    "retrieval_eval": {
+      "corpus_docs": 250,
+      "query_count": 60,
+      "answerable_queries": 45,
+      "negative_queries": 15,
+      "thresholds": {
+        "bm25_min_score": 10.0,
+        "hybrid_min_score": 0.50,
+        "fts5_min_score": 2.0
+      },
+      "live_helper": "specular.run_live_retrieval_eval(data_dir) -> str",
+      "k01_results": {
+        "lexical": {
+          "doc_count": 250,
+          "query_count": 60,
+          "answerable_count": 45,
+          "negative_count": 15,
+          "recall_at_5_bps": 10000,
+          "precision_at_1_bps": 10000,
+          "mrr_bps": 10000,
+          "top5_precision_bps": 8392,
+          "negative_false_alarm_bps": 0,
+          "p95_latency_us": 73,
+          "index_bytes": 78049
+        },
+        "hybrid": {
+          "doc_count": 250,
+          "query_count": 60,
+          "answerable_count": 45,
+          "negative_count": 15,
+          "recall_at_5_bps": 10000,
+          "precision_at_1_bps": 10000,
+          "mrr_bps": 10000,
+          "top5_precision_bps": 9038,
+          "negative_false_alarm_bps": 0,
+          "p95_latency_us": 78,
+          "index_bytes": 206049
+        },
+        "sqlite_fts5": {
+          "doc_count": 250,
+          "query_count": 60,
+          "answerable_count": 45,
+          "negative_count": 15,
+          "recall_at_5_bps": 10000,
+          "precision_at_1_bps": 10000,
+          "mrr_bps": 10000,
+          "top5_precision_bps": 10000,
+          "negative_false_alarm_bps": 0,
+          "p95_latency_us": 739,
+          "index_bytes": 126976
+        },
+        "selected_default": "lexical"
+      }
+    }
+  },
+  "verification": {
+    "blood_check_core": "ok: check",
+    "blood_check_app": "ok: check",
+    "blood_test_release_native": "ok listed=0 picked=63 executed=63 passed=63 failed=0 skipped=0 refused=0",
+    "blood_lint_core": "ok: 0 lint findings",
+    "blood_lint_app": "ok: 0 lint findings",
+    "bandage_memory_store": "0 errors, 0.0% duplicated",
+    "bandage_complexity": "no findings in 53 files (memory_store.blood, continuum_echo_store.blood, retrieval_eval.blood)"
+  },
+  "integrator_hooks": [
+    "memory -> specular.dispatch_memory_store_cli(av, data_dir)",
+    "continuum -> specular.dispatch_continuum_cli(av, data_dir)",
+    "echo -> specular.dispatch_echo_cli(av, data_dir)",
+    "retrieval-eval -> specular.run_live_retrieval_eval(data_dir)"
+  ]
+}

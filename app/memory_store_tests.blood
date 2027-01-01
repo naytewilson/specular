@@ -81,3 +81,252 @@ test "i01_bsqlite_disk_fts5_privacy_ttl_revoke_and_corrupt_recovery" {
         let _ = try std.sys.Fs.remove("${db_path}.corrupt-8000")
     }
 }
+
+priv fn remove_dir_file(dir: str, name: str) needs { std.sys.Fs } {
+    let p = std.path.join(dir, name)
+    let _ = try std.sys.Fs.remove(p)
+}
+
+test "q02_memory_revoke_object_backing_jsonl_and_rebuild" {
+    let dir = "/tmp/specular_q02_mem_test"
+    provide { std.sys.Host } {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        remove_dir_file(dir, "memory.sqlite")
+        remove_dir_file(dir, "memory.sqlite.corrupt-9000")
+        remove_dir_file(dir, "memory_sources.json")
+        remove_dir_file(dir, "memory_backing.jsonl")
+
+        // Opt-in sources + ingest Public/Standard
+        let add_cmd: [str; 3] = ["memory", "source-add", "docs"]
+        assert(dispatch_memory_store_cli(add_cmd, dir) == 0)
+        let add_cmd2: [str; 3] = ["memory", "source-add", "notes"]
+        assert(dispatch_memory_store_cli(add_cmd2, dir) == 0)
+
+        let ing1: [str; 9] = ["memory", "ingest", "101", "docs", "Alpha Spec", "quantum lattice compiler optimization", "Public", "0", "1000"]
+        assert(dispatch_memory_store_cli(ing1, dir) == 0)
+        let ing2: [str; 9] = ["memory", "ingest", "102", "notes", "Beta Note", "cobalt thermal pipeline budget", "Standard", "0", "1100"]
+        assert(dispatch_memory_store_cli(ing2, dir) == 0)
+
+        // Deny Sensitive / Excluded -> ZERO bytes written to SQLite AND JSONL
+        let ing_sens: [str; 9] = ["memory", "ingest", "103", "docs", "Vault Secret", "topsecretpassword99", "Sensitive", "0", "1200"]
+        assert(dispatch_memory_store_cli(ing_sens, dir) == 1)
+        let ing_excl: [str; 9] = ["memory", "ingest", "104", "docs", "Private Bank", "routingnumber88", "Excluded", "0", "1300"]
+        assert(dispatch_memory_store_cli(ing_excl, dir) == 1)
+        // Deny unlisted source
+        let ing_unlisted: [str; 9] = ["memory", "ingest", "105", "rogue", "Rogue Doc", "unregistered source", "Public", "0", "1400"]
+        assert(dispatch_memory_store_cli(ing_unlisted, dir) == 1)
+
+        let db_path = std.path.join(dir, "memory.sqlite")
+        assert(memory_store_count_docs(db_path) == 2)
+        let backing_opt: Option<str> = try std.sys.Fs.read_text(memory_backing_path(dir))
+        let backing_txt = backing_opt ?? ""
+        assert(!backing_txt.contains("topsecretpassword99"))
+        assert(!backing_txt.contains("routingnumber88"))
+        assert(!backing_txt.contains("unregistered source"))
+        assert(backing_txt.contains("quantum lattice"))
+
+        // Unknown subcommand MUST exit non-zero (no masquerade)
+        let bad_cmd: [str; 2] = ["memory", "not-a-real-cmd"]
+        assert(dispatch_memory_store_cli(bad_cmd, dir) == 1)
+
+        // revoke-object deletes from BOTH SQLite (FTS5 trigger) AND JSONL
+        let (sql_rm, jsonl_rm) = memory_store_revoke_object_persisted(dir, 1, 101)
+        assert(sql_rm == 1)
+        assert(jsonl_rm == 1)
+        assert(memory_store_search_fts(db_path, "quantum lattice", 2000, 5).len() == 0)
+        let backing_after_opt: Option<str> = try std.sys.Fs.read_text(memory_backing_path(dir))
+        let backing_after = backing_after_opt ?? ""
+        assert(!backing_after.contains("quantum lattice"))
+        assert(backing_after.contains("cobalt thermal"))
+
+        // Corrupt SQLite file -> rebuild from persisted JSONL + memory_sources.json
+        let bad_bytes: Vec<u8> = [67, 79, 82, 82, 85, 80, 84, 95, 68, 66]
+        let _ = try std.sys.Fs.write(db_path, bad_bytes)
+        let rep = memory_store_rebuild_from_persisted(dir, 9000)
+        assert(rep.recovered_from_corrupt)
+        assert(rep.accepted == 1)
+        assert(memory_store_search_fts(db_path, "cobalt thermal", 9100, 5).len() == 1)
+        assert(match (try std.sys.Fs.exists("${db_path}.corrupt-9000")) { .Ok(b) => b, .Err(_) => false })
+
+        // revoke source purges BOTH SQLite AND JSONL
+        let (s_rm, j_rm) = memory_store_revoke_source_persisted(dir, "notes")
+        assert(s_rm == 1 && j_rm == 1)
+        assert(memory_store_count_docs(db_path) == 0)
+        assert(load_memory_backing(dir).len() == 0)
+
+        remove_dir_file(dir, "memory.sqlite")
+        remove_dir_file(dir, "memory.sqlite.corrupt-9000")
+        remove_dir_file(dir, "memory_sources.json")
+        remove_dir_file(dir, "memory_backing.jsonl")
+    }
+}
+
+test "q02_continuum_persisted_save_preview_remap_migrate_delete" {
+    let dir = "/tmp/specular_q02_cont_test"
+    provide { std.sys.Host } {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        remove_dir_file(dir, "continuum.json")
+
+        let existing_file = std.path.join(dir, "real.txt")
+        let _ = try std.sys.Fs.write_atomic(existing_file, std.bytes.of_str("ok").view_of())
+        let missing_file = std.path.join(dir, "moved.txt")
+
+        let save_cmd: [str; 7] = [
+            "continuum", "save", "snap-a", "Desk Setup",
+            "com.apple.Terminal,com.missing.Ghost",
+            "${existing_file},${missing_file}",
+            "docked-5k"
+        ]
+        assert(dispatch_continuum_cli(save_cmd, dir) == 0)
+
+        // Separate reload + preview with disconnected display UUID remap
+        let prev_cmd: [str; 7] = [
+            "continuum", "preview", "snap-a",
+            "--display-uuid", "laptop-builtin",
+            "--installed", "com.apple.Terminal"
+        ]
+        assert(dispatch_continuum_cli(prev_cmd, dir) == 0)
+
+        let loaded = load_continuum_store(dir)
+        assert(loaded.snapshots.len() == 1)
+        let active: [specular_core.ContinuumDisplayInfo; 1] = [
+            specular_core.ContinuumDisplayInfo {
+                uuid: "laptop-builtin", width_px: 1440, height_px: 900, scale_factor: 2, is_primary: true
+            }
+        ]
+        let inst: [str; 1] = ["com.apple.Terminal"]
+        let ex: [str; 1] = [existing_file.clone()]
+        let pv = specular_core.continuum_preview_restore(loaded.snapshots[0], inst, ex, active)
+        assert(pv.remapped_display_count == 2)
+        assert(pv.missing_apps.len() == 1)
+        assert(pv.missing_or_moved_files.len() == 1)
+
+        // Inject legacy v1 snapshot and migrate on disk
+        let v1_apps: Vec<str> = ["com.apple.Safari"]
+        let v1_files: Vec<str> = ["/tmp/old.pdf"]
+        let v1_slots: Vec<specular_core.ContinuumWindowSlot> = []
+        loaded.legacy_v1.push(specular_core.ContinuumSnapshotV1 {
+            schema_version: specular_core.CONTINUUM_SCHEMA_V1
+            snapshot_id: "legacy-1"
+            title: "Old Desk"
+            created_ms: 500
+            app_bundles: move v1_apps
+            file_paths: move v1_files
+            window_slots: move v1_slots
+        })
+        assert(save_continuum_store(dir, loaded))
+        let mig_cmd: [str; 2] = ["continuum", "migrate"]
+        assert(dispatch_continuum_cli(mig_cmd, dir) == 0)
+        let after_mig = load_continuum_store(dir)
+        assert(after_mig.legacy_v1.len() == 0)
+        assert(after_mig.snapshots.len() == 2)
+
+        // Delete & unknown subcommand
+        let del_cmd: [str; 3] = ["continuum", "delete", "legacy-1"]
+        assert(dispatch_continuum_cli(del_cmd, dir) == 0)
+        assert(load_continuum_store(dir).snapshots.len() == 1)
+        let bad_cmd: [str; 2] = ["continuum", "bogus"]
+        assert(dispatch_continuum_cli(bad_cmd, dir) == 1)
+
+        remove_dir_file(dir, "continuum.json")
+        remove_dir_file(dir, "real.txt")
+    }
+}
+
+test "q02_echo_persisted_privacy_mining_review_gate_revoke_and_clip" {
+    let dir = "/tmp/specular_q02_echo_test"
+    provide { std.sys.Host } {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        remove_dir_file(dir, "echo.json")
+
+        for rep in 0u64..3u64 {
+            let r1: [str; 8] = ["echo", "record", "r${rep}a", "resize-img", "/tmp/a.png", "png", "Standard", "files_write"]
+            let r2: [str; 8] = ["echo", "record", "r${rep}b", "copy-shelf", "/tmp/a.png", "png", "Standard", "shelf_write"]
+            assert(dispatch_echo_cli(r1, dir) == 0)
+            assert(dispatch_echo_cli(r2, dir) == 0)
+        }
+
+        // Sensitive / Excluded rejected with ZERO bytes retained on disk
+        let sens: [str; 8] = ["echo", "record", "rs1", "copy-secret", "/tmp/s.txt", "txt", "Sensitive", "keychain"]
+        assert(dispatch_echo_cli(sens, dir) == 1)
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(echo_store_path(dir))
+        let raw_json = raw_opt ?? ""
+        assert(!raw_json.contains("copy-secret"))
+        assert(raw_json.contains("\"keystroke_recording\":false"))
+        assert(!raw_json.contains("keystrokes"))
+
+        // Mine -> draft starts unapproved -> replay blocked
+        let mine_cmd: [str; 5] = ["echo", "mine", "3", "2", "2"]
+        assert(dispatch_echo_cli(mine_cmd, dir) == 0)
+        let st1 = load_echo_store(dir)
+        assert(st1.drafts.len() == 1)
+        let wf_id = st1.drafts[0].workflow_id.clone()
+        assert(!st1.drafts[0].approved)
+
+        let rep_before: [str; 4] = ["echo", "replay", wf_id.clone(), "files_write,shelf_write"]
+        assert(dispatch_echo_cli(rep_before, dir) == 1)
+
+        // Approve fails with partial perms, succeeds with full perms
+        let app_bad: [str; 4] = ["echo", "approve", wf_id.clone(), "files_write"]
+        assert(dispatch_echo_cli(app_bad, dir) == 1)
+        let app_ok: [str; 4] = ["echo", "approve", wf_id.clone(), "files_write,shelf_write"]
+        assert(dispatch_echo_cli(app_ok, dir) == 0)
+
+        // Replay succeeds with full perms, fails when permission revoked
+        let rep_ok: [str; 4] = ["echo", "replay", wf_id.clone(), "files_write,shelf_write"]
+        assert(dispatch_echo_cli(rep_ok, dir) == 0)
+        let rep_revoked: [str; 4] = ["echo", "replay", wf_id.clone(), "files_write"]
+        assert(dispatch_echo_cli(rep_revoked, dir) == 1)
+
+        // Clip pin privacy gate + ANSI/tracking strip
+        let clip_bad: [str; 5] = ["echo", "clip-pin", "c-sec", "my-password-token", "Sensitive"]
+        assert(dispatch_echo_cli(clip_bad, dir) == 1)
+        let clip_ok: [str; 5] = ["echo", "clip-pin", "c1", "https://example.com/?a=1&utm_source=x", "Public"]
+        assert(dispatch_echo_cli(clip_ok, dir) == 0)
+        let raw_after_opt: Option<str> = try std.sys.Fs.read_text(echo_store_path(dir))
+        let raw_after_clip = raw_after_opt ?? ""
+        assert(!raw_after_clip.contains("my-password-token"))
+        assert(!raw_after_clip.contains("utm_source"))
+
+        // Revoke source removes receipts AND tainted draft
+        let rev_cmd: [str; 3] = ["echo", "revoke-source", "resize-img"]
+        assert(dispatch_echo_cli(rev_cmd, dir) == 0)
+        let st2 = load_echo_store(dir)
+        assert(st2.drafts.len() == 0)
+        assert(st2.receipts.len() == 3)
+
+        // Unknown subcommand MUST exit non-zero
+        let bad_cmd: [str; 2] = ["echo", "nope"]
+        assert(dispatch_echo_cli(bad_cmd, dir) == 1)
+
+        remove_dir_file(dir, "echo.json")
+    }
+}
+
+test "q04_live_retrieval_eval_250_docs_60_queries_with_sqlite_fts5" {
+    let dir = "/tmp/specular_q04_eval_test"
+    provide { std.sys.Host } {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let report_json = run_live_retrieval_eval(dir)
+        std.sys.Stdio.eprintln("Q04_LIVE_EVAL=${report_json}")
+        let dec: Option<LiveRetrievalEvalReport> = try std.json.decode<LiveRetrievalEvalReport>(report_json)
+        assert(dec.is_some())
+        match (dec) {
+            .Some(rep) => {
+                assert(rep.corpus_docs == 250)
+                assert(rep.query_count == 60)
+                assert(rep.answerable_queries == 45)
+                assert(rep.negative_queries == 15)
+                assert(rep.lexical.recall_at_5_bps >= 9000)
+                assert(rep.hybrid.recall_at_5_bps >= 9000)
+                assert(rep.sqlite_fts5.recall_at_5_bps >= 8500)
+                assert(rep.sqlite_fts5.index_bytes > 0)
+                assert(rep.lexical.negative_false_alarm_bps == 0)
+                assert(rep.selected_default == "lexical" || rep.selected_default == "hybrid")
+            }
+            .None => {
+                assert(false)
+            }
+        }
+    }
+}

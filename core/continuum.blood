@@ -127,7 +127,7 @@ priv fn primary_display_or_first(displays: [ContinuumDisplayInfo]) -> ContinuumD
     }
 }
 
-priv fn basename_from_path(path: str) -> str {
+pub fn basename_from_path(path: str) -> str {
     let last_slash: u64 = 0
     let found = false
     for i in 0u64..path.len() {
