@@ -2007,19 +2007,302 @@ static NSString *SpecularWorkerScaleHalf(NSString *inPath, NSString *outPath, BO
             ok ? @"true" : @"false", dstW, dstH, SpecularEscapeJson(outPath)];
 }
 
-// 300 DPI Print-Grade Destructive Quartz PDF Redaction + AES-128 Vault + Vector Signature
+// Dynamic heap-backed PII span collector (removes legacy 64/128-match truncation caps).
+static uint32_t SpecularCollectPIISpans(NSData *u8, uint64_t **outTriples) {
+    if (outTriples) {
+        *outTriples = NULL;
+    }
+    if (!u8 || u8.length == 0 || !outTriples) {
+        return 0;
+    }
+    size_t cap = 128;
+    const size_t maxCap = 16384;
+    uint64_t *buf = NULL;
+    uint32_t cnt = 0;
+    while (cap <= maxCap) {
+        uint64_t *next = (uint64_t *)realloc(buf, cap * 3 * sizeof(uint64_t));
+        if (!next) {
+            free(buf);
+            return 0;
+        }
+        buf = next;
+        cnt = specular_cb_find_pii(u8.bytes, u8.length, buf, cap * 3);
+        if (cnt < cap) {
+            break;
+        }
+        if (cap == maxCap) {
+            break;
+        }
+        cap *= 2;
+    }
+    *outTriples = buf;
+    return cnt;
+}
+
+// Render a CGPDFPage at `dpi` into an sRGB bitmap context (handles page rotation angle).
+static CGImageRef SpecularRenderPDFPageToImage(CGPDFPageRef cgPg, double dpi, CGRect *outBox) {
+    if (!cgPg) {
+        return NULL;
+    }
+    CGRect box = CGPDFPageGetBoxRect(cgPg, kCGPDFMediaBox);
+    if (outBox) {
+        *outBox = box;
+    }
+    if (box.size.width <= 0.0 || box.size.height <= 0.0) {
+        return NULL;
+    }
+    double scale = dpi / 72.0;
+    size_t bw = (size_t)fmax(1.0, llround(box.size.width * scale));
+    size_t bh = (size_t)fmax(1.0, llround(box.size.height * scale));
+    if (bw > 8192 || bh > 8192) {
+        double clamp = fmin(8192.0 / (double)bw, 8192.0 / (double)bh);
+        scale *= clamp;
+        bw = (size_t)fmax(1.0, llround(box.size.width * scale));
+        bh = (size_t)fmax(1.0, llround(box.size.height * scale));
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef bmp = CGBitmapContextCreate(NULL, bw, bh, 8, bw * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!bmp) {
+        return NULL;
+    }
+    CGContextSetRGBFillColor(bmp, 1.0, 1.0, 1.0, 1.0);
+    CGContextFillRect(bmp, CGRectMake(0, 0, (CGFloat)bw, (CGFloat)bh));
+    CGContextScaleCTM(bmp, scale, scale);
+    CGContextTranslateCTM(bmp, -box.origin.x, -box.origin.y);
+    CGContextDrawPDFPage(bmp, cgPg);
+    CGImageRef img = CGBitmapContextCreateImage(bmp);
+    CGContextRelease(bmp);
+    return img;
+}
+
+// Run Vision VNRecognizeTextRequest on a CGImage, returning concatenated text and optional PII bounding boxes (in MediaBox coords).
+static NSString *SpecularOCRCGImage(
+    CGImageRef cgImg,
+    CGRect mediaBox,
+    NSMutableArray<NSValue *> *outPiiBoxes,
+    NSUInteger *outPiiCount,
+    BOOL *ocrOkOut
+) {
+    if (ocrOkOut) {
+        *ocrOkOut = NO;
+    }
+    if (outPiiCount) {
+        *outPiiCount = 0;
+    }
+    if (!cgImg) {
+        return @"";
+    }
+    SpecularLoadFramework(@"Vision");
+    Class reqCls = NSClassFromString(@"VNRecognizeTextRequest");
+    Class handlerCls = NSClassFromString(@"VNImageRequestHandler");
+    if (!reqCls || !handlerCls) {
+        return @"";
+    }
+    id req = [[reqCls alloc] init];
+    ((void (*)(id, SEL, NSInteger))objc_msgSend)(req, NSSelectorFromString(@"setRecognitionLevel:"), 0); // Accurate
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(req, NSSelectorFromString(@"setUsesLanguageCorrection:"), NO);
+    id handler = ((id (*)(id, SEL, CGImageRef, NSDictionary *))objc_msgSend)(
+        [handlerCls alloc], NSSelectorFromString(@"initWithCGImage:options:"), cgImg, @{});
+    NSError *err = nil;
+    BOOL ok = ((BOOL (*)(id, SEL, NSArray *, NSError **))objc_msgSend)(
+        handler, NSSelectorFromString(@"performRequests:error:"), @[req], &err);
+    if (!ok || err) {
+        return @"";
+    }
+    NSArray *results = ((NSArray *(*)(id, SEL))objc_msgSend)(req, NSSelectorFromString(@"results")) ?: @[];
+    NSMutableString *allText = [NSMutableString string];
+    NSUInteger piiHits = 0;
+    for (id obs in results) {
+        NSArray *cands = ((NSArray *(*)(id, SEL, NSUInteger))objc_msgSend)(
+            obs, NSSelectorFromString(@"topCandidates:"), 1);
+        if (cands.count == 0) {
+            continue;
+        }
+        NSString *line = ((NSString *(*)(id, SEL))objc_msgSend)(cands[0], NSSelectorFromString(@"string")) ?: @"";
+        if (line.length == 0) {
+            continue;
+        }
+        if (allText.length > 0) {
+            [allText appendString:@"\n"];
+        }
+        [allText appendString:line];
+
+        NSData *lu8 = [line dataUsingEncoding:NSUTF8StringEncoding];
+        uint64_t *triples = NULL;
+        uint32_t cnt = SpecularCollectPIISpans(lu8, &triples);
+        if (cnt > 0) {
+            piiHits += cnt;
+            if (outPiiBoxes) {
+                CGRect nb = ((CGRect (*)(id, SEL))objc_msgSend)(obs, NSSelectorFromString(@"boundingBox"));
+                CGRect box = CGRectMake(
+                    mediaBox.origin.x + nb.origin.x * mediaBox.size.width,
+                    mediaBox.origin.y + nb.origin.y * mediaBox.size.height,
+                    nb.size.width * mediaBox.size.width,
+                    nb.size.height * mediaBox.size.height
+                );
+                [outPiiBoxes addObject:[NSValue valueWithRect:NSInsetRect(NSRectFromCGRect(box), -4.0, -3.0)]];
+            }
+        }
+        free(triples);
+    }
+    if (outPiiCount) {
+        *outPiiCount = piiHits;
+    }
+    if (ocrOkOut) {
+        *ocrOkOut = YES;
+    }
+    return allText;
+}
+
+// Verify every burned mask rectangle inside a flattened 300 DPI bitmap is uniformly dark burn ink.
+static BOOL SpecularVerifyMaskUniformity(CGImageRef flatImg, CGRect mediaBox, NSArray<NSValue *> *masks) {
+    if (!flatImg || masks.count == 0) {
+        return YES;
+    }
+    size_t w = CGImageGetWidth(flatImg);
+    size_t h = CGImageGetHeight(flatImg);
+    if (w == 0 || h == 0 || mediaBox.size.width <= 0.0 || mediaBox.size.height <= 0.0) {
+        return NO;
+    }
+    unsigned char *rgba = (unsigned char *)calloc(w * h * 4, 1);
+    if (!rgba) {
+        return NO;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(rgba, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(rgba);
+        return NO;
+    }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), flatImg);
+    CGContextRelease(ctx);
+
+    BOOL ok = YES;
+    double sx = (double)w / mediaBox.size.width;
+    double sy = (double)h / mediaBox.size.height;
+    for (NSValue *mv in masks) {
+        CGRect r = NSRectToCGRect(mv.rectValue);
+        NSInteger x0 = MAX(0, (NSInteger)floor((r.origin.x - mediaBox.origin.x) * sx) + 2);
+        NSInteger x1 = MIN((NSInteger)w - 1, (NSInteger)ceil((CGRectGetMaxX(r) - mediaBox.origin.x) * sx) - 2);
+        // Bitmap row 0 is top; PDF origin is bottom-left.
+        NSInteger y0 = MAX(0, (NSInteger)floor((mediaBox.size.height - (CGRectGetMaxY(r) - mediaBox.origin.y)) * sy) + 2);
+        NSInteger y1 = MIN((NSInteger)h - 1, (NSInteger)ceil((mediaBox.size.height - (r.origin.y - mediaBox.origin.y)) * sy) - 2);
+        if (x1 <= x0 || y1 <= y0) {
+            continue;
+        }
+        for (NSInteger y = y0; y <= y1; y += 3) {
+            for (NSInteger x = x0; x <= x1; x += 3) {
+                size_t idx = ((size_t)y * w + (size_t)x) * 4;
+                unsigned char cr = rgba[idx];
+                unsigned char cg = rgba[idx + 1];
+                unsigned char cb = rgba[idx + 2];
+                // Burn ink is RGB(0.05, 0.06, 0.08) -> ~(13, 15, 20); allow small sRGB/JPEG tolerance.
+                if (cr > 48 || cg > 48 || cb > 54) {
+                    ok = NO;
+                    break;
+                }
+            }
+            if (!ok) {
+                break;
+            }
+        }
+        if (!ok) {
+            break;
+        }
+    }
+    free(rgba);
+    return ok;
+}
+
+// Resolve PDF vault password from SPECULAR_VAULT_PASSWORD_FD or SPECULAR_VAULT_PASSWORD.
+// Never falls back to a hardcoded password.
+static NSString *SpecularResolveVaultPassword(void) {
+    const char *fdEnv = getenv("SPECULAR_VAULT_PASSWORD_FD");
+    if (fdEnv && fdEnv[0] != '\0') {
+        int fd = atoi(fdEnv);
+        if (fd >= 0) {
+            char buf[1025] = {0};
+            ssize_t n = read(fd, buf, 1024);
+            if (n > 0) {
+                while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
+                    n--;
+                }
+                buf[n] = '\0';
+                NSString *pw = [NSString stringWithUTF8String:buf];
+                if (pw.length > 0) {
+                    return pw;
+                }
+            }
+        }
+    }
+    const char *pwEnv = getenv("SPECULAR_VAULT_PASSWORD");
+    if (pwEnv && pwEnv[0] != '\0') {
+        return [NSString stringWithUTF8String:pwEnv];
+    }
+    return nil;
+}
+
+static NSString *SpecularInspectPDFEncryptMarker(NSData *rawPdf) {
+    if (!rawPdf || rawPdf.length == 0) {
+        return @"unknown";
+    }
+    NSData *aesv3 = [@"/AESV3" dataUsingEncoding:NSASCIIStringEncoding];
+    NSData *aesv2 = [@"/AESV2" dataUsingEncoding:NSASCIIStringEncoding];
+    NSData *v5 = [@"/V 5" dataUsingEncoding:NSASCIIStringEncoding];
+    NSData *v4 = [@"/V 4" dataUsingEncoding:NSASCIIStringEncoding];
+    NSData *v2 = [@"/V 2" dataUsingEncoding:NSASCIIStringEncoding];
+    NSData *len256 = [@"/Length 256" dataUsingEncoding:NSASCIIStringEncoding];
+    NSData *len128 = [@"/Length 128" dataUsingEncoding:NSASCIIStringEncoding];
+    NSRange all = NSMakeRange(0, rawPdf.length);
+    if ([rawPdf rangeOfData:aesv3 options:0 range:all].location != NSNotFound ||
+        ([rawPdf rangeOfData:v5 options:0 range:all].location != NSNotFound &&
+         [rawPdf rangeOfData:len256 options:0 range:all].location != NSNotFound)) {
+        return @"PDF Standard Security 256-bit AES (V5/AESV3)";
+    }
+    if ([rawPdf rangeOfData:aesv2 options:0 range:all].location != NSNotFound ||
+        ([rawPdf rangeOfData:v4 options:0 range:all].location != NSNotFound &&
+         [rawPdf rangeOfData:len128 options:0 range:all].location != NSNotFound)) {
+        return @"PDF Standard Security 128-bit AES (V4/AESV2)";
+    }
+    if ([rawPdf rangeOfData:v2 options:0 range:all].location != NSNotFound ||
+        [rawPdf rangeOfData:len128 options:0 range:all].location != NSNotFound) {
+        return @"PDF Standard Security 128-bit RC4 (V2)";
+    }
+    return @"PDF Standard Security (key length unconfirmed)";
+}
+
+// 300 DPI Print-Grade Destructive Quartz PDF Redaction + Password Vault + Vector Signature
 static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString *outPath, NSString *polylineArg, BOOL *okOut) {
     *okOut = NO;
+    BOOL isDir = NO;
+    if (inPath.length == 0 ||
+        ![[NSFileManager defaultManager] fileExistsAtPath:inPath isDirectory:&isDir] ||
+        isDir) {
+        return @"{\"ok\":false,\"status\":\"unreadable\",\"verified_zero_pii\":false,\"error\":\"file_not_found\"}";
+    }
+
     SpecularLoadFramework(@"PDFKit");
     Class pdfCls = NSClassFromString(@"PDFDocument");
     if (!pdfCls) {
-        return @"{\"ok\":false,\"error\":\"pdfkit_missing\"}";
+        return @"{\"ok\":false,\"status\":\"unreadable\",\"verified_zero_pii\":false,\"error\":\"pdfkit_missing\"}";
     }
     NSURL *inURL = [NSURL fileURLWithPath:inPath];
+    CGPDFDocumentRef checkCg = CGPDFDocumentCreateWithURL((__bridge CFURLRef)inURL);
+    if (!checkCg) {
+        return @"{\"ok\":false,\"status\":\"unreadable\",\"verified_zero_pii\":false,\"error\":\"open_failed\"}";
+    }
+    size_t cgPages = CGPDFDocumentGetNumberOfPages(checkCg);
+    CGPDFDocumentRelease(checkCg);
+    if (cgPages == 0) {
+        return @"{\"ok\":false,\"status\":\"unreadable\",\"verified_zero_pii\":false,\"error\":\"empty_or_corrupt_pdf\"}";
+    }
+
     id doc = ((id (*)(id, SEL, NSURL *))objc_msgSend)(
         [pdfCls alloc], NSSelectorFromString(@"initWithURL:"), inURL);
     if (!doc) {
-        return @"{\"ok\":false,\"error\":\"open_failed\"}";
+        return @"{\"ok\":false,\"status\":\"unreadable\",\"verified_zero_pii\":false,\"error\":\"open_failed\"}";
     }
     NSUInteger pages = ((NSUInteger (*)(id, SEL))objc_msgSend)(doc, NSSelectorFromString(@"pageCount"));
 
@@ -2031,10 +2314,16 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
     }
 
     if ([mode isEqualToString:@"encrypt-aes"]) {
+        NSString *pw = SpecularResolveVaultPassword();
+        if (pw.length == 0) {
+            return @"{\"ok\":false,\"error\":\"password_required\",\"detail\":\"Set SPECULAR_VAULT_PASSWORD or SPECULAR_VAULT_PASSWORD_FD\"}";
+        }
+        // macOS Quartz CGPDFContextCreateWithURL rejects key length 256 (returns NULL); 128-bit is the supported maximum.
+        int requestedKeyBits = 128;
         NSDictionary *opts = @{
-            (__bridge NSString *)kCGPDFContextUserPassword: @"specular-local-vault",
-            (__bridge NSString *)kCGPDFContextOwnerPassword: @"specular-local-vault",
-            (__bridge NSString *)kCGPDFContextEncryptionKeyLength: @(128)
+            (__bridge NSString *)kCGPDFContextUserPassword: pw,
+            (__bridge NSString *)kCGPDFContextOwnerPassword: pw,
+            (__bridge NSString *)kCGPDFContextEncryptionKeyLength: @(requestedKeyBits)
         };
         CGPDFDocumentRef cgDoc = CGPDFDocumentCreateWithURL((__bridge CFURLRef)inURL);
         if (!cgDoc) {
@@ -2042,9 +2331,16 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
         }
         CGContextRef ctx = CGPDFContextCreateWithURL(
             (__bridge CFURLRef)[NSURL fileURLWithPath:outPath], NULL, (__bridge CFDictionaryRef)opts);
+        if (!ctx) {
+            CGPDFDocumentRelease(cgDoc);
+            return @"{\"ok\":false,\"error\":\"pdf_context_create_failed\"}";
+        }
         size_t n = CGPDFDocumentGetNumberOfPages(cgDoc);
         for (size_t i = 1; i <= n; i++) {
             CGPDFPageRef pg = CGPDFDocumentGetPage(cgDoc, i);
+            if (!pg) {
+                continue;
+            }
             CGRect box = CGPDFPageGetBoxRect(pg, kCGPDFMediaBox);
             CGPDFContextBeginPage(ctx, (__bridge CFDictionaryRef)@{
                 (__bridge NSString *)kCGPDFContextMediaBox: [NSData dataWithBytes:&box length:sizeof(box)]
@@ -2056,34 +2352,78 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
         CGContextRelease(ctx);
         CGPDFDocumentRelease(cgDoc);
 
-        id verify = ((id (*)(id, SEL, NSURL *))objc_msgSend)(
-            [pdfCls alloc], NSSelectorFromString(@"initWithURL:"), [NSURL fileURLWithPath:outPath]);
-        BOOL enc = verify ? ((BOOL (*)(id, SEL))objc_msgSend)(verify, NSSelectorFromString(@"isEncrypted")) : NO;
-        BOOL lck = verify ? ((BOOL (*)(id, SEL))objc_msgSend)(verify, NSSelectorFromString(@"isLocked")) : NO;
-        *okOut = (enc && lck);
-        return [NSString stringWithFormat:@"{\"ok\":%@,\"encrypted\":%@,\"locked\":%@,\"output\":\"%@\"}",
-                *okOut ? @"true" : @"false", enc ? @"true" : @"false", lck ? @"true" : @"false", SpecularEscapeJson(outPath)];
+        CGPDFDocumentRef encCg = CGPDFDocumentCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:outPath]);
+        BOOL enc = encCg ? CGPDFDocumentIsEncrypted(encCg) : NO;
+        BOOL unlockedBefore = encCg ? CGPDFDocumentIsUnlocked(encCg) : YES;
+        BOOL wrongFailed = encCg ? !CGPDFDocumentUnlockWithPassword(encCg, "wrong-password-probe-00") : NO;
+        BOOL rightOpened = encCg ? CGPDFDocumentUnlockWithPassword(encCg, pw.UTF8String) : NO;
+        if (encCg) {
+            CGPDFDocumentRelease(encCg);
+        }
+        NSData *rawOut = [NSData dataWithContentsOfFile:outPath];
+        NSString *cipherLabel = SpecularInspectPDFEncryptMarker(rawOut);
+        BOOL lck = enc && !unlockedBefore;
+        *okOut = (enc && lck && wrongFailed && rightOpened);
+        return [NSString stringWithFormat:
+                @"{\"ok\":%@,\"encrypted\":%@,\"locked\":%@,\"wrong_password_rejected\":%@,\"correct_password_unlocked\":%@,\"requested_key_bits\":%d,\"cipher\":\"%@\",\"output\":\"%@\"}",
+                *okOut ? @"true" : @"false",
+                enc ? @"true" : @"false",
+                lck ? @"true" : @"false",
+                wrongFailed ? @"true" : @"false",
+                rightOpened ? @"true" : @"false",
+                requestedKeyBits,
+                SpecularEscapeJson(cipherLabel),
+                SpecularEscapeJson(outPath)];
     }
 
     CGPDFDocumentRef srcCg = CGPDFDocumentCreateWithURL((__bridge CFURLRef)inURL);
     if (!srcCg) {
-        return @"{\"ok\":false,\"error\":\"cgpdf_failed\"}";
+        return @"{\"ok\":false,\"status\":\"unreadable\",\"verified_zero_pii\":false,\"error\":\"cgpdf_failed\"}";
     }
-    CGContextRef outPdf = CGPDFContextCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:outPath], NULL, NULL);
+    NSDictionary *cleanMeta = [mode isEqualToString:@"burn-pii"]
+        ? @{
+            (__bridge NSString *)kCGPDFContextTitle: @"",
+            (__bridge NSString *)kCGPDFContextAuthor: @"",
+            (__bridge NSString *)kCGPDFContextSubject: @"",
+            (__bridge NSString *)kCGPDFContextKeywords: @[],
+            (__bridge NSString *)kCGPDFContextCreator: @""
+          }
+        : nil;
+    CGContextRef outPdf = CGPDFContextCreateWithURL(
+        (__bridge CFURLRef)[NSURL fileURLWithPath:outPath],
+        NULL,
+        (__bridge CFDictionaryRef)cleanMeta
+    );
+    if (!outPdf) {
+        CGPDFDocumentRelease(srcCg);
+        return @"{\"ok\":false,\"status\":\"unreadable\",\"verified_zero_pii\":false,\"error\":\"pdf_context_create_failed\"}";
+    }
     NSUInteger burnedSpans = 0;
+    BOOL maskUniformityOk = YES;
+    BOOL anyHadRotation = NO;
+    BOOL preOcrOkAll = YES;
+    NSUInteger customStrokePoints = 0;
+    BOOL drewCustomStroke = NO;
 
     for (NSUInteger pi = 0; pi < pages; pi++) {
         id pgObj = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(doc, NSSelectorFromString(@"pageAtIndex:"), pi);
         CGPDFPageRef cgPg = CGPDFDocumentGetPage(srcCg, pi + 1);
+        if (!cgPg) {
+            continue;
+        }
         CGRect box = CGPDFPageGetBoxRect(cgPg, kCGPDFMediaBox);
+        if (CGPDFPageGetRotationAngle(cgPg) != 0) {
+            anyHadRotation = YES;
+        }
         NSMutableArray<NSValue *> *masks = [NSMutableArray array];
 
         if ([mode isEqualToString:@"burn-pii"] && pgObj) {
+            // 1. Text-layer PII detection (dynamic buffer, no 64/128-match cap)
             NSString *txt = ((NSString *(*)(id, SEL))objc_msgSend)(pgObj, NSSelectorFromString(@"string")) ?: @"";
             NSData *u8 = [txt dataUsingEncoding:NSUTF8StringEncoding];
             if (u8.length > 0) {
-                uint64_t triples[384] = {0};
-                uint32_t cnt = specular_cb_find_pii(u8.bytes, u8.length, triples, 384);
+                uint64_t *triples = NULL;
+                uint32_t cnt = SpecularCollectPIISpans(u8, &triples);
                 for (uint32_t si = 0; si < cnt; si++) {
                     uint64_t bs = triples[si * 3];
                     uint64_t be = triples[si * 3 + 1];
@@ -2105,6 +2445,25 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
                         }
                     }
                 }
+                free(triples);
+            }
+
+            // 2. Raster OCR PII detection (catches image-only / mixed / rotated raster text)
+            CGRect ocrBox = box;
+            CGImageRef preImg = SpecularRenderPDFPageToImage(cgPg, 300.0, &ocrBox);
+            BOOL pageOcrOk = NO;
+            NSUInteger ocrPiiCount = 0;
+            if (preImg) {
+                NSMutableArray<NSValue *> *ocrBoxes = [NSMutableArray array];
+                (void)SpecularOCRCGImage(preImg, ocrBox, ocrBoxes, &ocrPiiCount, &pageOcrOk);
+                CGImageRelease(preImg);
+                if (ocrBoxes.count > 0) {
+                    [masks addObjectsFromArray:ocrBoxes];
+                    burnedSpans += ocrPiiCount;
+                }
+            }
+            if (!pageOcrOk) {
+                preOcrOkAll = NO;
             }
         }
 
@@ -2112,17 +2471,23 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
             (__bridge NSString *)kCGPDFContextMediaBox: [NSData dataWithBytes:&box length:sizeof(box)]
         });
 
-        if (masks.count > 0) {
-            // 300 DPI (300 / 72 = 4.1667x) print-grade flattened raster burn!
+        if (masks.count > 0 || ([mode isEqualToString:@"burn-pii"] && pages > 0)) {
+            // 300 DPI print-grade flattened raster burn (drops annotations/AcroForm/text-layer remnants)
             double scale = 300.0 / 72.0;
-            size_t bw = (size_t)llround(box.size.width * scale);
-            size_t bh = (size_t)llround(box.size.height * scale);
+            size_t bw = (size_t)fmax(1.0, llround(box.size.width * scale));
+            size_t bh = (size_t)fmax(1.0, llround(box.size.height * scale));
+            if (bw > 8192 || bh > 8192) {
+                double clamp = fmin(8192.0 / (double)bw, 8192.0 / (double)bh);
+                scale *= clamp;
+                bw = (size_t)fmax(1.0, llround(box.size.width * scale));
+                bh = (size_t)fmax(1.0, llround(box.size.height * scale));
+            }
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
             CGContextRef bmp = CGBitmapContextCreate(NULL, bw, bh, 8, bw * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
             CGColorSpaceRelease(cs);
 
             CGContextSetRGBFillColor(bmp, 1.0, 1.0, 1.0, 1.0);
-            CGContextFillRect(bmp, CGRectMake(0, 0, bw, bh));
+            CGContextFillRect(bmp, CGRectMake(0, 0, (CGFloat)bw, (CGFloat)bh));
             CGContextScaleCTM(bmp, scale, scale);
             CGContextTranslateCTM(bmp, -box.origin.x, -box.origin.y);
             CGContextDrawPDFPage(bmp, cgPg);
@@ -2134,17 +2499,21 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
             CGImageRef flat = CGBitmapContextCreateImage(bmp);
             CGContextRelease(bmp);
             if (flat) {
+                if (!SpecularVerifyMaskUniformity(flat, box, masks)) {
+                    maskUniformityOk = NO;
+                }
                 CGContextDrawImage(outPdf, box, flat);
                 CGImageRelease(flat);
+            } else {
+                maskUniformityOk = NO;
             }
         } else {
-            // Clean vector re-stream through fresh Quartz CGPDFContext (used by compact-pdf & unmasked pages)
+            // Clean vector re-stream through fresh Quartz CGPDFContext (used by compact-pdf & stamp-sign)
             CGContextDrawPDFPage(outPdf, cgPg);
             if ([mode isEqualToString:@"stamp-sign"] && pi == 0) {
                 CGFloat sx = CGRectGetMaxX(box) - 216.0;
                 CGFloat sy = CGRectGetMinY(box) + 36.0;
                 CGContextSaveGState(outPdf);
-                // Approval rule & vector ink Bezier signature on bottom-right of page 1
                 CGContextSetRGBStrokeColor(outPdf, 0.22, 0.30, 0.42, 0.55);
                 CGContextSetLineWidth(outPdf, 0.8);
                 CGContextMoveToPoint(outPdf, sx, sy + 12.0);
@@ -2179,6 +2548,8 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
                         }
                         CGContextStrokePath(outPdf);
                         drewCustom = YES;
+                        drewCustomStroke = YES;
+                        customStrokePoints = pts.count;
                     }
                 }
                 if (!drewCustom) {
@@ -2189,7 +2560,6 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
                     CGContextStrokePath(outPdf);
                 }
 
-                // UTC approval date stamp beneath the signature rule
                 NSDateFormatter *df = [[NSDateFormatter alloc] init];
                 df.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"UTC"];
                 df.dateFormat = @"yyyy-MM-dd HH:mm 'UTC'";
@@ -2213,17 +2583,90 @@ static NSString *SpecularWorkerPdfEx(NSString *mode, NSString *inPath, NSString 
     if ([mode isEqualToString:@"burn-pii"]) {
         id verify = ((id (*)(id, SEL, NSURL *))objc_msgSend)(
             [pdfCls alloc], NSSelectorFromString(@"initWithURL:"), [NSURL fileURLWithPath:outPath]);
-        NSString *postTxt = verify
-            ? (((NSString *(*)(id, SEL))objc_msgSend)(verify, NSSelectorFromString(@"string")) ?: @"")
-            : @"";
+        CGPDFDocumentRef outCg = CGPDFDocumentCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:outPath]);
+        if (!verify || !outCg) {
+            if (outCg) {
+                CGPDFDocumentRelease(outCg);
+            }
+            return [NSString stringWithFormat:
+                    @"{\"ok\":false,\"status\":\"unreadable\",\"burned_spans\":%lu,\"surviving_pii\":0,\"verified_zero_pii\":false,\"output\":\"%@\"}",
+                    (unsigned long)burnedSpans, SpecularEscapeJson(outPath)];
+        }
+
+        // Verify text layer
+        NSString *postTxt = ((NSString *(*)(id, SEL))objc_msgSend)(verify, NSSelectorFromString(@"string")) ?: @"";
         NSData *postU8 = [postTxt dataUsingEncoding:NSUTF8StringEncoding];
-        uint64_t chk[64] = {0};
-        uint32_t rem = postU8.length > 0 ? specular_cb_find_pii(postU8.bytes, postU8.length, chk, 64) : 0;
-        *okOut = (rem == 0);
-        return [NSString stringWithFormat:@"{\"ok\":%@,\"burned_spans\":%lu,\"surviving_pii\":%u,\"verified_zero_pii\":%@,\"output\":\"%@\"}",
-                *okOut ? @"true" : @"false", (unsigned long)burnedSpans, rem, (rem == 0) ? @"true" : @"false", SpecularEscapeJson(outPath)];
+        uint64_t *postTriples = NULL;
+        uint32_t textRem = SpecularCollectPIISpans(postU8, &postTriples);
+        free(postTriples);
+
+        // Verify rendered pixels via Vision OCR on EVERY page
+        BOOL postOcrOkAll = preOcrOkAll;
+        NSUInteger ocrRem = 0;
+        NSUInteger ocrTextLen = 0;
+        size_t outPages = CGPDFDocumentGetNumberOfPages(outCg);
+        for (size_t pi = 1; pi <= outPages; pi++) {
+            CGPDFPageRef opg = CGPDFDocumentGetPage(outCg, pi);
+            if (!opg) {
+                postOcrOkAll = NO;
+                continue;
+            }
+            CGRect obox = CGRectZero;
+            CGImageRef oimg = SpecularRenderPDFPageToImage(opg, 300.0, &obox);
+            if (!oimg) {
+                postOcrOkAll = NO;
+                continue;
+            }
+            BOOL pageOk = NO;
+            NSUInteger pagePii = 0;
+            NSString *pageTxt = SpecularOCRCGImage(oimg, obox, nil, &pagePii, &pageOk);
+            CGImageRelease(oimg);
+            if (!pageOk) {
+                postOcrOkAll = NO;
+            }
+            ocrRem += pagePii;
+            ocrTextLen += pageTxt.length;
+        }
+        CGPDFDocumentRelease(outCg);
+
+        NSUInteger totalRem = (NSUInteger)textRem + ocrRem;
+        NSString *status = @"review_required";
+        if (totalRem > 0) {
+            status = @"residual_detected";
+        } else if (!postOcrOkAll || !maskUniformityOk) {
+            status = @"review_required";
+        } else if (anyHadRotation && burnedSpans == 0) {
+            status = @"review_required";
+        } else if (burnedSpans == 0 && ocrTextLen == 0 && postTxt.length == 0) {
+            // Never claim verified_zero_pii when both text layer and OCR produced empty output.
+            status = @"review_required";
+        } else {
+            status = @"verified_clean";
+        }
+        BOOL verifiedClean = [status isEqualToString:@"verified_clean"];
+        *okOut = verifiedClean;
+        return [NSString stringWithFormat:
+                @"{\"ok\":%@,\"status\":\"%@\",\"burned_spans\":%lu,\"surviving_pii\":%lu,\"surviving_text_pii\":%u,\"surviving_ocr_pii\":%lu,\"mask_uniform\":%@,\"ocr_verified\":%@,\"verified_zero_pii\":%@,\"output\":\"%@\"}",
+                verifiedClean ? @"true" : @"false",
+                status,
+                (unsigned long)burnedSpans,
+                (unsigned long)totalRem,
+                textRem,
+                (unsigned long)ocrRem,
+                maskUniformityOk ? @"true" : @"false",
+                postOcrOkAll ? @"true" : @"false",
+                verifiedClean ? @"true" : @"false",
+                SpecularEscapeJson(outPath)];
     }
     *okOut = [[NSFileManager defaultManager] fileExistsAtPath:outPath];
+    if ([mode isEqualToString:@"stamp-sign"]) {
+        return [NSString stringWithFormat:
+                @"{\"ok\":%@,\"op\":\"stamp-sign\",\"signed_page\":1,\"custom_strokes\":%@,\"stroke_points\":%lu,\"output\":\"%@\"}",
+                *okOut ? @"true" : @"false",
+                drewCustomStroke ? @"true" : @"false",
+                (unsigned long)customStrokePoints,
+                SpecularEscapeJson(outPath)];
+    }
     return [NSString stringWithFormat:@"{\"ok\":%@,\"op\":\"%@\",\"output\":\"%@\"}",
             *okOut ? @"true" : @"false", mode, SpecularEscapeJson(outPath)];
 }
@@ -2657,7 +3100,9 @@ int64_t specular_host_run_self_test(const uint8_t *dir_ptr, size_t dir_len, uint
         BOOL burnOk = NO, vaultOk = NO;
         if (pdfGen) {
             SpecularWorkerPdf(@"burn-pii", pdfIn, pdfBurn, &burnOk);
+            setenv("SPECULAR_VAULT_PASSWORD", "self-test-fixture-pw", 1);
             SpecularWorkerPdf(@"encrypt-aes", pdfIn, pdfVault, &vaultOk);
+            unsetenv("SPECULAR_VAULT_PASSWORD");
             NSData *raw = [NSData dataWithContentsOfFile:pdfBurn];
             NSData *ssn = [@"123-45-6789" dataUsingEncoding:NSUTF8StringEncoding];
             if (raw && [raw rangeOfData:ssn options:0 range:NSMakeRange(0, raw.length)].location != NSNotFound) {
