@@ -22,6 +22,8 @@ Package {
                 "native/storage_tx.m"
                 "native/worker_supervisor.m"
                 "native/extension_host.m"
+                "native/interaction_a11y.m"
+                "native/prism_and_silicon.m"
             ]
             c_flags: ["-fobjc-arc"]
             frameworks: [

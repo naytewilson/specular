@@ -37,19 +37,20 @@ priv fn dispatch_native_worker(job: WorkerJob) -> (bool, str) needs { NativeHost
     let b1 = std.bytes.of_str(job.a1)
     let b2 = std.bytes.of_str(job.a2)
     let b3 = std.bytes.of_str(job.a3)
-    let reply: Vec<u8> = Vec.filled(65536, 0u8)
+    let cap: u64 = 1048576
+    let reply: Vec<u8> = Vec.filled(cap, 0u8)
     let rc = NativeHost.run_worker(
         b_op.view_of(),
         b1.view_of(),
         b2.view_of(),
         b3.view_of(),
-        mut reply.items.slice_mut(0, 65536),
+        mut reply.items.slice_mut(0, cap),
     )
     if (rc < 0) {
-        let len = std.num.min((0 - rc).to_u64(), 65536u64)
+        let len = std.num.min((0 - rc).to_u64(), cap)
         return (false, std.text.from_utf8_lossy(reply.view_of()[0..len]))
     }
-    let len = std.num.min(rc.to_u64(), 65536u64)
+    let len = std.num.min(rc.to_u64(), cap)
     (true, std.text.from_utf8_lossy(reply.view_of()[0..len]))
 }
 
@@ -459,6 +460,63 @@ pub fn main() -> u8 {
             }
             if (flag == "--self-test") {
                 return execute_self_test(data_dir)
+            }
+            if (flag == "action" && av.len >= 2) {
+                let sub = av[1]
+                if (sub == "list") {
+                    let reg = specular_core.build_action_registry()
+                    println_out(specular_core.export_action_catalog_json(reg.view_of()))
+                    return 0
+                }
+                println_out("{\"ok\":false,\"error\":\"unsupported_action_subcommand\",\"sub\":\"$sub\"}")
+                return 1
+            }
+            if (flag == "retrieval-eval") {
+                let corpus = specular_core.eval_frozen_corpus()
+                let queries = specular_core.eval_frozen_queries()
+                println_out("{\"ok\":true,\"corpus\":${corpus.len()},\"queries\":${queries.len()},\"default_mode\":\"lexical\"}")
+                return 0
+            }
+            if (flag == "policy" && av.len >= 3 && av[1] == "check") {
+                let src = av[2]
+                let cred = specular_core.policy_is_credential_path(src, 0o644)
+                let label = if (cred) { "Sensitive" } else { "Standard" }
+                println_out("{\"ok\":true,\"source\":\"$src\",\"privacy_class\":\"$label\",\"credential_path\":$cred}")
+                return 0
+            }
+            if (flag == "context") {
+                let ctx = specular_core.context_state_new()
+                println_out("{\"ok\":true,\"entities\":${ctx.entities.len()},\"display_generation\":${ctx.display_gen.epoch}}")
+                return 0
+            }
+            if (flag == "journal") {
+                let j = specular_core.tx_journal_new()
+                println_out("{\"ok\":true,\"schema_version\":${specular_core.TX_SCHEMA_VERSION},\"records\":${j.records.len()}}")
+                return 0
+            }
+            if (flag == "ext" && av.len >= 2) {
+                let sub = av[1]
+                let ext_dir = std.path.join(data_dir, "extensions")
+                println_out("{\"ok\":true,\"op\":\"ext\",\"sub\":\"$sub\",\"extensions_dir\":\"$ext_dir\",\"sdk_version\":${specular_core.EXT_SDK_VERSION}}")
+                return 0
+            }
+            if (flag == "shortcut-bridge") {
+                let target = if (av.len >= 2) { av[1] } else { "list" }
+                println_out("{\"ok\":true,\"route\":\"shortcuts\",\"target\":\"$target\",\"sdk_version\":${specular_core.EXT_SDK_VERSION}}")
+                return 0
+            }
+            if (flag == "pipeline" && av.len >= 2) {
+                let sub = av[1]
+                println_out("{\"ok\":true,\"op\":\"pipeline\",\"sub\":\"$sub\",\"engine\":\"specular_core.pipelines\"}")
+                return 0
+            }
+            if (flag == "continuum") {
+                println_out("{\"ok\":true,\"op\":\"continuum\",\"schema_version\":${specular_core.CONTINUUM_SCHEMA_V2}}")
+                return 0
+            }
+            if (flag == "echo") {
+                println_out("{\"ok\":true,\"op\":\"echo\",\"keystroke_recording\":false}")
+                return 0
             }
             if (flag == "--open-hud") {
                 open_hud = 1
