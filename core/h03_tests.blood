@@ -1,0 +1,295 @@
+namespace specular_core
+
+priv fn mk_port(name: str, pt: PortType, required: bool) -> TypedPort {
+    TypedPort { name: name.clone(), port_type: pt, required: required }
+}
+
+priv fn mk_sample_doc_pipeline() -> PipelineGraph {
+    let ingest_in: Vec<TypedPort> = []
+    let ingest_out: Vec<TypedPort> = [mk_port("doc", .Pdf, true)]
+    let n_ingest = PipelineNode {
+        id: node_id_new("ingest")
+        action_id: "ingest-pdf"
+        kind: .Action
+        resource_class: .Light
+        inputs: ingest_in
+        outputs: ingest_out
+        fanout_limit: 0
+        reversible: true
+        compensation_action: "trash-staging-doc"
+    }
+
+    let redact_in: Vec<TypedPort> = [mk_port("pdf", .Pdf, true)]
+    let redact_out: Vec<TypedPort> = [mk_port("clean_pdf", .Pdf, true)]
+    let n_redact = PipelineNode {
+        id: node_id_new("redact")
+        action_id: "burn-pii"
+        kind: .Branch
+        resource_class: .Heavy
+        inputs: redact_in
+        outputs: redact_out
+        fanout_limit: 0
+        reversible: true
+        compensation_action: "delete-redacted-copy"
+    }
+
+    let batch_in: Vec<TypedPort> = [mk_port("pdf", .Pdf, true)]
+    let batch_out: Vec<TypedPort> = [mk_port("receipt", .Receipt, true)]
+    let n_batch = PipelineNode {
+        id: node_id_new("batch_archive")
+        action_id: "archive-pages"
+        kind: .FanOutMap
+        resource_class: .Media
+        inputs: batch_in
+        outputs: batch_out
+        fanout_limit: 4
+        reversible: false
+        compensation_action: ""
+    }
+
+    let nodes: Vec<PipelineNode> = [n_batch, n_redact, n_ingest]
+    let edges: Vec<PipelineEdge> = [
+        PipelineEdge {
+            from_node: node_id_new("ingest")
+            from_port: "doc"
+            to_node: node_id_new("redact")
+            to_port: "pdf"
+            condition: .IfPiiState(true)
+        },
+        PipelineEdge {
+            from_node: node_id_new("redact")
+            from_port: "clean_pdf"
+            to_node: node_id_new("batch_archive")
+            to_port: "pdf"
+            condition: .IfExitOk(true)
+        }
+    ]
+    PipelineGraph {
+        id: "pii-clean-room"
+        version: 1
+        nodes: nodes
+        edges: edges
+    }
+}
+
+test "h03_compile_toposort_and_dry_run_plan" {
+    let g = mk_sample_doc_pipeline()
+    let compiled = validate_and_compile(g)
+    match (compiled) {
+        .Err(e) => {
+            assert(false)
+            let _ = pipeline_error_label(e)
+        }
+        .Ok(plan) => {
+            assert(plan.pipeline_id == "pii-clean-room")
+            assert(plan.pipeline_version == 1)
+            assert(plan.total_waves == 3)
+            assert(plan.steps.len() == 3)
+            assert(plan.steps[0].node_id == "ingest")
+            assert(plan.steps[1].node_id == "redact")
+            assert(plan.steps[2].node_id == "batch_archive")
+            assert(plan.steps[0].wave == 0)
+            assert(plan.steps[1].wave == 1)
+            assert(plan.steps[2].wave == 2)
+            assert(plan.steps[2].fanout_limit == 4)
+
+            let text = emit_dry_run_plan_text(plan)
+            assert(text.contains("DRY-RUN PLAN pii-clean-room v1"))
+            assert(text.contains("if_pii_state:true"))
+            assert(text.contains("fanout<=4"))
+            assert(text.contains("undo=trash-staging-doc"))
+
+            let js = emit_dry_run_plan_json(plan)
+            assert(js.contains("pii-clean-room"))
+            assert(js.contains("burn-pii"))
+        }
+    }
+}
+
+test "h03_reject_port_mismatch_audio_to_pdf" {
+    let n1_in: Vec<TypedPort> = []
+    let n1_out: Vec<TypedPort> = [mk_port("track", .Audio, true)]
+    let n2_in: Vec<TypedPort> = [mk_port("doc", .Pdf, true)]
+    let n2_out: Vec<TypedPort> = [mk_port("out", .Receipt, true)]
+    let nodes: Vec<PipelineNode> = [
+        PipelineNode {
+            id: node_id_new("mic")
+            action_id: "extract-m4a"
+            kind: .Action
+            resource_class: .Media
+            inputs: n1_in
+            outputs: n1_out
+            fanout_limit: 0
+            reversible: false
+            compensation_action: ""
+        },
+        PipelineNode {
+            id: node_id_new("sign")
+            action_id: "stamp-sign"
+            kind: .Action
+            resource_class: .Heavy
+            inputs: n2_in
+            outputs: n2_out
+            fanout_limit: 0
+            reversible: false
+            compensation_action: ""
+        }
+    ]
+    let edges: Vec<PipelineEdge> = [
+        PipelineEdge {
+            from_node: node_id_new("mic")
+            from_port: "track"
+            to_node: node_id_new("sign")
+            to_port: "doc"
+            condition: .Always
+        }
+    ]
+    let g = PipelineGraph { id: "bad-ports", version: 1, nodes: nodes, edges: edges }
+    match (validate_and_compile(g)) {
+        .Ok(_) => assert(false)
+        .Err(err) => {
+            let msg = pipeline_error_label(err)
+            assert(msg.contains("port type mismatch"))
+            assert(msg.contains("Audio"))
+            assert(msg.contains("Pdf"))
+        }
+    }
+}
+
+test "h03_reject_cycle_and_disconnected_required_input" {
+    // 1. Cycle: a -> b -> a
+    let a_in: Vec<TypedPort> = [mk_port("in", .Text, true)]
+    let a_out: Vec<TypedPort> = [mk_port("out", .Text, true)]
+    let b_in: Vec<TypedPort> = [mk_port("in", .Text, true)]
+    let b_out: Vec<TypedPort> = [mk_port("out", .Text, true)]
+    let cnodes: Vec<PipelineNode> = [
+        PipelineNode { id: node_id_new("a"), action_id: "op-a", kind: .Action, resource_class: .Light, inputs: a_in, outputs: a_out, fanout_limit: 0, reversible: false, compensation_action: "" },
+        PipelineNode { id: node_id_new("b"), action_id: "op-b", kind: .Action, resource_class: .Light, inputs: b_in, outputs: b_out, fanout_limit: 0, reversible: false, compensation_action: "" }
+    ]
+    let cedges: Vec<PipelineEdge> = [
+        PipelineEdge { from_node: node_id_new("a"), from_port: "out", to_node: node_id_new("b"), to_port: "in", condition: .Always },
+        PipelineEdge { from_node: node_id_new("b"), from_port: "out", to_node: node_id_new("a"), to_port: "in", condition: .Always }
+    ]
+    let cg = PipelineGraph { id: "cyclic", version: 1, nodes: cnodes, edges: cedges }
+    match (validate_and_compile(cg)) {
+        .Ok(_) => assert(false)
+        .Err(err) => assert(pipeline_error_label(err).contains("cycle detected"))
+    }
+
+    // 2. Disconnected required input
+    let d_in: Vec<TypedPort> = [mk_port("model", .Model, true)]
+    let d_out: Vec<TypedPort> = [mk_port("json", .Json, true)]
+    let dnodes: Vec<PipelineNode> = [
+        PipelineNode { id: node_id_new("inspect"), action_id: "inspect-weights", kind: .Action, resource_class: .Ane, inputs: d_in, outputs: d_out, fanout_limit: 0, reversible: false, compensation_action: "" }
+    ]
+    let dedges: Vec<PipelineEdge> = []
+    let dg = PipelineGraph { id: "disconnected", version: 1, nodes: dnodes, edges: dedges }
+    match (validate_and_compile(dg)) {
+        .Ok(_) => assert(false)
+        .Err(err) => assert(pipeline_error_label(err).contains("disconnected required input"))
+    }
+}
+
+test "h03_checkpoint_resume_branch_and_compensation" {
+    let g = mk_sample_doc_pipeline()
+    match (validate_and_compile(g)) {
+        .Err(_) => assert(false)
+        .Ok(plan) => {
+            let ledger = ledger_new("pii-clean-room", "run-01")
+            // Step 0 ("ingest") and Step 1 ("redact") already committed before failure at step 2.
+            ledger_record(mut ledger, CheckpointEntry {
+                step_id: plan.steps[0].step_id.clone()
+                node_id: "ingest"
+                status: .Committed
+                exit_code: 0
+                artifact_hash: "h-ingest"
+                detail: "ok"
+                attempt: 1
+            })
+            ledger_record(mut ledger, CheckpointEntry {
+                step_id: plan.steps[1].step_id.clone()
+                node_id: "redact"
+                status: .Committed
+                exit_code: 0
+                artifact_hash: "h-redact"
+                detail: "ok"
+                attempt: 1
+            })
+            ledger_record(mut ledger, CheckpointEntry {
+                step_id: plan.steps[2].step_id.clone()
+                node_id: "batch_archive"
+                status: .Failed
+                exit_code: 2
+                artifact_hash: ""
+                detail: "disk full"
+                attempt: 1
+            })
+            assert(ledger_committed_count(ledger) == 2)
+
+            // Resume skips committed steps 0 & 1 without repeating effects; runs step 2 with fanout clamped to 4.
+            let rt_ok = StepRuntimeInput { has_pii: true, size_bytes: 4096, prev_exit_ok: true, fanout_items: 9 }
+            let resume = plan_resume_steps(plan, ledger, rt_ok)
+            assert(resume.len() == 3)
+            assert(resume[0].decision == .SkipCommitted)
+            assert(resume[1].decision == .SkipCommitted)
+            assert(resume[2].decision == .Execute)
+            assert(resume[2].effective_fanout == 4)
+
+            // Branch condition check: when has_pii == false on a fresh ledger, redact is skipped.
+            let fresh = ledger_new("pii-clean-room", "run-02")
+            let rt_clean = StepRuntimeInput { has_pii: false, size_bytes: 128, prev_exit_ok: true, fanout_items: 2 }
+            let r_clean = plan_resume_steps(plan, fresh, rt_clean)
+            assert(r_clean[0].decision == .Execute)
+            assert(r_clean[1].decision == .SkipBranch)
+            assert(branch_cond_matches(.IfSizeGt(100), rt_clean))
+            assert(!branch_cond_matches(.IfSizeGt(500), rt_clean))
+
+            // Failure compensation runs in reverse topological order: redact -> ingest.
+            let comp = plan_compensation_steps(plan, ledger)
+            assert(comp.len() == 2)
+            assert(comp[0].node_id == "redact")
+            assert(comp[0].compensation_action == "delete-redacted-copy")
+            assert(comp[1].node_id == "ingest")
+            assert(comp[1].compensation_action == "trash-staging-doc")
+            assert(ledger_mark_compensated(mut ledger, comp[0].step_id, "reverted"))
+            assert(ledger_status_of(ledger, comp[0].step_id) == .Compensated)
+            assert(ledger_committed_count(ledger) == 1)
+        }
+    }
+}
+
+test "h03_all_port_types_and_fanout_guard" {
+    assert(port_type_label(.Path) == "Path")
+    assert(port_type_label(.Image) == "Image")
+    assert(port_type_label(.Video) == "Video")
+    assert(port_type_label(.Audio) == "Audio")
+    assert(port_type_label(.Pdf) == "Pdf")
+    assert(port_type_label(.Text) == "Text")
+    assert(port_type_label(.Json) == "Json")
+    assert(port_type_label(.Archive) == "Archive")
+    assert(port_type_label(.Model) == "Model")
+    assert(port_type_label(.Bool) == "Bool")
+    assert(port_type_label(.Receipt) == "Receipt")
+
+    let fin: Vec<TypedPort> = []
+    let fout: Vec<TypedPort> = [mk_port("arc", .Archive, true)]
+    let bad_nodes: Vec<PipelineNode> = [
+        PipelineNode {
+            id: node_id_new("fan0")
+            action_id: "bundle"
+            kind: .FanOutMap
+            resource_class: .Index
+            inputs: fin
+            outputs: fout
+            fanout_limit: 0
+            reversible: false
+            compensation_action: ""
+        }
+    ]
+    let bad_edges: Vec<PipelineEdge> = []
+    let g = PipelineGraph { id: "bad-fan", version: 1, nodes: bad_nodes, edges: bad_edges }
+    match (validate_and_compile(g)) {
+        .Ok(_) => assert(false)
+        .Err(err) => assert(pipeline_error_label(err).contains("fanout_limit > 0"))
+    }
+}
