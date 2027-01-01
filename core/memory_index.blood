@@ -1,0 +1,704 @@
+namespace specular_core
+
+// I01: Bounded L0 MRU ring (64 entries), pure-Blood L1 BM25 lexical index,
+// strict Sensitive/Excluded zero-byte exclusion gate, TTL sweep, revocation
+// purge, safe rebuild from opt-in sources, corrupt-index recovery marker, and
+// SQLite FTS5/token DDL contract ready for bsqlite driver wiring.
+
+pub const L0_RING_CAP: u64 = 64
+pub const L1_MAX_TOKENS_PER_DOC: u64 = 256
+pub const MEMORY_SCHEMA_VERSION: u32 = 1
+pub const BM25_K1: f64 = 1.2
+pub const BM25_B: f64 = 0.75
+
+// Mirrors specular_core.ObjectId (B01) without duplicate-symbol collision.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MemoryObjectRef {
+    pub kind_code: u32
+    pub id: u64
+    pub generation: u64
+}
+
+// Mirrors specular_core.PrivacyClass (B01/B03) without duplicate-symbol collision.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MemoryPrivacyTier {
+    Public
+    Standard
+    Sensitive
+    Excluded
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MemoryIngestStatus {
+    Stored
+    DeniedSensitive
+    DeniedExcluded
+    DeniedExpired
+    DeniedRevoked
+    DeniedEmpty
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MemoryIngestRecord {
+    pub object_ref: MemoryObjectRef
+    pub source_kind: str
+    pub source_id: str
+    pub title: str
+    pub body: str
+    pub created_ms: u64
+    pub expires_ms: u64
+    pub privacy_class: MemoryPrivacyTier
+    pub revoked: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct L0Entry {
+    pub object_ref: MemoryObjectRef
+    pub source_kind: str
+    pub source_id: str
+    pub title: str
+    pub body: str
+    pub created_ms: u64
+    pub expires_ms: u64
+    pub last_access_ms: u64
+    pub privacy_class: MemoryPrivacyTier
+    pub revoked: bool
+}
+
+@derive(std.Json)
+pub struct L0Ring {
+    pub entries: Vec<L0Entry>
+    pub cap: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MemoryTermFreq {
+    pub term: str
+    pub tf: u64
+}
+
+@derive(std.Json)
+pub struct L1Document {
+    pub object_ref: MemoryObjectRef
+    pub source_kind: str
+    pub source_id: str
+    pub title: str
+    pub created_ms: u64
+    pub expires_ms: u64
+    pub privacy_class: MemoryPrivacyTier
+    pub revoked: bool
+    pub doc_len: u64
+    pub terms: Vec<MemoryTermFreq>
+}
+
+@derive(std.Json)
+pub struct L1Index {
+    pub schema_version: u32
+    pub docs: Vec<L1Document>
+    pub total_terms: u64
+    pub corrupt: bool
+    pub corrupt_marker: str
+}
+
+@derive(std.Json)
+pub struct MemoryIndex {
+    pub l0: L0Ring
+    pub l1: L1Index
+    pub denied_count: u64
+}
+
+@derive(std.Json)
+pub struct MemorySearchHit {
+    pub object_ref: MemoryObjectRef
+    pub source_kind: str
+    pub source_id: str
+    pub title: str
+    pub score: f64
+    pub created_ms: u64
+    pub from_l0: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MemoryRebuildReport {
+    pub accepted: u64
+    pub denied_privacy: u64
+    pub denied_unlisted_source: u64
+    pub denied_expired: u64
+    pub denied_revoked: u64
+    pub recovered_from_corrupt: bool
+}
+
+pub fn memory_obj_eq(a: MemoryObjectRef, b: MemoryObjectRef) -> bool {
+    a.kind_code == b.kind_code && a.id == b.id && a.generation == b.generation
+}
+
+pub fn memory_privacy_allowed(tier: MemoryPrivacyTier) -> bool {
+    match (tier) {
+        .Public => true
+        .Standard => true
+        .Sensitive => false
+        .Excluded => false
+    }
+}
+
+pub fn memory_is_expired(expires_ms: u64, now_ms: u64) -> bool {
+    expires_ms > 0 && now_ms >= expires_ms
+}
+
+priv fn memory_check_gate(rec: MemoryIngestRecord, now_ms: u64) -> MemoryIngestStatus {
+    match (rec.privacy_class) {
+        .Sensitive => { return .DeniedSensitive }
+        .Excluded => { return .DeniedExcluded }
+        .Public => {}
+        .Standard => {}
+    }
+    if (rec.revoked) {
+        return .DeniedRevoked
+    }
+    if (memory_is_expired(rec.expires_ms, now_ms)) {
+        return .DeniedExpired
+    }
+    if (rec.title.trim().is_empty() && rec.body.trim().is_empty()) {
+        return .DeniedEmpty
+    }
+    .Stored
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65 && b <= 90) { b + 32 } else { b }
+}
+
+priv fn push_token_if_valid(mut out: Vec<str>, start: u64, end: u64, text: str) {
+    if (out.len() >= L1_MAX_TOKENS_PER_DOC) {
+        return
+    }
+    let span = end - start
+    if (span == 0) {
+        return
+    }
+    // Drop single-letter noise while keeping single digits and >=2-char tokens.
+    if (span == 1 && !is_ascii_digit(text.byte(start))) {
+        return
+    }
+    let bytes: Vec<u8> = []
+    for i in start..end {
+        bytes.push(ascii_lower_byte(text.byte(i)))
+    }
+    let tok = std.text.from_utf8_lossy(bytes.view_of())
+    if (!tok.is_empty()) {
+        out.push(move tok)
+    }
+}
+
+pub fn memory_tokenize(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let in_tok = false
+    let start: u64 = 0
+    for i in 0u64..n {
+        let ok = is_ascii_alnum(text.byte(i))
+        if (ok && !in_tok) {
+            start = i
+            in_tok = true
+        } else if (!ok && in_tok) {
+            push_token_if_valid(mut out, start, i, text)
+            in_tok = false
+        }
+    }
+    if (in_tok) {
+        push_token_if_valid(mut out, start, n, text)
+    }
+    out
+}
+
+priv fn add_weighted_term(mut freqs: Vec<MemoryTermFreq>, tok: str, weight: u64) {
+    let found = for j in 0u64..freqs.len() {
+        if (freqs[j].term == tok) {
+            freqs[j].tf = freqs[j].tf + weight
+            break true
+        }
+    } else {
+        false
+    }
+    if (!found) {
+        freqs.push(MemoryTermFreq { term: tok.clone(), tf: weight })
+    }
+}
+
+priv fn build_term_freqs(title: str, body: str) -> (Vec<MemoryTermFreq>, u64) {
+    let t_toks = memory_tokenize(title)
+    let b_toks = memory_tokenize(body)
+    let freqs: Vec<MemoryTermFreq> = []
+    let total: u64 = 0
+
+    // Title terms receive 2x weight for crisp lexical recall.
+    for i in 0u64..t_toks.len() {
+        add_weighted_term(mut freqs, t_toks[i], 2)
+        total += 2
+    }
+
+    for i in 0u64..b_toks.len() {
+        add_weighted_term(mut freqs, b_toks[i], 1)
+        total += 1
+    }
+    (move freqs, total)
+}
+
+pub fn l0_ring_new() -> L0Ring {
+    let entries: Vec<L0Entry> = []
+    L0Ring { entries: move entries, cap: L0_RING_CAP }
+}
+
+pub fn l1_index_new() -> L1Index {
+    let docs: Vec<L1Document> = []
+    L1Index {
+        schema_version: MEMORY_SCHEMA_VERSION
+        docs: move docs
+        total_terms: 0
+        corrupt: false
+        corrupt_marker: ""
+    }
+}
+
+pub fn memory_index_new() -> MemoryIndex {
+    MemoryIndex {
+        l0: l0_ring_new()
+        l1: l1_index_new()
+        denied_count: 0
+    }
+}
+
+priv fn l0_move_to_front(mut ring: L0Ring, idx: u64) {
+    if (idx == 0 || idx >= ring.entries.len()) {
+        return
+    }
+    let next: Vec<L0Entry> = []
+    next.push(ring.entries[idx].clone())
+    for i in 0u64..ring.entries.len() {
+        if (i != idx) {
+            next.push(ring.entries[i].clone())
+        }
+    }
+    ring.entries = move next
+}
+
+pub fn l0_put(mut ring: L0Ring, rec: MemoryIngestRecord, now_ms: u64) -> MemoryIngestStatus {
+    let gate = memory_check_gate(rec, now_ms)
+    if (gate != .Stored) {
+        return gate
+    }
+    let entry = L0Entry {
+        object_ref: rec.object_ref
+        source_kind: rec.source_kind.clone()
+        source_id: rec.source_id.clone()
+        title: rec.title.clone()
+        body: rec.body.clone()
+        created_ms: rec.created_ms
+        expires_ms: rec.expires_ms
+        last_access_ms: now_ms
+        privacy_class: rec.privacy_class
+        revoked: false
+    }
+    // Deduplicate existing entry and promote to MRU front (index 0).
+    let next: Vec<L0Entry> = []
+    next.push(move entry)
+    let limit = if (ring.cap > 0 && ring.cap <= L0_RING_CAP) { ring.cap } else { L0_RING_CAP }
+    for i in 0u64..ring.entries.len() {
+        if (next.len() >= limit) {
+            break
+        }
+        if (!memory_obj_eq(ring.entries[i].object_ref, rec.object_ref)) {
+            next.push(ring.entries[i].clone())
+        }
+    }
+    ring.entries = move next
+    .Stored
+}
+
+pub fn l0_get(mut ring: L0Ring, obj: MemoryObjectRef, now_ms: u64) -> Option<L0Entry> {
+    for i in 0u64..ring.entries.len() {
+        if (memory_obj_eq(ring.entries[i].object_ref, obj)) {
+            if (ring.entries[i].revoked || memory_is_expired(ring.entries[i].expires_ms, now_ms) || !memory_privacy_allowed(ring.entries[i].privacy_class)) {
+                return .None
+            }
+            ring.entries[i].last_access_ms = now_ms
+            l0_move_to_front(mut ring, i)
+            return .Some(ring.entries[0].clone())
+        }
+    }
+    .None
+}
+
+priv fn l1_recompute_total_terms(mut l1: L1Index) {
+    let total: u64 = 0
+    for i in 0u64..l1.docs.len() {
+        total += l1.docs[i].doc_len
+    }
+    l1.total_terms = total
+}
+
+pub fn l1_upsert(mut l1: L1Index, rec: MemoryIngestRecord, now_ms: u64) -> MemoryIngestStatus {
+    let gate = memory_check_gate(rec, now_ms)
+    if (gate != .Stored) {
+        return gate
+    }
+    let (freqs, doc_len) = build_term_freqs(rec.title, rec.body)
+    let doc = L1Document {
+        object_ref: rec.object_ref
+        source_kind: rec.source_kind.clone()
+        source_id: rec.source_id.clone()
+        title: rec.title.clone()
+        created_ms: rec.created_ms
+        expires_ms: rec.expires_ms
+        privacy_class: rec.privacy_class
+        revoked: false
+        doc_len: doc_len
+        terms: move freqs
+    }
+    for i in 0u64..l1.docs.len() {
+        if (memory_obj_eq(l1.docs[i].object_ref, rec.object_ref)) {
+            l1.docs[i] = move doc
+            l1_recompute_total_terms(mut l1)
+            return .Stored
+        }
+    }
+    l1.docs.push(move doc)
+    l1.total_terms = l1.total_terms + doc_len
+    .Stored
+}
+
+pub fn memory_index_ingest(mut index: MemoryIndex, rec: MemoryIngestRecord, now_ms: u64) -> MemoryIngestStatus {
+    let gate = memory_check_gate(rec, now_ms)
+    if (gate != .Stored) {
+        // Zero bytes stored for denied items; counter only.
+        index.denied_count = index.denied_count + 1
+        return gate
+    }
+    let s0 = l0_put(mut index.l0, rec, now_ms)
+    if (s0 != .Stored) {
+        index.denied_count = index.denied_count + 1
+        return s0
+    }
+    l1_upsert(mut index.l1, rec, now_ms)
+}
+
+pub fn memory_sweep_expired(mut index: MemoryIndex, now_ms: u64) -> u64 {
+    let evicted: u64 = 0
+
+    let next_l0: Vec<L0Entry> = []
+    for i in 0u64..index.l0.entries.len() {
+        if (memory_is_expired(index.l0.entries[i].expires_ms, now_ms)) {
+            evicted += 1
+        } else {
+            next_l0.push(index.l0.entries[i].clone())
+        }
+    }
+    index.l0.entries = move next_l0
+
+    let next_l1: Vec<L1Document> = []
+    for i in 0u64..index.l1.docs.len() {
+        if (memory_is_expired(index.l1.docs[i].expires_ms, now_ms)) {
+            evicted += 1
+        } else {
+            next_l1.push(index.l1.docs[i].clone())
+        }
+    }
+    index.l1.docs = move next_l1
+    l1_recompute_total_terms(mut index.l1)
+    evicted
+}
+
+pub fn memory_revoke_source(mut index: MemoryIndex, source_id: str) -> u64 {
+    let purged: u64 = 0
+
+    let next_l0: Vec<L0Entry> = []
+    for i in 0u64..index.l0.entries.len() {
+        if (index.l0.entries[i].source_id == source_id) {
+            purged += 1
+        } else {
+            next_l0.push(index.l0.entries[i].clone())
+        }
+    }
+    index.l0.entries = move next_l0
+
+    let next_l1: Vec<L1Document> = []
+    for i in 0u64..index.l1.docs.len() {
+        if (index.l1.docs[i].source_id == source_id) {
+            purged += 1
+        } else {
+            next_l1.push(index.l1.docs[i].clone())
+        }
+    }
+    index.l1.docs = move next_l1
+    l1_recompute_total_terms(mut index.l1)
+    purged
+}
+
+pub fn memory_revoke_object(mut index: MemoryIndex, obj: MemoryObjectRef) -> bool {
+    let removed = false
+
+    let next_l0: Vec<L0Entry> = []
+    for i in 0u64..index.l0.entries.len() {
+        if (memory_obj_eq(index.l0.entries[i].object_ref, obj)) {
+            removed = true
+        } else {
+            next_l0.push(index.l0.entries[i].clone())
+        }
+    }
+    index.l0.entries = move next_l0
+
+    let next_l1: Vec<L1Document> = []
+    for i in 0u64..index.l1.docs.len() {
+        if (memory_obj_eq(index.l1.docs[i].object_ref, obj)) {
+            removed = true
+        } else {
+            next_l1.push(index.l1.docs[i].clone())
+        }
+    }
+    index.l1.docs = move next_l1
+    l1_recompute_total_terms(mut index.l1)
+    removed
+}
+
+pub fn memory_mark_corrupt(mut index: MemoryIndex, reason: str) {
+    index.l1.corrupt = true
+    index.l1.corrupt_marker = if (reason.trim().is_empty()) {
+        "corrupt_index_unknown"
+    } else {
+        reason.clone()
+    }
+}
+
+pub fn memory_is_corrupt(index: MemoryIndex) -> bool {
+    index.l1.corrupt
+}
+
+pub fn memory_corrupt_marker(index: MemoryIndex) -> str {
+    index.l1.corrupt_marker.clone()
+}
+
+priv fn source_in_allowlist(source_id: str, allowed_sources: [str]) -> bool {
+    for i in 0u64..allowed_sources.len {
+        if (allowed_sources[i] == source_id) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn memory_rebuild_from_sources(
+    mut index: MemoryIndex,
+    records: [MemoryIngestRecord],
+    allowed_sources: [str],
+    now_ms: u64
+) -> MemoryRebuildReport {
+    let was_corrupt = index.l1.corrupt
+    index.l0 = l0_ring_new()
+    index.l1 = l1_index_new()
+
+    let accepted: u64 = 0
+    let denied_privacy: u64 = 0
+    let denied_unlisted: u64 = 0
+    let denied_expired: u64 = 0
+    let denied_revoked: u64 = 0
+
+    for i in 0u64..records.len {
+        let rec = records[i]
+        if (!source_in_allowlist(rec.source_id, allowed_sources)) {
+            denied_unlisted += 1
+            index.denied_count = index.denied_count + 1
+        } else {
+            match (memory_index_ingest(mut index, rec, now_ms)) {
+                .Stored => { accepted += 1 }
+                .DeniedSensitive => { denied_privacy += 1 }
+                .DeniedExcluded => { denied_privacy += 1 }
+                .DeniedExpired => { denied_expired += 1 }
+                .DeniedRevoked => { denied_revoked += 1 }
+                .DeniedEmpty => {}
+            }
+        }
+    }
+
+    MemoryRebuildReport {
+        accepted: accepted
+        denied_privacy: denied_privacy
+        denied_unlisted_source: denied_unlisted
+        denied_expired: denied_expired
+        denied_revoked: denied_revoked
+        recovered_from_corrupt: was_corrupt
+    }
+}
+
+priv fn l1_term_freq(doc: L1Document, term: str) -> u64 {
+    for i in 0u64..doc.terms.len() {
+        if (doc.terms[i].term == term) {
+            return doc.terms[i].tf
+        }
+    }
+    0
+}
+
+priv fn l1_doc_is_active(doc: L1Document, now_ms: u64) -> bool {
+    !doc.revoked
+        && memory_privacy_allowed(doc.privacy_class)
+        && !memory_is_expired(doc.expires_ms, now_ms)
+}
+
+priv fn bm25_dedup_query_terms(query: str) -> Vec<str> {
+    let raw = memory_tokenize(query)
+    let uniq: Vec<str> = []
+    for i in 0u64..raw.len() {
+        let seen = for j in 0u64..uniq.len() {
+            if (uniq[j] == raw[i]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!seen) {
+            uniq.push(raw[i].clone())
+        }
+    }
+    uniq
+}
+
+priv fn l0_contains_active_object(ring: L0Ring, obj: MemoryObjectRef, now_ms: u64) -> bool {
+    for i in 0u64..ring.entries.len() {
+        if (memory_obj_eq(ring.entries[i].object_ref, obj)) {
+            return !ring.entries[i].revoked
+                && memory_privacy_allowed(ring.entries[i].privacy_class)
+                && !memory_is_expired(ring.entries[i].expires_ms, now_ms)
+        }
+    }
+    false
+}
+
+priv fn bm25_compute_idfs(docs: [L1Document], qterms: [str], now_ms: u64, n_f: f64) -> Vec<f64> {
+    let idfs: Vec<f64> = []
+    for t in 0u64..qterms.len {
+        let df: u64 = 0
+        for i in 0u64..docs.len {
+            if (l1_doc_is_active(docs[i], now_ms) && l1_term_freq(docs[i], qterms[t]) > 0) {
+                df += 1
+            }
+        }
+        if (df == 0) {
+            idfs.push(0.0)
+        } else {
+            let df_f = df.to_f64()
+            idfs.push(std.f64.ln(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5)))
+        }
+    }
+    idfs
+}
+
+priv fn bm25_score_doc(doc: L1Document, qterms: [str], idfs: [f64], avgdl: f64) -> f64 {
+    let score: f64 = 0.0
+    let dl_norm = 1.0 - BM25_B + BM25_B * (doc.doc_len.to_f64() / avgdl)
+    for t in 0u64..qterms.len {
+        let tf = l1_term_freq(doc, qterms[t])
+        if (tf > 0 && idfs[t] > 0.0) {
+            let tf_f = tf.to_f64()
+            score += idfs[t] * (tf_f * (BM25_K1 + 1.0)) / (tf_f + BM25_K1 * dl_norm)
+        }
+    }
+    score
+}
+
+pub fn memory_search_bm25(
+    index: MemoryIndex,
+    query: str,
+    now_ms: u64,
+    limit: u64
+) -> Vec<MemorySearchHit> {
+    let empty: Vec<MemorySearchHit> = []
+    if (index.l1.corrupt || limit == 0) {
+        return empty
+    }
+    let qterms = bm25_dedup_query_terms(query)
+    if (qterms.len() == 0) {
+        return empty
+    }
+
+    let n_active: u64 = 0
+    let active_terms: u64 = 0
+    for i in 0u64..index.l1.docs.len() {
+        if (l1_doc_is_active(index.l1.docs[i], now_ms)) {
+            n_active += 1
+            active_terms += index.l1.docs[i].doc_len
+        }
+    }
+    if (n_active == 0) {
+        return empty
+    }
+    let avgdl_raw = active_terms.to_f64() / n_active.to_f64()
+    let avgdl = if (avgdl_raw > 0.0) { avgdl_raw } else { 1.0 }
+    let idfs = bm25_compute_idfs(index.l1.docs.view_of(), qterms.view_of(), now_ms, n_active.to_f64())
+
+    let hits: Vec<MemorySearchHit> = []
+    for i in 0u64..index.l1.docs.len() {
+        let doc = index.l1.docs[i]
+        if (!l1_doc_is_active(doc, now_ms)) {
+            continue
+        }
+        let score = bm25_score_doc(doc, qterms.view_of(), idfs.view_of(), avgdl)
+        if (score > 0.0) {
+            hits.push(MemorySearchHit {
+                object_ref: doc.object_ref
+                source_kind: doc.source_kind.clone()
+                source_id: doc.source_id.clone()
+                title: doc.title.clone()
+                score: score
+                created_ms: doc.created_ms
+                from_l0: l0_contains_active_object(index.l0, doc.object_ref, now_ms)
+            })
+        }
+    }
+
+    hits.sort_by({ a, b =>
+        if (a.score > b.score) { .Less }
+        else if (a.score < b.score) { .Greater }
+        else if (a.created_ms > b.created_ms) { .Less }
+        else if (a.created_ms < b.created_ms) { .Greater }
+        else if (a.object_ref.id < b.object_ref.id) { .Less }
+        else if (a.object_ref.id > b.object_ref.id) { .Greater }
+        else { .Equal }
+    })
+
+    let out: Vec<MemorySearchHit> = []
+    let k = std.num.min(limit, hits.len())
+    for i in 0u64..k {
+        out.push(hits[i].clone())
+    }
+    out
+}
+
+// SQLite DDL & query contracts ready to bind once bsqlite (--opt z --lto full)
+// is confirmed by integrator on macOS 27.3.1 arm64.
+pub fn memory_sqlite_ddl() -> str {
+    "CREATE TABLE IF NOT EXISTS memory_meta (\n  key TEXT PRIMARY KEY,\n  value TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS memory_docs (\n  kind_code INTEGER NOT NULL,\n  obj_id INTEGER NOT NULL,\n  generation INTEGER NOT NULL,\n  source_kind TEXT NOT NULL,\n  source_id TEXT NOT NULL,\n  title TEXT NOT NULL,\n  body TEXT NOT NULL,\n  created_ms INTEGER NOT NULL,\n  expires_ms INTEGER NOT NULL DEFAULT 0,\n  privacy_class INTEGER NOT NULL CHECK (privacy_class IN (0, 1)),\n  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),\n  doc_len INTEGER NOT NULL DEFAULT 0,\n  PRIMARY KEY (kind_code, obj_id, generation)\n);\nCREATE INDEX IF NOT EXISTS idx_memory_docs_expires ON memory_docs(expires_ms) WHERE expires_ms > 0;\nCREATE INDEX IF NOT EXISTS idx_memory_docs_source ON memory_docs(source_id);\nCREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(\n  title, body, content='memory_docs', content_rowid='rowid', tokenize='porter unicode61'\n);\nCREATE TRIGGER IF NOT EXISTS memory_docs_ai AFTER INSERT ON memory_docs BEGIN\n  INSERT INTO memory_fts(rowid, title, body) VALUES (new.rowid, new.title, new.body);\nEND;\nCREATE TRIGGER IF NOT EXISTS memory_docs_ad AFTER DELETE ON memory_docs BEGIN\n  INSERT INTO memory_fts(memory_fts, rowid, title, body) VALUES ('delete', old.rowid, old.title, old.body);\nEND;\nCREATE TRIGGER IF NOT EXISTS memory_docs_au AFTER UPDATE ON memory_docs BEGIN\n  INSERT INTO memory_fts(memory_fts, rowid, title, body) VALUES ('delete', old.rowid, old.title, old.body);\n  INSERT INTO memory_fts(rowid, title, body) VALUES (new.rowid, new.title, new.body);\nEND;\nCREATE TABLE IF NOT EXISTS memory_tokens (\n  doc_rowid INTEGER NOT NULL,\n  term TEXT NOT NULL,\n  tf INTEGER NOT NULL,\n  PRIMARY KEY (doc_rowid, term),\n  FOREIGN KEY (doc_rowid) REFERENCES memory_docs(rowid) ON DELETE CASCADE\n);\n"
+}
+
+pub fn memory_sqlite_upsert_sql() -> str {
+    "INSERT INTO memory_docs (kind_code, obj_id, generation, source_kind, source_id, title, body, created_ms, expires_ms, privacy_class, revoked, doc_len)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)\nON CONFLICT(kind_code, obj_id, generation) DO UPDATE SET\n  source_kind=excluded.source_kind, source_id=excluded.source_id,\n  title=excluded.title, body=excluded.body, created_ms=excluded.created_ms,\n  expires_ms=excluded.expires_ms, privacy_class=excluded.privacy_class,\n  revoked=0, doc_len=excluded.doc_len;"
+}
+
+pub fn memory_sqlite_delete_expired_sql() -> str {
+    "DELETE FROM memory_docs WHERE expires_ms > 0 AND expires_ms <= ?1;"
+}
+
+pub fn memory_sqlite_revoke_source_sql() -> str {
+    "DELETE FROM memory_docs WHERE source_id = ?1;"
+}
+
+pub fn memory_sqlite_search_fts_sql() -> str {
+    "SELECT d.kind_code, d.obj_id, d.generation, d.source_kind, d.source_id, d.title, d.created_ms, bm25(memory_fts) AS rank\nFROM memory_fts f JOIN memory_docs d ON d.rowid = f.rowid\nWHERE memory_fts MATCH ?1 AND d.revoked = 0 AND d.privacy_class IN (0, 1)\n  AND (d.expires_ms = 0 OR d.expires_ms > ?2)\nORDER BY rank ASC, d.created_ms DESC LIMIT ?3;"
+}

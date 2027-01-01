@@ -1,0 +1,176 @@
+namespace specular_core
+
+priv fn mk_obj(id: u64) -> MemoryObjectRef {
+    MemoryObjectRef { kind_code: 1, id: id, generation: 1 }
+}
+
+priv fn mk_rec(
+    id: u64,
+    source_id: str,
+    title: str,
+    body: str,
+    created_ms: u64,
+    expires_ms: u64,
+    tier: MemoryPrivacyTier,
+    revoked: bool
+) -> MemoryIngestRecord {
+    MemoryIngestRecord {
+        object_ref: mk_obj(id)
+        source_kind: "note"
+        source_id: source_id.clone()
+        title: title.clone()
+        body: body.clone()
+        created_ms: created_ms
+        expires_ms: expires_ms
+        privacy_class: tier
+        revoked: revoked
+    }
+}
+
+test "i01_l0_mru_ring_bounded_at_64" {
+    let idx = memory_index_new()
+    for i in 1u64..80u64 {
+        let s = memory_index_ingest(
+            mut idx,
+            mk_rec(i, "notes", "item", "bounded ring entry", i * 100, 0, .Standard, false),
+            i * 100
+        )
+        assert(s == .Stored)
+    }
+    assert(idx.l0.entries.len() == L0_RING_CAP)
+    assert(idx.l0.entries[0].object_ref.id == 79)
+    assert(idx.l0.entries[63].object_ref.id == 16)
+
+    // Reading entry 16 promotes it to MRU front (index 0).
+    let hit = l0_get(mut idx.l0, mk_obj(16), 9000)
+    assert(hit.is_some())
+    assert(idx.l0.entries[0].object_ref.id == 16)
+
+    // Next insert evicts entry 17 (now LRU tail), keeping 16.
+    let _ = memory_index_ingest(
+        mut idx,
+        mk_rec(80, "notes", "newest", "promoted test", 9100, 0, .Public, false),
+        9100
+    )
+    assert(idx.l0.entries.len() == L0_RING_CAP)
+    assert(l0_get(mut idx.l0, mk_obj(16), 9200).is_some())
+    assert(l0_get(mut idx.l0, mk_obj(17), 9200).is_none())
+}
+
+test "i01_strict_exclusion_gate_zero_bytes_stored" {
+    let idx = memory_index_new()
+    let s1 = memory_index_ingest(
+        mut idx,
+        mk_rec(1, "keychain", "master password", "super secret vault key", 100, 0, .Sensitive, false),
+        100
+    )
+    let s2 = memory_index_ingest(
+        mut idx,
+        mk_rec(2, "private-browser", "banking tab", "account routing number", 110, 0, .Excluded, false),
+        110
+    )
+    let s3 = memory_index_ingest(
+        mut idx,
+        mk_rec(3, "notes", "stale", "already expired", 120, 100, .Standard, false),
+        120
+    )
+    let s4 = memory_index_ingest(
+        mut idx,
+        mk_rec(4, "notes", "revoked", "should never store", 130, 0, .Public, true),
+        130
+    )
+    assert(s1 == .DeniedSensitive)
+    assert(s2 == .DeniedExcluded)
+    assert(s3 == .DeniedExpired)
+    assert(s4 == .DeniedRevoked)
+    assert(idx.denied_count == 4)
+    assert(idx.l0.entries.len() == 0)
+    assert(idx.l1.docs.len() == 0)
+    assert(idx.l1.total_terms == 0)
+
+    // Denied tokens must not match search.
+    let hits = memory_search_bm25(idx, "password secret banking account", 200, 10)
+    assert(hits.len() == 0)
+}
+
+test "i01_bm25_lexical_ranking_and_ttl_revocation" {
+    let idx = memory_index_new()
+    let _ = memory_index_ingest(
+        mut idx,
+        mk_rec(10, "docs", "CoreML Compilation Guide", "neural engine quantization graph optimization", 1000, 5000, .Public, false),
+        1000
+    )
+    let _ = memory_index_ingest(
+        mut idx,
+        mk_rec(11, "docs", "Metal Shaders", "pipeline cache and neural textures", 1100, 0, .Standard, false),
+        1100
+    )
+    let _ = memory_index_ingest(
+        mut idx,
+        mk_rec(12, "notes", "Neural Engine Notes", "neural engine latency neural engine throughput", 1200, 0, .Standard, false),
+        1200
+    )
+
+    let hits = memory_search_bm25(idx, "neural engine", 2000, 5)
+    assert(hits.len() == 3)
+    assert(hits[0].object_ref.id == 12)
+    assert(hits[1].object_ref.id == 10)
+    assert(hits[0].score > hits[1].score)
+    assert(hits[1].score > hits[2].score)
+    assert(hits[0].from_l0)
+
+    // After TTL expiration at 5000ms, doc 10 disappears from search and sweep removes it.
+    let post_ttl = memory_search_bm25(idx, "neural engine", 5000, 5)
+    assert(post_ttl.len() == 2)
+    let swept = memory_sweep_expired(mut idx, 5000)
+    assert(swept == 2) // 1 from L0 + 1 from L1
+
+    // Revoking source "notes" purges doc 12 from both L0 and L1.
+    let purged = memory_revoke_source(mut idx, "notes")
+    assert(purged == 2)
+    let after_revoke = memory_search_bm25(idx, "neural engine", 6000, 5)
+    assert(after_revoke.len() == 1)
+    assert(after_revoke[0].object_ref.id == 11)
+}
+
+test "i01_corrupt_marker_and_safe_rebuild_from_opt_in_sources" {
+    let idx = memory_index_new()
+    let _ = memory_index_ingest(
+        mut idx,
+        mk_rec(1, "docs", "hello", "world", 100, 0, .Public, false),
+        100
+    )
+    memory_mark_corrupt(mut idx, "sqlite_page_checksum_mismatch")
+    assert(memory_is_corrupt(idx))
+    assert(memory_corrupt_marker(idx) == "sqlite_page_checksum_mismatch")
+    // Corrupt index refuses to serve potentially tainted search hits.
+    assert(memory_search_bm25(idx, "hello", 200, 5).len() == 0)
+
+    let records: [MemoryIngestRecord; 4] = [
+        mk_rec(1, "docs", "Release Plan", "ascension memory rebuild", 300, 0, .Public, false),
+        mk_rec(2, "unlisted-app", "Hidden", "should be skipped", 310, 0, .Standard, false),
+        mk_rec(3, "docs", "Secret", "never index", 320, 0, .Sensitive, false),
+        mk_rec(4, "notes", "Expired", "old note", 100, 200, .Standard, false)
+    ]
+    let allow: [str; 2] = ["docs", "notes"]
+    let rep = memory_rebuild_from_sources(mut idx, records, allow, 500)
+    assert(rep.recovered_from_corrupt)
+    assert(rep.accepted == 1)
+    assert(rep.denied_unlisted_source == 1)
+    assert(rep.denied_privacy == 1)
+    assert(rep.denied_expired == 1)
+    assert(!memory_is_corrupt(idx))
+    assert(memory_corrupt_marker(idx) == "")
+    let hits = memory_search_bm25(idx, "ascension rebuild", 600, 5)
+    assert(hits.len() == 1 && hits[0].object_ref.id == 1)
+}
+
+test "i01_sqlite_ddl_contract_enforces_privacy_check" {
+    let ddl = memory_sqlite_ddl()
+    assert(ddl.contains("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5"))
+    assert(ddl.contains("CHECK (privacy_class IN (0, 1))"))
+    assert(ddl.contains("CREATE TABLE IF NOT EXISTS memory_tokens"))
+    assert(ddl.contains("CREATE INDEX IF NOT EXISTS idx_memory_docs_expires"))
+    assert(memory_sqlite_search_fts_sql().contains("d.privacy_class IN (0, 1)"))
+    assert(memory_sqlite_revoke_source_sql().contains("DELETE FROM memory_docs WHERE source_id"))
+}
