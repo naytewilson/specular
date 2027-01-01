@@ -1,22 +1,33 @@
 #!/bin/sh
 set -eu
 
-# Controlled E02 worker-mode burst benchmark on macOS arm64:
-# Compares (a) ephemeral subprocess, (b) warm persistent worker (5s idle TTL),
-# and (c) anonymous NSXPCListener worker across identical burst jobs.
-# Keeps "ephemeral" as default unless measured gain justifies warm reuse
-# without resident RAM regression.
+# Controlled E02 worker-mode & concurrency burst benchmark on macOS arm64:
+# 1. Compares (a) ephemeral subprocess, (b) warm persistent worker (5s idle TTL),
+#    and (c) anonymous NSXPCListener worker across identical burst jobs.
+# 2. When --spec-bin and --fixture-pdf are provided, runs real Specular --worker
+#    concurrent transform bursts across 1, 2, and 3 workers and records median/range
+#    latency plus peak parent+child ri_phys_footprint.
 
-BURST="${1:-10}"
+BURST=10
+SPEC_BIN=""
+FIXTURE_PDF=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --burst) BURST="$2"; shift 2 ;;
+        --spec-bin) SPEC_BIN="$2"; shift 2 ;;
+        --fixture-pdf) FIXTURE_PDF="$2"; shift 2 ;;
+        [0-9]*) BURST="$1"; shift ;;
+        *) echo "compare-worker-modes.sh: unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
 TMPD="$(mktemp -d "${TMPDIR:-/tmp}/specular-wmodes.XXXXXX")"
 trap 'rm -rf "$TMPD"' EXIT
 
-now_ms() {
-    perl -MTime::HiRes=time -e 'printf "%d", time()*1000' 2>/dev/null || echo "$(( $(date +%s) * 1000 ))"
-}
-
 cat > "$TMPD/worker_modes.m" <<'EOF'
 #import <Foundation/Foundation.h>
+#include <fcntl.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include <signal.h>
@@ -36,18 +47,19 @@ static uint64_t ms_now(void) {
     return (uint64_t)(((__uint128_t)mach_absolute_time() * tb.numer) / ((__uint128_t)tb.denom * 1000000ULL));
 }
 
-static uint64_t self_fp_kib(void) {
+static uint64_t pid_fp_kib(pid_t pid) {
     struct rusage_info_v4 info;
     memset(&info, 0, sizeof(info));
-    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&info) == 0) {
-        return info.ri_phys_footprint / 1024ULL;
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&info) == 0) {
+        uint64_t b = info.ri_lifetime_max_phys_footprint > info.ri_phys_footprint
+            ? info.ri_lifetime_max_phys_footprint : info.ri_phys_footprint;
+        return b / 1024ULL;
     }
     return 0;
 }
 
 static int cmp_u64(const void *a, const void *b) {
-    uint64_t x = *(const uint64_t *)a;
-    uint64_t y = *(const uint64_t *)b;
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return (x > y) - (x < y);
 }
 
@@ -78,29 +90,75 @@ static void print_stats(const char *mode, uint64_t *lat, int n, uint64_t peak_ki
 }
 @end
 
+static void run_concurrency_sweep(const char *spec, const char *fix, const char *tmp) {
+    printf("\n=== E02 Real Specular --worker Concurrency Sweep (1/2/3 workers) ===\n");
+    printf("concurrency | median_ms | range_ms    | peak_parent_child_fp_kib | all_ok\n");
+    const int trials = 3;
+    for (int c = 1; c <= 3; c++) {
+        uint64_t wall[3];
+        uint64_t peak_sum = 0;
+        int all_ok = 1;
+        for (int t = 0; t < trials; t++) {
+            pid_t pids[3] = {-1, -1, -1};
+            uint64_t t0 = ms_now();
+            for (int i = 0; i < c; i++) {
+                char out_path[512];
+                snprintf(out_path, sizeof(out_path), "%s/out-%d-%d-%d.pdf", tmp, c, t, i);
+                char *av[] = {(char *)spec, "--worker", "pdf-op", "compact-pdf", (char *)fix, out_path, NULL};
+                posix_spawn_file_actions_t fa;
+                posix_spawn_file_actions_init(&fa);
+                posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+                posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+                posix_spawn(&pids[i], spec, &fa, NULL, av, environ);
+                posix_spawn_file_actions_destroy(&fa);
+            }
+            int remaining = c;
+            while (remaining > 0) {
+                uint64_t snap = pid_fp_kib(getpid());
+                for (int i = 0; i < c; i++) {
+                    if (pids[i] > 0) {
+                        snap += pid_fp_kib(pids[i]);
+                        int st = 0;
+                        if (waitpid(pids[i], &st, WNOHANG) == pids[i]) {
+                            if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) all_ok = 0;
+                            pids[i] = -1;
+                            remaining--;
+                        }
+                    }
+                }
+                if (snap > peak_sum) peak_sum = snap;
+                usleep(5000);
+            }
+            wall[t] = ms_now() - t0;
+        }
+        qsort(wall, (size_t)trials, sizeof(uint64_t), cmp_u64);
+        printf("     %d      | %5llums   | [%3llu..%3llu]ms | %8llu KiB            | %s\n",
+               c, wall[1], wall[0], wall[2], peak_sum, all_ok ? "YES" : "NO");
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         int n = (argc >= 2) ? atoi(argv[1]) : 10;
         if (n < 1) n = 10;
         uint64_t *lat = (uint64_t *)calloc((size_t)n, sizeof(uint64_t));
 
-        // Mode A: ephemeral subprocess (/usr/bin/true-like fast exec)
+        // Mode A: ephemeral subprocess
         uint64_t fp_a = 0;
         for (int i = 0; i < n; i++) {
             uint64_t t0 = ms_now();
             pid_t pid = -1;
             char *av[] = {"/usr/bin/true", NULL};
             posix_spawn(&pid, "/usr/bin/true", NULL, NULL, av, environ);
-            struct rusage ru;
             int st = 0;
-            wait4(pid, &st, 0, &ru);
+            waitpid(pid, &st, 0);
             lat[i] = ms_now() - t0;
-            uint64_t cur = self_fp_kib();
+            uint64_t cur = pid_fp_kib(getpid());
             if (cur > fp_a) fp_a = cur;
         }
         print_stats("a_ephemeral", lat, n, fp_a);
 
-        // Mode B: warm persistent subprocess (stdin/stdout line protocol, 5s idle TTL)
+        // Mode B: warm persistent subprocess (5s idle TTL model)
         int to_child[2], from_child[2];
         pipe(to_child);
         pipe(from_child);
@@ -126,13 +184,7 @@ int main(int argc, char **argv) {
             (void)write(to_child[1], "ok\n", 3);
             (void)read(from_child[0], buf, 3);
             lat[i] = ms_now() - t0;
-            struct rusage_info_v4 info;
-            memset(&info, 0, sizeof(info));
-            uint64_t cfp = 0;
-            if (proc_pid_rusage(wpid, RUSAGE_INFO_V4, (rusage_info_t *)&info) == 0) {
-                cfp = info.ri_phys_footprint / 1024ULL;
-            }
-            uint64_t tot = self_fp_kib() + cfp;
+            uint64_t tot = pid_fp_kib(getpid()) + pid_fp_kib(wpid);
             if (tot > fp_b) fp_b = tot;
         }
         close(to_child[1]);
@@ -159,12 +211,16 @@ int main(int argc, char **argv) {
             }];
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
             lat[i] = ms_now() - t0;
-            uint64_t cur = self_fp_kib();
+            uint64_t cur = pid_fp_kib(getpid());
             if (cur > fp_c) fp_c = cur;
         }
         [conn invalidate];
         [listener invalidate];
         print_stats("c_anonymous_nsxpc", lat, n, fp_c);
+
+        if (argc >= 5 && strlen(argv[2]) > 0 && strlen(argv[3]) > 0) {
+            run_concurrency_sweep(argv[2], argv[3], argv[4]);
+        }
 
         free(lat);
     }
@@ -174,5 +230,5 @@ EOF
 
 /usr/bin/clang -fobjc-arc -O2 -framework Foundation "$TMPD/worker_modes.m" -o "$TMPD/worker_modes"
 echo "=== E02 Controlled Worker-Mode Burst Benchmark (burst=$BURST) ==="
-"$TMPD/worker_modes" "$BURST"
-echo "Default policy: ephemeral (retains zero idle child resident memory)"
+"$TMPD/worker_modes" "$BURST" "$SPEC_BIN" "$FIXTURE_PDF" "$TMPD"
+echo "Default policy: ephemeral (max_heavy_normal=2 on 8 GB Neo; zero idle child resident memory)"
