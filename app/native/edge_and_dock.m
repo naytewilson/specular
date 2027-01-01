@@ -74,40 +74,19 @@ static NSData *SpecularRunSelfTaskSync(NSArray<NSString *> *args, BOOL captureSt
         }
         return nil;
     }
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:exe];
-    task.arguments = args;
+    SpecularSupervisorOptions *opts = [[SpecularSupervisorOptions alloc] init];
+    opts.timeoutSeconds = 30.0;
     if (g_edgeDataDir.length > 0) {
-        NSMutableDictionary<NSString *, NSString *> *env =
-            [[NSProcessInfo processInfo].environment mutableCopy];
-        env[@"SPECULAR_DATA_DIR"] = g_edgeDataDir;
-        task.environment = env;
+        opts.environmentOverrides = @{@"SPECULAR_DATA_DIR": g_edgeDataDir};
     }
-    NSPipe *outPipe = nil;
-    if (captureStdout) {
-        outPipe = [NSPipe pipe];
-        task.standardOutput = outPipe;
-    } else {
-        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-    }
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-
-    NSError *err = nil;
-    if (![task launchAndReturnError:&err]) {
-        if (outStatus) {
-            *outStatus = -1;
-        }
-        return nil;
-    }
-    NSData *data = nil;
-    if (outPipe) {
-        data = [[outPipe fileHandleForReading] readDataToEndOfFile];
-    }
-    [task waitUntilExit];
+    SpecularSupervisorResult *res = SpecularSupervisorRun(exe, args, opts);
     if (outStatus) {
-        *outStatus = task.terminationStatus;
+        *outStatus = res ? res.exitCode : -1;
     }
-    return data;
+    if (captureStdout && res && res.stdoutString.length > 0) {
+        return [res.stdoutString dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    return nil;
 }
 
 static void SpecularRunSelfTaskAsync(NSArray<NSString *> *args,
@@ -1722,14 +1701,25 @@ void SpecularStartEdgeAndDockControllers(SpecularDaemonDelegate *delegate, NSStr
     }
     [g_vnodeWatchers removeAllObjects];
 
-    NSString *downloadsDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
-    NSString *captureDir = SpecularResolveCaptureDir();
     NSMutableOrderedSet<NSString *> *watchDirs = [NSMutableOrderedSet orderedSet];
-    if (downloadsDir.length > 0) {
-        [watchDirs addObject:downloadsDir];
-    }
-    if (captureDir.length > 0) {
-        [watchDirs addObject:captureDir];
+    const char *envWatch = getenv("SPECULAR_WATCH_DIRS");
+    if (envWatch && envWatch[0] != '\0') {
+        NSString *raw = [NSString stringWithUTF8String:envWatch];
+        for (NSString *part in [raw componentsSeparatedByString:@":"]) {
+            NSString *trimmed = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (trimmed.length > 0) {
+                [watchDirs addObject:trimmed];
+            }
+        }
+    } else {
+        NSString *downloadsDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
+        NSString *captureDir = SpecularResolveCaptureDir();
+        if (downloadsDir.length > 0) {
+            [watchDirs addObject:downloadsDir];
+        }
+        if (captureDir.length > 0) {
+            [watchDirs addObject:captureDir];
+        }
     }
     for (NSString *dir in watchDirs) {
         SpecularVnodeWatcher *watcher = [[SpecularVnodeWatcher alloc] initWithDirectory:dir queue:g_vnodeQueue];

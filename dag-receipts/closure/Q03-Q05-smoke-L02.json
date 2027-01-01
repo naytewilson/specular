@@ -1,0 +1,217 @@
+{
+  "schema": "specular-l02-v3",
+  "spec_bin": "/Users/nayte/Projects/Specular.shunt/lane-q-perf-ui/build/Specular.app/Contents/MacOS/Specular",
+  "matched_ops": [
+    "ocr",
+    "cutout_png",
+    "pdf_300dpi_burn_pii_verified"
+  ],
+  "trials_per_arm": 2,
+  "total_samples": 8,
+  "valid_samples": 8,
+  "invalid_samples": 0,
+  "arms": {
+    "native_blood_in_process": {
+      "valid": 2,
+      "invalid": 0,
+      "parent_fp_median_kib": 75981,
+      "simultaneous_peak_median_kib": 81888,
+      "worker_spawn_median_ms": 0,
+      "framework_init_median_ms": 1.440,
+      "transform_compute_median_ms": 369.393,
+      "wall_median_ms": 463
+    },
+    "native_blood_isolated": {
+      "valid": 2,
+      "invalid": 0,
+      "parent_fp_median_kib": 11674,
+      "simultaneous_peak_median_kib": 82560,
+      "worker_spawn_median_ms": 36,
+      "framework_init_median_ms": 54,
+      "transform_compute_median_ms": 942,
+      "wall_median_ms": 1293
+    },
+    "swiftui_in_process": {
+      "valid": 2,
+      "invalid": 0,
+      "parent_fp_median_kib": 66560,
+      "simultaneous_peak_median_kib": 80897,
+      "worker_spawn_median_ms": 0.000,
+      "framework_init_median_ms": 1.294,
+      "transform_compute_median_ms": 357.736,
+      "wall_median_ms": 506
+    },
+    "swiftui_isolated": {
+      "valid": 2,
+      "invalid": 0,
+      "parent_fp_median_kib": 13824,
+      "simultaneous_peak_median_kib": 105537,
+      "worker_spawn_median_ms": 1.500,
+      "framework_init_median_ms": 54.000,
+      "transform_compute_median_ms": 607.662,
+      "wall_median_ms": 784
+    }
+  },
+  "quiet_idle": {
+    "pid": 25734,
+    "elapsed_sec": 10.001,
+    "mean_idle_cpu_pct": 0.0003,
+    "interrupt_wkups_delta": 5,
+    "wakeups_per_sec": 0.500,
+    "footprint_kib": 12480.7,
+    "peak_footprint_kib": 12640.7
+  },
+  "interaction_and_frames": {
+    "schema": "specular-l02-interaction-frames-v2",
+    "real_prism_controller": true,
+    "real_glass_effect_view": true,
+    "lens_search": {
+      "iters": 100,
+      "p50_ms": 1.051,
+      "p95_ms": 1.224,
+      "p99_ms": 1.402,
+      "max_ms": 34.702,
+      "target_p95_ms": 50
+    },
+    "hud_present": {
+      "iters": 100,
+      "p50_ms": 0.288,
+      "p95_ms": 0.673,
+      "p99_ms": 2.960,
+      "max_ms": 43.203,
+      "target_p95_ms": 100
+    },
+    "display_link": {
+      "hz": 60,
+      "budget_ms": 16.667,
+      "frames": 120,
+      "p50_ms": 16.671,
+      "p95_ms": 16.671,
+      "p99_ms": 16.671,
+      "missed_frames": 0,
+      "idle_callbacks_after_stop": 0
+    }
+  },
+  "samples": [
+    {
+      "trial": 1,
+      "arm": "swiftui_in_process",
+      "status": "VALID",
+      "reason": "",
+      "wall_ms": 1483,
+      "worker_spawn_ms": 0.000,
+      "framework_init_ms": 33.985,
+      "transform_compute_ms": 673.646,
+      "parent_fp_kib": 68198,
+      "child_peak_kib": 0,
+      "simultaneous_peak_kib": 82497,
+      "artifacts_ok": true,
+      "marker_ok": true
+    },
+    {
+      "trial": 1,
+      "arm": "swiftui_isolated",
+      "status": "VALID",
+      "reason": "",
+      "wall_ms": 1366,
+      "worker_spawn_ms": 1.584,
+      "framework_init_ms": 54.000,
+      "transform_compute_ms": 983.782,
+      "parent_fp_kib": 13926,
+      "child_peak_kib": 92336,
+      "simultaneous_peak_kib": 105537,
+      "artifacts_ok": true,
+      "marker_ok": true
+    },
+    {
+      "trial": 1,
+      "arm": "native_blood_in_process",
+      "status": "VALID",
+      "reason": "",
+      "wall_ms": 619,
+      "worker_spawn_ms": 0,
+      "framework_init_ms": 1.440,
+      "transform_compute_ms": 425.311,
+      "parent_fp_kib": 76083,
+      "child_peak_kib": 0,
+      "simultaneous_peak_kib": 82016,
+      "artifacts_ok": true,
+      "marker_ok": true
+    },
+    {
+      "trial": 1,
+      "arm": "native_blood_isolated",
+      "status": "VALID",
+      "reason": "",
+      "wall_ms": 1434,
+      "worker_spawn_ms": 36,
+      "framework_init_ms": 54,
+      "transform_compute_ms": 942,
+      "parent_fp_kib": 11674,
+      "child_peak_kib": 83856,
+      "simultaneous_peak_kib": 83856,
+      "artifacts_ok": true,
+      "marker_ok": true
+    },
+    {
+      "trial": 2,
+      "arm": "native_blood_isolated",
+      "status": "VALID",
+      "reason": "",
+      "wall_ms": 1293,
+      "worker_spawn_ms": 36,
+      "framework_init_ms": 54,
+      "transform_compute_ms": 965,
+      "parent_fp_kib": 11776,
+      "child_peak_kib": 82560,
+      "simultaneous_peak_kib": 82560,
+      "artifacts_ok": true,
+      "marker_ok": true
+    },
+    {
+      "trial": 2,
+      "arm": "native_blood_in_process",
+      "status": "VALID",
+      "reason": "",
+      "wall_ms": 463,
+      "worker_spawn_ms": 0,
+      "framework_init_ms": 2.014,
+      "transform_compute_ms": 369.393,
+      "parent_fp_kib": 75981,
+      "child_peak_kib": 0,
+      "simultaneous_peak_kib": 81888,
+      "artifacts_ok": true,
+      "marker_ok": true
+    },
+    {
+      "trial": 2,
+      "arm": "swiftui_isolated",
+      "status": "VALID",
+      "reason": "",
+      "wall_ms": 784,
+      "worker_spawn_ms": 1.500,
+      "framework_init_ms": 54.000,
+      "transform_compute_ms": 607.662,
+      "parent_fp_kib": 13824,
+      "child_peak_kib": 105056,
+      "simultaneous_peak_kib": 118241,
+      "artifacts_ok": true,
+      "marker_ok": true
+    },
+    {
+      "trial": 2,
+      "arm": "swiftui_in_process",
+      "status": "VALID",
+      "reason": "",
+      "wall_ms": 506,
+      "worker_spawn_ms": 0.000,
+      "framework_init_ms": 1.294,
+      "transform_compute_ms": 357.736,
+      "parent_fp_kib": 66560,
+      "child_peak_kib": 0,
+      "simultaneous_peak_kib": 80897,
+      "artifacts_ok": true,
+      "marker_ok": true
+    }
+  ]
+}

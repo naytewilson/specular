@@ -1,0 +1,63 @@
+{
+  "schema": "specular-lightweight-inproc-v1",
+  "spec_bin": "/Users/nayte/Projects/Specular.shunt/lane-q-perf-ui/build/Specular.app/Contents/MacOS/Specular",
+  "iters_per_op": 5,
+  "results": [
+    {
+      "op": "sha256",
+      "mode": "in_process",
+      "ok": true,
+      "wall_ms": 0.030,
+      "parent_footprint_delta_kib": 0
+    },
+    {
+      "op": "sha256",
+      "mode": "subprocess",
+      "ok": true,
+      "wall_ms": 9.000,
+      "parent_footprint_delta_kib": 0
+    },
+    {
+      "op": "format-json",
+      "mode": "in_process",
+      "ok": true,
+      "wall_ms": 0.690,
+      "parent_footprint_delta_kib": 672
+    },
+    {
+      "op": "format-json",
+      "mode": "subprocess",
+      "ok": false,
+      "wall_ms": 7.000,
+      "parent_footprint_delta_kib": 0
+    },
+    {
+      "op": "inspect-weights",
+      "mode": "in_process",
+      "ok": true,
+      "wall_ms": 0.018,
+      "parent_footprint_delta_kib": 0
+    },
+    {
+      "op": "inspect-weights",
+      "mode": "subprocess",
+      "ok": true,
+      "wall_ms": 7.000,
+      "parent_footprint_delta_kib": 0
+    },
+    {
+      "op": "clean-clipboard",
+      "mode": "in_process",
+      "ok": true,
+      "wall_ms": 0.001,
+      "parent_footprint_delta_kib": 0
+    },
+    {
+      "op": "clean-clipboard",
+      "mode": "subprocess",
+      "ok": false,
+      "wall_ms": 7.000,
+      "parent_footprint_delta_kib": 0
+    }
+  ]
+}

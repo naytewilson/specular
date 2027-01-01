@@ -485,35 +485,56 @@ static NSString *SpecularProbeGpuStatus(void) {
     double diskTotGB = (double)s.diskTotalBytes / (1024.0 * 1024.0 * 1024.0);
     NSString *pLabel = (s.memoryPressureLevel >= 4) ? @"CRITICAL" : ((s.memoryPressureLevel >= 2) ? @"WARN" : @"NORMAL");
 
+    NSString *netSummary = [NSString stringWithFormat:@"RX Δ %llu B   ·   TX Δ %llu B", s.netRxDeltaBytes, s.netTxDeltaBytes];
     NSArray<NSArray<NSString *> *> *tiles = @[
         @[@"CPU LOAD", [NSString stringWithFormat:@"%.1f%%", s.cpuPercent], @"host_processor_info"],
         @[@"GPU UTIL", s.gpuStatus ?: @"unavailable", @"IOAccelerator"],
         @[@"MEMORY", [NSString stringWithFormat:@"%.1f / %.1f GB", memUsedGB, memTotGB], [NSString stringWithFormat:@"Pressure: %@", pLabel]],
         @[@"STORAGE", [NSString stringWithFormat:@"%.0f GB free", diskFreeGB], [NSString stringWithFormat:@"of %.0f GB (statfs)", diskTotGB]],
         @[@"THERMAL", (s.thermalState ?: @"nominal").uppercaseString, @"NSProcessInfo"],
-        @[@"AUDIO", s.audioDevice ?: @"System Output", [NSString stringWithFormat:@"Net Δ %llu / %llu B", s.netRxDeltaBytes, s.netTxDeltaBytes]]
+        @[@"AUDIO ROUTE", s.audioDevice ?: @"System Output", @"CoreAudio default output"]
     ];
 
     CGFloat pad = 18.0;
-    CGFloat gap = 12.0;
+    CGFloat gap = 10.0;
     CGFloat colW = (w - pad * 2.0 - gap) * 0.5;
-    CGFloat rowH = 68.0;
+    CGFloat headerBottom = h - 54.0;
+    CGFloat netBarH = 54.0;
+    CGFloat gridAvailH = MAX(headerBottom - pad - netBarH - gap, 120.0);
+    CGFloat rowH = floor((gridAvailH - gap * 2.0) / 3.0);
+    if (rowH > 68.0) {
+        rowH = 68.0;
+    }
+
     for (NSUInteger i = 0; i < tiles.count; i++) {
         NSUInteger r = i / 2;
         NSUInteger c = i % 2;
         CGFloat x = pad + (CGFloat)c * (colW + gap);
-        CGFloat y = h - 62.0 - (CGFloat)(r + 1) * rowH - (CGFloat)r * gap;
+        CGFloat y = headerBottom - (CGFloat)(r + 1) * rowH - (CGFloat)r * gap;
         NSView *tile = PSGlassCard(
             NSMakeRect(x, y, colW, rowH),
             [NSColor colorWithWhite:1.0 alpha:0.06],
             [NSColor colorWithWhite:1.0 alpha:0.14],
             12.0
         );
-        [tile addSubview:PSLabel(NSMakeRect(12, rowH - 22, colW - 24, 14), tiles[i][0], 10.0, NSFontWeightSemibold, [NSColor colorWithWhite:1.0 alpha:0.60], NSTextAlignmentLeft)];
-        [tile addSubview:PSLabel(NSMakeRect(12, rowH - 44, colW - 24, 20), tiles[i][1], 14.5, NSFontWeightSemibold, [NSColor whiteColor], NSTextAlignmentLeft)];
-        [tile addSubview:PSLabel(NSMakeRect(12, 8, colW - 24, 14), tiles[i][2], 10.0, NSFontWeightRegular, [NSColor colorWithSRGBRed:0.55 green:0.84 blue:1.0 alpha:0.85], NSTextAlignmentLeft)];
+        [tile addSubview:PSLabel(NSMakeRect(12, rowH - 20, colW - 24, 14), tiles[i][0], 9.5, NSFontWeightSemibold, [NSColor colorWithWhite:1.0 alpha:0.60], NSTextAlignmentLeft)];
+        [tile addSubview:PSLabel(NSMakeRect(12, rowH - 40, colW - 24, 20), tiles[i][1], 14.0, NSFontWeightSemibold, [NSColor whiteColor], NSTextAlignmentLeft)];
+        [tile addSubview:PSLabel(NSMakeRect(12, 6, colW - 24, 13), tiles[i][2], 9.5, NSFontWeightRegular, [NSColor colorWithSRGBRed:0.55 green:0.84 blue:1.0 alpha:0.85], NSTextAlignmentLeft)];
         [root addSubview:tile];
     }
+
+    // Separate full-width NETWORK I/O card (decoupled from AUDIO ROUTE)
+    CGFloat netY = headerBottom - 3.0 * rowH - 3.0 * gap - netBarH;
+    NSView *netTile = PSGlassCard(
+        NSMakeRect(pad, netY, w - pad * 2.0, netBarH),
+        [NSColor colorWithWhite:1.0 alpha:0.06],
+        [NSColor colorWithSRGBRed:0.38 green:0.88 blue:0.78 alpha:0.28],
+        12.0
+    );
+    [netTile addSubview:PSLabel(NSMakeRect(12, netBarH - 20, 140, 14), @"NETWORK I/O", 9.5, NSFontWeightSemibold, [NSColor colorWithWhite:1.0 alpha:0.60], NSTextAlignmentLeft)];
+    [netTile addSubview:PSLabel(NSMakeRect(w - pad * 2.0 - 150, netBarH - 20, 138, 14), @"getifaddrs (non-loopback)", 9.0, NSFontWeightRegular, [NSColor colorWithWhite:1.0 alpha:0.52], NSTextAlignmentRight)];
+    [netTile addSubview:PSLabel(NSMakeRect(12, 10, w - pad * 2.0 - 24, 20), netSummary, 13.5, NSFontWeightSemibold, [NSColor colorWithSRGBRed:0.55 green:0.95 blue:0.82 alpha:1.0], NSTextAlignmentLeft)];
+    [root addSubview:netTile];
     return root;
 }
 
