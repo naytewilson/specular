@@ -1,0 +1,27 @@
+#ifndef SPECULAR_FORGE_STUDIO_H
+#define SPECULAR_FORGE_STUDIO_H
+
+#import <AppKit/AppKit.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Visual multi-step DAG pipeline builder + A/B byte comparison + trigger rules.
+@interface ForgeStudioView : NSView
+@property (nonatomic, copy) NSString *pipelineTitle;
+@property (nonatomic, assign) BOOL dryRunMode;
+@property (nonatomic, assign) uint64_t beforeBytes;
+@property (nonatomic, assign) uint64_t afterBytes;
+@property (nonatomic, assign) BOOL selfWriteSuppressed;
+@property (nonatomic, assign) BOOL duplicateSuppressed;
+- (void)configureDefaultScreenshotPreset;
+- (void)setProgress:(double)progress forStepIndex:(NSInteger)index status:(NSString *)status;
+- (BOOL)renderPNGToPath:(NSString *)outputPath;
+@end
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // SPECULAR_FORGE_STUDIO_H

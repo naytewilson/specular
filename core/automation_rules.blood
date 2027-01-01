@@ -1,0 +1,284 @@
+namespace specular_core
+
+// H04: Loop-safe automation trigger rules + canonical Screenshot pipeline preset.
+// Stamps output provenance (path, inode, content digest) so Specular suppresses
+// its own writes (zero infinite watch loops) and deduplicates triggers across
+// daemon restarts via JSON-persisted TriggerLedger state.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TriggerKind {
+    FolderWatch
+    AirDropArrival
+    OcrComplete
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TriggerRule {
+    pub rule_id: str
+    pub kind: TriggerKind
+    pub watch_dir: str
+    pub pipeline_id: str
+    pub enabled: bool
+    pub suppress_self_writes: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TriggerEvent {
+    pub kind: TriggerKind
+    pub path: str
+    pub inode: u64
+    pub content_digest: str
+    pub timestamp_ms: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SelfWriteStamp {
+    pub path: str
+    pub inode: u64
+    pub content_digest: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DedupRecord {
+    pub rule_id: str
+    pub inode: u64
+    pub content_digest: str
+    pub timestamp_ms: u64
+}
+
+@derive(std.Json)
+pub struct TriggerLedger {
+    pub version: u32
+    pub self_writes: Vec<SelfWriteStamp>
+    pub fired_records: Vec<DedupRecord>
+    pub own_write_suppressed_count: u64
+    pub duplicate_suppressed_count: u64
+    pub fired_count: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TriggerDecision {
+    Fire
+    SuppressSelfWrite
+    SuppressDuplicate
+    RuleDisabled
+    UnmatchedKind
+}
+
+pub fn trigger_ledger_new() -> TriggerLedger {
+    let sw: Vec<SelfWriteStamp> = []
+    let fr: Vec<DedupRecord> = []
+    TriggerLedger {
+        version: 1
+        self_writes: move sw
+        fired_records: move fr
+        own_write_suppressed_count: 0
+        duplicate_suppressed_count: 0
+        fired_count: 0
+    }
+}
+
+pub fn trigger_ledger_record_self_write(
+    mut ledger: TriggerLedger,
+    path: str,
+    inode: u64,
+    content_digest: str
+) {
+    ledger.self_writes.push(SelfWriteStamp {
+        path: path.clone()
+        inode: inode
+        content_digest: content_digest.clone()
+    })
+}
+
+priv fn is_self_write(ledger: TriggerLedger, ev: TriggerEvent) -> bool {
+    for i in 0u64..ledger.self_writes.len() {
+        let s = ledger.self_writes[i]
+        if ((s.inode == ev.inode && ev.inode != 0) || s.path == ev.path)
+            && s.content_digest == ev.content_digest {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_duplicate_fire(ledger: TriggerLedger, rule_id: str, ev: TriggerEvent) -> bool {
+    for i in 0u64..ledger.fired_records.len() {
+        let r = ledger.fired_records[i]
+        if (r.rule_id == rule_id && r.inode == ev.inode && r.content_digest == ev.content_digest) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn evaluate_trigger(
+    rule: TriggerRule,
+    ev: TriggerEvent,
+    mut ledger: TriggerLedger
+) -> TriggerDecision {
+    if (!rule.enabled) {
+        return .RuleDisabled
+    }
+    if (rule.kind != ev.kind) {
+        return .UnmatchedKind
+    }
+    if (rule.suppress_self_writes && is_self_write(ledger, ev)) {
+        ledger.own_write_suppressed_count += 1
+        return .SuppressSelfWrite
+    }
+    if (is_duplicate_fire(ledger, rule.rule_id, ev)) {
+        ledger.duplicate_suppressed_count += 1
+        return .SuppressDuplicate
+    }
+    ledger.fired_records.push(DedupRecord {
+        rule_id: rule.rule_id.clone()
+        inode: ev.inode
+        content_digest: ev.content_digest.clone()
+        timestamp_ms: ev.timestamp_ms
+    })
+    ledger.fired_count += 1
+    .Fire
+}
+
+pub fn trigger_ledger_encode(ledger: TriggerLedger) -> str {
+    std.json.encode(ledger)
+}
+
+pub fn trigger_ledger_decode(raw: str) -> Result<TriggerLedger, str> {
+    let parsed: Option<TriggerLedger> = try std.json.decode<TriggerLedger>(raw)
+    match (parsed) {
+        .Some(l) => .Ok(move l)
+        .None => .Err("invalid_trigger_ledger_json")
+    }
+}
+
+priv fn h04_port(name: str, pt: PortType, required: bool) -> TypedPort {
+    TypedPort { name: name.clone(), port_type: pt, required: required }
+}
+
+// Canonical 5-step Forge Studio preset:
+// Screenshot -> OCR -> Privacy Review -> Optimize -> Spatial Shelf Copy
+pub fn build_screenshot_studio_pipeline() -> PipelineGraph {
+    let n1_in: Vec<TypedPort> = []
+    let n1_out: Vec<TypedPort> = [h04_port("img", .Image, true)]
+    let n1 = PipelineNode {
+        id: node_id_new("screenshot")
+        action_id: "capture-screenshot"
+        kind: .Action
+        resource_class: .Light
+        inputs: move n1_in
+        outputs: move n1_out
+        fanout_limit: 0
+        reversible: true
+        compensation_action: "trash-capture"
+    }
+
+    let n2_in: Vec<TypedPort> = [h04_port("img", .Image, true)]
+    let n2_out: Vec<TypedPort> = [
+        h04_port("img_pass", .Image, true),
+        h04_port("ocr_text", .Text, true)
+    ]
+    let n2 = PipelineNode {
+        id: node_id_new("ocr")
+        action_id: "ocr"
+        kind: .Action
+        resource_class: .Media
+        inputs: move n2_in
+        outputs: move n2_out
+        fanout_limit: 0
+        reversible: false
+        compensation_action: ""
+    }
+
+    let n3_in: Vec<TypedPort> = [
+        h04_port("img", .Image, true),
+        h04_port("text", .Text, true)
+    ]
+    let n3_out: Vec<TypedPort> = [h04_port("reviewed_img", .Image, true)]
+    let n3 = PipelineNode {
+        id: node_id_new("privacy_review")
+        action_id: "privacy-faces"
+        kind: .Branch
+        resource_class: .Heavy
+        inputs: move n3_in
+        outputs: move n3_out
+        fanout_limit: 0
+        reversible: true
+        compensation_action: "restore-original-image"
+    }
+
+    let n4_in: Vec<TypedPort> = [h04_port("img", .Image, true)]
+    let n4_out: Vec<TypedPort> = [h04_port("opt_img", .Image, true)]
+    let n4 = PipelineNode {
+        id: node_id_new("optimize")
+        action_id: "scale-half"
+        kind: .Action
+        resource_class: .Media
+        inputs: move n4_in
+        outputs: move n4_out
+        fanout_limit: 0
+        reversible: true
+        compensation_action: "delete-optimized-copy"
+    }
+
+    let n5_in: Vec<TypedPort> = [h04_port("img", .Image, true)]
+    let n5_out: Vec<TypedPort> = [h04_port("receipt", .Receipt, true)]
+    let n5 = PipelineNode {
+        id: node_id_new("shelf_copy")
+        action_id: "shelf-copy"
+        kind: .Action
+        resource_class: .Light
+        inputs: move n5_in
+        outputs: move n5_out
+        fanout_limit: 0
+        reversible: true
+        compensation_action: "remove-shelf-entry"
+    }
+
+    let nodes: Vec<PipelineNode> = [move n1, move n2, move n3, move n4, move n5]
+    let edges: Vec<PipelineEdge> = [
+        PipelineEdge {
+            from_node: node_id_new("screenshot")
+            from_port: "img"
+            to_node: node_id_new("ocr")
+            to_port: "img"
+            condition: .Always
+        },
+        PipelineEdge {
+            from_node: node_id_new("ocr")
+            from_port: "img_pass"
+            to_node: node_id_new("privacy_review")
+            to_port: "img"
+            condition: .IfExitOk(true)
+        },
+        PipelineEdge {
+            from_node: node_id_new("ocr")
+            from_port: "ocr_text"
+            to_node: node_id_new("privacy_review")
+            to_port: "text"
+            condition: .IfExitOk(true)
+        },
+        PipelineEdge {
+            from_node: node_id_new("privacy_review")
+            from_port: "reviewed_img"
+            to_node: node_id_new("optimize")
+            to_port: "img"
+            condition: .Always
+        },
+        PipelineEdge {
+            from_node: node_id_new("optimize")
+            from_port: "opt_img"
+            to_node: node_id_new("shelf_copy")
+            to_port: "img"
+            condition: .IfExitOk(true)
+        }
+    ]
+
+    PipelineGraph {
+        id: "screenshot-to-shelf"
+        version: 1
+        nodes: move nodes
+        edges: move edges
+    }
+}
