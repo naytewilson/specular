@@ -1,0 +1,85 @@
+namespace specular_core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PressureLevel {
+    Normal
+    Constrained
+    Critical
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GovernorState {
+    pub pressure: PressureLevel
+    pub max_heavy_normal: u32
+    pub active_heavy: u32
+    pub active_indexing: u32
+    pub paused_indexing: bool
+    pub default_worker_mode: str
+    pub warm_idle_ttl_ms: u64
+}
+
+pub fn governor_new(max_heavy_normal: u32) -> GovernorState {
+    let cap = if (max_heavy_normal == 0) { 2u32 } else { max_heavy_normal }
+    GovernorState {
+        pressure: .Normal
+        max_heavy_normal: cap
+        active_heavy: 0
+        active_indexing: 0
+        paused_indexing: false
+        default_worker_mode: "ephemeral"
+        warm_idle_ttl_ms: 5000
+    }
+}
+
+pub fn governor_max_heavy(g: GovernorState) -> u32 {
+    match (g.pressure) {
+        .Normal => g.max_heavy_normal
+        .Constrained => 1
+        .Critical => 0
+    }
+}
+
+pub fn governor_set_pressure(mut g: GovernorState, level: PressureLevel) {
+    g.pressure = level
+    g.paused_indexing = level != .Normal
+}
+
+pub fn governor_try_acquire(mut g: GovernorState, cls: ResourceClass) -> bool {
+    match (cls) {
+        // Essential UI/tiling/clipboard remain responsive even under Critical pressure.
+        .Light => true
+        .Index => {
+            if (g.paused_indexing) {
+                return false
+            }
+            if (g.active_indexing >= 1) {
+                return false
+            }
+            g.active_indexing += 1
+            true
+        }
+        .Media | .Heavy | .ANE => {
+            if (g.active_heavy >= governor_max_heavy(g)) {
+                return false
+            }
+            g.active_heavy += 1
+            true
+        }
+    }
+}
+
+pub fn governor_release(mut g: GovernorState, cls: ResourceClass) {
+    match (cls) {
+        .Light => {}
+        .Index => {
+            if (g.active_indexing > 0) {
+                g.active_indexing -= 1
+            }
+        }
+        .Media | .Heavy | .ANE => {
+            if (g.active_heavy > 0) {
+                g.active_heavy -= 1
+            }
+        }
+    }
+}

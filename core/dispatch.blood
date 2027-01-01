@@ -1,0 +1,147 @@
+namespace specular_core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DispatchSurface {
+    HUD
+    Dock
+    Shelf
+    Lens
+    CLI
+    Shortcuts
+    Automation
+}
+
+@derive(std.Json)
+pub struct DispatchRequest {
+    pub surface: DispatchSurface
+    pub idempotency_key: str
+    pub input_generation: u64
+    pub action_req: ActionCallRequest
+    pub ts_ms: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DispatchReceipt {
+    pub idempotency_key: str
+    pub input_generation: u64
+    pub tx_id: u64
+    pub action_id: str
+    pub surface: DispatchSurface
+    pub ok: bool
+    pub deduplicated: bool
+    pub stale: bool
+    pub error_code: str
+    pub result_json: str
+}
+
+@derive(std.Json)
+pub struct ActionDispatcher {
+    pub registry: Vec<ActionDef>
+    pub journal: TxJournal
+    pub receipts: Vec<DispatchReceipt>
+    pub highest_generation: u64
+    pub committed_effects: u64
+}
+
+pub fn dispatcher_new() -> ActionDispatcher {
+    let receipts: Vec<DispatchReceipt> = []
+    ActionDispatcher {
+        registry: build_action_registry()
+        journal: tx_journal_new()
+        receipts: move receipts
+        highest_generation: 0
+        committed_effects: 0
+    }
+}
+
+priv fn find_receipt_by_key(d: ActionDispatcher, key: str) -> Option<DispatchReceipt> {
+    for i in 0u64..d.receipts.len() {
+        if (d.receipts[i].idempotency_key == key) {
+            return .Some(d.receipts[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn dispatch_submit(mut d: ActionDispatcher, req: DispatchRequest, result_json: str) -> DispatchReceipt {
+    if (find_receipt_by_key(d, req.idempotency_key) is .Some(prev)) {
+        return DispatchReceipt {
+            idempotency_key: prev.idempotency_key.clone()
+            input_generation: prev.input_generation
+            tx_id: prev.tx_id
+            action_id: prev.action_id.clone()
+            surface: prev.surface
+            ok: prev.ok
+            deduplicated: true
+            stale: prev.stale
+            error_code: prev.error_code.clone()
+            result_json: prev.result_json.clone()
+        }
+    }
+
+    if (req.input_generation < d.highest_generation) {
+        return DispatchReceipt {
+            idempotency_key: req.idempotency_key.clone()
+            input_generation: req.input_generation
+            tx_id: 0
+            action_id: req.action_req.action_id.clone()
+            surface: req.surface
+            ok: false
+            deduplicated: false
+            stale: true
+            error_code: "stale_input_generation"
+            result_json: ""
+        }
+    }
+
+    let val = validate_action_request(d.registry.view_of(), req.action_req)
+    if (!val.ok) {
+        return DispatchReceipt {
+            idempotency_key: req.idempotency_key.clone()
+            input_generation: req.input_generation
+            tx_id: 0
+            action_id: req.action_req.action_id.clone()
+            surface: req.surface
+            ok: false
+            deduplicated: false
+            stale: false
+            error_code: val.error_code.clone()
+            result_json: ""
+        }
+    }
+
+    let tx_id = tx_prepare(
+        mut d.journal,
+        req.action_req.action_id,
+        "",
+        "",
+        "",
+        "",
+        "",
+        0,
+        false,
+        req.ts_ms,
+    )
+    let _ = tx_advance(mut d.journal, tx_id, .Staged, "", req.ts_ms)
+    let _ = tx_advance(mut d.journal, tx_id, .Validated, "", req.ts_ms)
+    let _ = tx_advance(mut d.journal, tx_id, .Published, "", req.ts_ms)
+    let _ = tx_advance(mut d.journal, tx_id, .Committed, "", req.ts_ms)
+
+    d.highest_generation = req.input_generation
+    d.committed_effects += 1
+
+    let rec = DispatchReceipt {
+        idempotency_key: req.idempotency_key.clone()
+        input_generation: req.input_generation
+        tx_id: tx_id
+        action_id: req.action_req.action_id.clone()
+        surface: req.surface
+        ok: true
+        deduplicated: false
+        stale: false
+        error_code: ""
+        result_json: result_json.clone()
+    }
+    d.receipts.push(rec.clone())
+    rec
+}
