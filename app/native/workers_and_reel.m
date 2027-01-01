@@ -1809,54 +1809,58 @@ static NSString *SpecularWorkerOCR(NSString *inPath, BOOL *okOut) {
         return @"";
     }
     if ([inPath.lowercaseString hasSuffix:@".pdf"]) {
-        SpecularLoadFramework(@"PDFKit");
-        Class cls = NSClassFromString(@"PDFDocument");
         NSURL *inURL = [NSURL fileURLWithPath:inPath];
-        id doc = cls ? ((id (*)(id, SEL, NSURL *))objc_msgSend)(
-            [cls alloc], NSSelectorFromString(@"initWithURL:"), inURL) : nil;
         CGPDFDocumentRef cgDoc = CGPDFDocumentCreateWithURL((__bridge CFURLRef)inURL);
-        if (!doc && !cgDoc) {
+        if (!cgDoc || CGPDFDocumentGetNumberOfPages(cgDoc) == 0) {
+            if (cgDoc) CGPDFDocumentRelease(cgDoc);
             return @"";
         }
         NSMutableArray<NSString *> *chunks = [NSMutableArray array];
+        NSString *vecFull = @"";
+        SpecularLoadFramework(@"PDFKit");
+        Class cls = NSClassFromString(@"PDFDocument");
+        id doc = cls ? ((id (*)(id, SEL, NSURL *))objc_msgSend)(
+            [cls alloc], NSSelectorFromString(@"initWithURL:"), inURL) : nil;
         if (doc) {
-            NSString *vecTxt = ((NSString *(*)(id, SEL))objc_msgSend)(doc, NSSelectorFromString(@"string")) ?: @"";
-            NSString *trimmed = [vecTxt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            vecFull = ((NSString *(*)(id, SEL))objc_msgSend)(doc, NSSelectorFromString(@"string")) ?: @"";
+            NSString *trimmed = [vecFull stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (trimmed.length > 0) {
                 [chunks addObject:trimmed];
             }
         }
-        if (cgDoc) {
-            size_t nPages = CGPDFDocumentGetNumberOfPages(cgDoc);
-            for (size_t pi = 1; pi <= nPages; pi++) {
-                CGPDFPageRef pg = CGPDFDocumentGetPage(cgDoc, pi);
-                if (!pg) continue;
-                CGRect box = CGPDFPageGetBoxRect(pg, kCGPDFMediaBox);
-                double scale = 2.0;
-                size_t bw = (size_t)MAX(1.0, ceil(box.size.width * scale));
-                size_t bh = (size_t)MAX(1.0, ceil(box.size.height * scale));
-                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                CGContextRef bmp = CGBitmapContextCreate(NULL, bw, bh, 8, bw * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-                CGColorSpaceRelease(cs);
-                if (!bmp) continue;
-                CGContextSetRGBFillColor(bmp, 1.0, 1.0, 1.0, 1.0);
-                CGContextFillRect(bmp, CGRectMake(0, 0, bw, bh));
-                CGContextScaleCTM(bmp, scale, scale);
-                CGContextTranslateCTM(bmp, -box.origin.x, -box.origin.y);
-                CGContextDrawPDFPage(bmp, pg);
-                CGImageRef img = CGBitmapContextCreateImage(bmp);
-                CGContextRelease(bmp);
-                if (img) {
-                    NSString *ocrTxt = SpecularRecognizeTextInCGImage(img);
-                    CGImageRelease(img);
-                    NSString *t2 = [ocrTxt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                    if (t2.length > 0 && ![chunks containsObject:t2]) {
-                        [chunks addObject:t2];
+        size_t nPages = CGPDFDocumentGetNumberOfPages(cgDoc);
+        for (size_t pi = 1; pi <= nPages; pi++) {
+            CGPDFPageRef pg = CGPDFDocumentGetPage(cgDoc, pi);
+            if (!pg) continue;
+            CGRect box = CGPDFPageGetBoxRect(pg, kCGPDFMediaBox);
+            double scale = 2.0;
+            size_t bw = (size_t)MAX(1.0, ceil(box.size.width * scale));
+            size_t bh = (size_t)MAX(1.0, ceil(box.size.height * scale));
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            CGContextRef bmp = CGBitmapContextCreate(NULL, bw, bh, 8, bw * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+            CGColorSpaceRelease(cs);
+            if (!bmp) continue;
+            CGContextSetRGBFillColor(bmp, 1.0, 1.0, 1.0, 1.0);
+            CGContextFillRect(bmp, CGRectMake(0, 0, bw, bh));
+            CGContextScaleCTM(bmp, scale, scale);
+            CGContextTranslateCTM(bmp, -box.origin.x, -box.origin.y);
+            CGContextDrawPDFPage(bmp, pg);
+            CGImageRef img = CGBitmapContextCreateImage(bmp);
+            CGContextRelease(bmp);
+            if (img) {
+                NSString *ocrTxt = SpecularRecognizeTextInCGImage(img);
+                CGImageRelease(img);
+                for (NSString *rawLine in [ocrTxt componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                    NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (line.length == 0) continue;
+                    if (vecFull.length > 0 && [vecFull rangeOfString:line options:NSCaseInsensitiveSearch].location != NSNotFound) continue;
+                    if (![chunks containsObject:line]) {
+                        [chunks addObject:line];
                     }
                 }
             }
-            CGPDFDocumentRelease(cgDoc);
         }
+        CGPDFDocumentRelease(cgDoc);
         *okOut = YES;
         return [chunks componentsJoinedByString:@"\n"];
     }
