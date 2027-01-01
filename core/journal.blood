@@ -68,34 +68,35 @@ pub fn tx_can_transition(from: TxPhase, to: TxPhase) -> bool {
     }
 }
 
-pub fn tx_prepare(
-    mut j: TxJournal,
-    op: str,
-    src_path: str,
-    stage_path: str,
-    dst_path: str,
-    backup_path: str,
-    expected_sha256: str,
-    bytes: u64,
-    cross_volume: bool,
-    ts_ms: u64,
-) -> u64 {
+pub struct TxPrepareSpec {
+    pub op: str
+    pub src_path: str
+    pub stage_path: str
+    pub dst_path: str
+    pub backup_path: str
+    pub expected_sha256: str
+    pub bytes: u64
+    pub cross_volume: bool
+    pub ts_ms: u64
+}
+
+pub fn tx_prepare(mut j: TxJournal, spec: TxPrepareSpec) -> u64 {
     let id = j.next_tx_id
     j.next_tx_id = id + 1
     j.records.push(TxRecord {
         tx_id: id
         schema_version: TX_SCHEMA_VERSION
-        op: op.clone()
-        src_path: src_path.clone()
-        stage_path: stage_path.clone()
-        dst_path: dst_path.clone()
-        backup_path: backup_path.clone()
-        expected_sha256: expected_sha256.clone()
-        bytes: bytes
-        cross_volume: cross_volume
+        op: spec.op.clone()
+        src_path: spec.src_path.clone()
+        stage_path: spec.stage_path.clone()
+        dst_path: spec.dst_path.clone()
+        backup_path: spec.backup_path.clone()
+        expected_sha256: spec.expected_sha256.clone()
+        bytes: spec.bytes
+        cross_volume: spec.cross_volume
         phase: .Prepared
         error_code: ""
-        updated_ms: ts_ms
+        updated_ms: spec.ts_ms
     })
     id
 }

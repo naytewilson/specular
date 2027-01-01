@@ -150,10 +150,10 @@ test "b02_coalescer_burst_gap_reorder_and_revocation" {
 
 test "b04_journal_transitions_and_idempotent_double_recovery" {
     let j = tx_journal_new()
-    let t1 = tx_prepare(mut j, "copy", "/src/a.png", "/dst/.stage/1", "/dst/a.png", "", "abc", 10, false, 100)
-    let t2 = tx_prepare(mut j, "copy", "/src/b.png", "/dst/.stage/2", "/dst/b.png", "", "def", 20, true, 101)
-    let t3 = tx_prepare(mut j, "copy", "/src/c.png", "/dst/.stage/3", "/dst/c.png", "", "ghi", 30, false, 102)
-    let t4 = tx_prepare(mut j, "copy", "/src/d.png", "/dst/.stage/4", "/dst/d.png", "", "jkl", 40, false, 103)
+    let t1 = tx_prepare(mut j, TxPrepareSpec { op: "copy", src_path: "/src/a.png", stage_path: "/dst/.stage/1", dst_path: "/dst/a.png", backup_path: "", expected_sha256: "abc", bytes: 10, cross_volume: false, ts_ms: 100 })
+    let t2 = tx_prepare(mut j, TxPrepareSpec { op: "copy", src_path: "/src/b.png", stage_path: "/dst/.stage/2", dst_path: "/dst/b.png", backup_path: "", expected_sha256: "def", bytes: 20, cross_volume: true, ts_ms: 101 })
+    let t3 = tx_prepare(mut j, TxPrepareSpec { op: "copy", src_path: "/src/c.png", stage_path: "/dst/.stage/3", dst_path: "/dst/c.png", backup_path: "", expected_sha256: "ghi", bytes: 30, cross_volume: false, ts_ms: 102 })
+    let t4 = tx_prepare(mut j, TxPrepareSpec { op: "copy", src_path: "/src/d.png", stage_path: "/dst/.stage/4", dst_path: "/dst/d.png", backup_path: "", expected_sha256: "jkl", bytes: 40, cross_volume: false, ts_ms: 103 })
 
     // Illegal skip Prepared -> Committed must be rejected
     assert(!tx_advance(mut j, t1, .Committed, "", 110))

@@ -243,110 +243,167 @@ pub fn context_active_count(state: ContextState) -> u64 {
     n
 }
 
-pub fn context_apply_event(mut state: ContextState, move ev: ContextEvent) -> ReduceResult {
+priv fn retire_older_generation(mut state: ContextState, kind: EntityKind, id: u64) {
+    for i in 0u64..state.entities.len() {
+        if (state.entities[i].object_id.kind == kind
+            && state.entities[i].object_id.id == id
+            && state.entities[i].active) {
+            state.entities[i].active = false
+            state.entities[i].focused = false
+        }
+    }
+}
+
+priv fn apply_create(
+    mut state: ContextState,
+    object_id: ObjectId,
+    move label: str,
+    move bundle_id: str,
+    move path: str,
+    privacy: PrivacyClass,
+    revision: SourceRevision,
+    ts_ms: u64,
+) -> ReduceResult {
+    if (object_id.generation == 0) {
+        return reject_event(mut state, .ReusedOrRegressedId)
+    }
+    if (find_watermark_index(state, object_id.kind, object_id.id) is .Some(wmi)) {
+        if (object_id.generation <= state.watermarks[wmi].max_generation) {
+            return reject_event(mut state, .ReusedOrRegressedId)
+        }
+        state.watermarks[wmi].max_generation = object_id.generation
+        retire_older_generation(mut state, object_id.kind, object_id.id)
+    } else {
+        state.watermarks.push(IdWaterMark {
+            kind: object_id.kind
+            id: object_id.id
+            max_generation: object_id.generation
+        })
+    }
+    state.entities.push(ContextEntity {
+        object_id: object_id
+        label: move label
+        bundle_id: move bundle_id
+        path: move path
+        privacy: privacy
+        focused: false
+        active: true
+        last_revision: revision.seq
+        updated_ms: ts_ms
+    })
+    state.last_revision = revision.seq
+    state.applied_events = state.applied_events + 1
+    .Applied
+}
+
+priv fn apply_rename(
+    mut state: ContextState,
+    object_id: ObjectId,
+    move new_label: str,
+    revision: SourceRevision,
+    ts_ms: u64,
+) -> ReduceResult {
+    if (find_entity_index(state, object_id) is .Some(idx)) {
+        state.entities[idx].label = move new_label
+        state.entities[idx].last_revision = revision.seq
+        state.entities[idx].updated_ms = ts_ms
+        state.last_revision = revision.seq
+        state.applied_events = state.applied_events + 1
+        .Applied
+    } else {
+        reject_event(mut state, .UnknownObject)
+    }
+}
+
+priv fn apply_refocus(
+    mut state: ContextState,
+    object_id: ObjectId,
+    revision: SourceRevision,
+    ts_ms: u64,
+) -> ReduceResult {
+    if (find_entity_index(state, object_id) is .Some(idx)) {
+        for i in 0u64..state.entities.len() {
+            state.entities[i].focused = (i == idx)
+        }
+        state.entities[idx].last_revision = revision.seq
+        state.entities[idx].updated_ms = ts_ms
+        state.focused_id = .Some(object_id)
+        state.last_revision = revision.seq
+        state.applied_events = state.applied_events + 1
+        .Applied
+    } else {
+        reject_event(mut state, .UnknownObject)
+    }
+}
+
+priv fn apply_retire(
+    mut state: ContextState,
+    object_id: ObjectId,
+    revision: SourceRevision,
+    ts_ms: u64,
+) -> ReduceResult {
+    if (find_entity_index(state, object_id) is .Some(idx)) {
+        state.entities[idx].active = false
+        state.entities[idx].focused = false
+        state.entities[idx].last_revision = revision.seq
+        state.entities[idx].updated_ms = ts_ms
+        if (state.focused_id is .Some(fid)) {
+            if (fid == object_id) {
+                state.focused_id = .None
+            }
+        }
+        state.last_revision = revision.seq
+        state.applied_events = state.applied_events + 1
+        .Applied
+    } else {
+        reject_event(mut state, .UnknownObject)
+    }
+}
+
+priv fn apply_wake(
+    mut state: ContextState,
+    display_gen: DisplayGeneration,
+    revision: SourceRevision,
+) -> ReduceResult {
+    if (display_gen.epoch < state.display_gen.epoch) {
+        return reject_event(mut state, .DisplayGenRegressed)
+    }
+    state.sleeping = false
+    state.display_gen = display_gen
+    state.wake_count = state.wake_count + 1
+    state.last_revision = revision.seq
+    state.applied_events = state.applied_events + 1
+    .Applied
+}
+
+priv fn event_revision(ev: ContextEvent) -> SourceRevision {
     match (ev) {
-        .Create { object_id, label, bundle_id, path, privacy, revision, ts_ms } => {
-            if (!check_revision(state, revision)) {
-                return reject_event(mut state, .StaleRevision)
-            }
-            if (object_id.generation == 0) {
-                return reject_event(mut state, .ReusedOrRegressedId)
-            }
-            if (find_watermark_index(state, object_id.kind, object_id.id) is .Some(wmi)) {
-                let prev_gen = state.watermarks[wmi].max_generation
-                if (object_id.generation <= prev_gen) {
-                    return reject_event(mut state, .ReusedOrRegressedId)
-                }
-                state.watermarks[wmi].max_generation = object_id.generation
-                // Retire any older active entity sharing (kind, id)
-                for i in 0u64..state.entities.len() {
-                    if (state.entities[i].object_id.kind == object_id.kind
-                        && state.entities[i].object_id.id == object_id.id
-                        && state.entities[i].active) {
-                        state.entities[i].active = false
-                        state.entities[i].focused = false
-                    }
-                }
-            } else {
-                state.watermarks.push(IdWaterMark {
-                    kind: object_id.kind
-                    id: object_id.id
-                    max_generation: object_id.generation
-                })
-            }
-            state.entities.push(ContextEntity {
-                object_id: object_id
-                label: move label
-                bundle_id: move bundle_id
-                path: move path
-                privacy: privacy
-                focused: false
-                active: true
-                last_revision: revision.seq
-                updated_ms: ts_ms
-            })
-            state.last_revision = revision.seq
-            state.applied_events = state.applied_events + 1
-            .Applied
-        }
-        .Rename { object_id, new_label, revision, ts_ms } => {
-            if (!check_revision(state, revision)) {
-                return reject_event(mut state, .StaleRevision)
-            }
-            if (find_entity_index(state, object_id) is .Some(idx)) {
-                state.entities[idx].label = move new_label
-                state.entities[idx].last_revision = revision.seq
-                state.entities[idx].updated_ms = ts_ms
-                state.last_revision = revision.seq
-                state.applied_events = state.applied_events + 1
-                .Applied
-            } else {
-                reject_event(mut state, .UnknownObject)
-            }
-        }
-        .Refocus { object_id, revision, ts_ms } => {
-            if (!check_revision(state, revision)) {
-                return reject_event(mut state, .StaleRevision)
-            }
-            if (find_entity_index(state, object_id) is .Some(idx)) {
-                for i in 0u64..state.entities.len() {
-                    state.entities[i].focused = (i == idx)
-                }
-                state.entities[idx].last_revision = revision.seq
-                state.entities[idx].updated_ms = ts_ms
-                state.focused_id = .Some(object_id)
-                state.last_revision = revision.seq
-                state.applied_events = state.applied_events + 1
-                .Applied
-            } else {
-                reject_event(mut state, .UnknownObject)
-            }
-        }
-        .Retire { object_id, revision, ts_ms } => {
-            if (!check_revision(state, revision)) {
-                return reject_event(mut state, .StaleRevision)
-            }
-            if (find_entity_index(state, object_id) is .Some(idx)) {
-                state.entities[idx].active = false
-                state.entities[idx].focused = false
-                state.entities[idx].last_revision = revision.seq
-                state.entities[idx].updated_ms = ts_ms
-                if (state.focused_id is .Some(fid)) {
-                    if (fid == object_id) {
-                        state.focused_id = .None
-                    }
-                }
-                state.last_revision = revision.seq
-                state.applied_events = state.applied_events + 1
-                .Applied
-            } else {
-                reject_event(mut state, .UnknownObject)
-            }
-        }
+        .Create { revision, .. } => revision
+        .Rename { revision, .. } => revision
+        .Refocus { revision, .. } => revision
+        .Retire { revision, .. } => revision
+        .Sleep { revision, .. } => revision
+        .Wake { revision, .. } => revision
+        .UpdateSelection { revision, .. } => revision
+        .UpdateCapabilities { revision, .. } => revision
+    }
+}
+
+pub fn context_apply_event(mut state: ContextState, move ev: ContextEvent) -> ReduceResult {
+    let rev = event_revision(ev)
+    if (!check_revision(state, rev)) {
+        return reject_event(mut state, .StaleRevision)
+    }
+    match (ev) {
+        .Create { object_id, label, bundle_id, path, privacy, revision, ts_ms } =>
+            apply_create(mut state, object_id, move label, move bundle_id, move path, privacy, revision, ts_ms)
+        .Rename { object_id, new_label, revision, ts_ms } =>
+            apply_rename(mut state, object_id, move new_label, revision, ts_ms)
+        .Refocus { object_id, revision, ts_ms } =>
+            apply_refocus(mut state, object_id, revision, ts_ms)
+        .Retire { object_id, revision, ts_ms } =>
+            apply_retire(mut state, object_id, revision, ts_ms)
         .Sleep { revision, ts_ms } => {
-            if (!check_revision(state, revision)) {
-                return reject_event(mut state, .StaleRevision)
-            }
             let _ = ts_ms
             state.sleeping = true
             state.last_revision = revision.seq
@@ -354,24 +411,10 @@ pub fn context_apply_event(mut state: ContextState, move ev: ContextEvent) -> Re
             .Applied
         }
         .Wake { display_gen, revision, ts_ms } => {
-            if (!check_revision(state, revision)) {
-                return reject_event(mut state, .StaleRevision)
-            }
-            if (display_gen.epoch < state.display_gen.epoch) {
-                return reject_event(mut state, .DisplayGenRegressed)
-            }
             let _ = ts_ms
-            state.sleeping = false
-            state.display_gen = display_gen
-            state.wake_count = state.wake_count + 1
-            state.last_revision = revision.seq
-            state.applied_events = state.applied_events + 1
-            .Applied
+            apply_wake(mut state, display_gen, revision)
         }
         .UpdateSelection { selection, revision, ts_ms } => {
-            if (!check_revision(state, revision)) {
-                return reject_event(mut state, .StaleRevision)
-            }
             let _ = ts_ms
             state.selection = .Some(move selection)
             state.last_revision = revision.seq
@@ -379,9 +422,6 @@ pub fn context_apply_event(mut state: ContextState, move ev: ContextEvent) -> Re
             .Applied
         }
         .UpdateCapabilities { caps, revision, ts_ms } => {
-            if (!check_revision(state, revision)) {
-                return reject_event(mut state, .StaleRevision)
-            }
             let _ = ts_ms
             state.capabilities = caps
             state.last_revision = revision.seq
