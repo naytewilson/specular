@@ -11,10 +11,7 @@ pub struct AutomationStore {
 }
 
 priv fn cc_println(msg: str) needs { std.sys.Stdio } {
-    let line = "$msg\n"
-    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("specular: stdout write error")
-    }
+    println_out(msg)
 }
 
 priv fn cc_parse_u64(text: str, fb: u64) -> u64 {
@@ -44,25 +41,7 @@ priv fn cc_json_escape(s: str) -> str {
 }
 
 priv fn cc_run_worker(op: str, a1: str, a2: str, a3: str) -> (bool, str) needs { NativeHost } {
-    let b_op = std.bytes.of_str(op)
-    let b1 = std.bytes.of_str(a1)
-    let b2 = std.bytes.of_str(a2)
-    let b3 = std.bytes.of_str(a3)
-    let cap: u64 = 1048576
-    let reply: Vec<u8> = Vec.filled(cap, 0u8)
-    let rc = NativeHost.run_worker(
-        b_op.view_of(),
-        b1.view_of(),
-        b2.view_of(),
-        b3.view_of(),
-        mut reply.items.slice_mut(0, cap),
-    )
-    if (rc < 0) {
-        let len = std.num.min((0 - rc).to_u64(), cap)
-        return (false, std.text.from_utf8_lossy(reply.view_of()[0..len]))
-    }
-    let len = std.num.min(rc.to_u64(), cap)
-    (true, std.text.from_utf8_lossy(reply.view_of()[0..len]))
+    dispatch_native_worker(WorkerJob { op: op.clone(), a1: a1.clone(), a2: a2.clone(), a3: a3.clone() })
 }
 
 priv fn cc_split_csv_json_array(csv: str) -> str {

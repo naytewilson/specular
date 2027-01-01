@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 
+NS_ASSUME_NONNULL_BEGIN
+
 // Visual multi-step DAG pipeline builder + A/B byte comparison + trigger rules.
 @interface ForgeStudioView : NSView
 @property (nonatomic, copy) NSString *pipelineTitle;
@@ -24,6 +26,8 @@ extern "C" {
 - (void)setProgress:(double)progress forStepIndex:(NSInteger)index status:(NSString *)status;
 - (BOOL)renderPNGToPath:(NSString *)outputPath;
 @end
+
+NS_ASSUME_NONNULL_END
 
 #ifdef __cplusplus
 }

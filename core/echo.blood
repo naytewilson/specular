@@ -53,15 +53,7 @@ pub struct EchoClipboardStore {
 }
 
 priv fn echo_perm_granted(perm: str, granted: [str]) -> bool {
-    if (perm.is_empty()) {
-        return true
-    }
-    for i in 0u64..granted.len {
-        if (granted[i] == perm) {
-            return true
-        }
-    }
-    false
+    perm.is_empty() || str_slice_contains(granted, perm)
 }
 
 priv fn echo_filter_allowed(receipts: [EchoActionReceipt]) -> Vec<EchoActionReceipt> {
@@ -109,15 +101,6 @@ priv fn echo_pattern_key(clean: [EchoActionReceipt], start: u64, len: u64) -> st
     out
 }
 
-priv fn echo_key_seen(seen: [str], key: str) -> bool {
-    for i in 0u64..seen.len {
-        if (seen[i] == key) {
-            return true
-        }
-    }
-    false
-}
-
 priv fn echo_build_draft(clean: [EchoActionReceipt], start: u64, len: u64, count: u64, key: str) -> EchoDraftWorkflow {
     let steps: Vec<EchoDraftStep> = []
     for k in 0u64..len {
@@ -158,7 +141,7 @@ pub fn echo_mine_repeated_workflows(
         let start: u64 = 0
         while (start + len <= clean.len()) {
             let key = echo_pattern_key(clean.view_of(), start, len)
-            if (!echo_key_seen(seen.view_of(), key)) {
+            if (!str_slice_contains(seen.view_of(), key)) {
                 let count = echo_count_nonoverlapping(clean.view_of(), start, len)
                 if (count >= min_reps) {
                     seen.push(key.clone())

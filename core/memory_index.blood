@@ -442,32 +442,6 @@ pub fn memory_revoke_source(mut index: MemoryIndex, source_id: str) -> u64 {
     purged
 }
 
-pub fn memory_revoke_object(mut index: MemoryIndex, obj: MemoryObjectRef) -> bool {
-    let removed = false
-
-    let next_l0: Vec<L0Entry> = []
-    for i in 0u64..index.l0.entries.len() {
-        if (memory_obj_eq(index.l0.entries[i].object_ref, obj)) {
-            removed = true
-        } else {
-            next_l0.push(index.l0.entries[i].clone())
-        }
-    }
-    index.l0.entries = move next_l0
-
-    let next_l1: Vec<L1Document> = []
-    for i in 0u64..index.l1.docs.len() {
-        if (memory_obj_eq(index.l1.docs[i].object_ref, obj)) {
-            removed = true
-        } else {
-            next_l1.push(index.l1.docs[i].clone())
-        }
-    }
-    index.l1.docs = move next_l1
-    l1_recompute_total_terms(mut index.l1)
-    removed
-}
-
 pub fn memory_mark_corrupt(mut index: MemoryIndex, reason: str) {
     index.l1.corrupt = true
     index.l1.corrupt_marker = if (reason.trim().is_empty()) {
@@ -483,15 +457,6 @@ pub fn memory_is_corrupt(index: MemoryIndex) -> bool {
 
 pub fn memory_corrupt_marker(index: MemoryIndex) -> str {
     index.l1.corrupt_marker.clone()
-}
-
-priv fn source_in_allowlist(source_id: str, allowed_sources: [str]) -> bool {
-    for i in 0u64..allowed_sources.len {
-        if (allowed_sources[i] == source_id) {
-            return true
-        }
-    }
-    false
 }
 
 pub fn memory_rebuild_from_sources(
@@ -512,7 +477,7 @@ pub fn memory_rebuild_from_sources(
 
     for i in 0u64..records.len {
         let rec = records[i]
-        if (!source_in_allowlist(rec.source_id, allowed_sources)) {
+        if (!str_slice_contains(allowed_sources, rec.source_id)) {
             denied_unlisted += 1
             index.denied_count = index.denied_count + 1
         } else {

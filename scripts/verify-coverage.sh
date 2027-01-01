@@ -92,6 +92,7 @@ run_exec_actions() {
 
     JSON_IN="$FIX_DIR/sample.json"
     JSON_OUT="$TMPD/out.json"
+    WEIGHTS_IN="$FIX_DIR/sample.safetensors"
     IMG_IN="$FIX_DIR/sample.png"
     IMG_OUT="$TMPD/out.png"
     VID_IN="$FIX_DIR/sample.mp4"
@@ -103,10 +104,63 @@ run_exec_actions() {
     PDF_OUT="$TMPD/out.pdf"
 
     printf '{"ok":true,"fixture":"q01"}\n' > "$JSON_IN"
-    printf '\211PNG\r\n\032\n' > "$IMG_IN"
-    printf '0000ftypmp42' > "$VID_IN"
-    printf '0000ftypM4A ' > "$AUDIO_IN"
-    printf '%%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%%%EOF\n' > "$PDF_IN"
+    # Valid 1-tensor safetensors fixture: 8-byte LE header length (54 = 0x36 = \066) + JSON + 4 data bytes
+    printf '\066\000\000\000\000\000\000\000{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}\000\000\000\000' > "$WEIGHTS_IN"
+    "$BIN" --worker render-icon "$IMG_IN" >/dev/null 2>&1 || true
+
+    # Valid minimal 1-page PDF with text so PDFKit/Quartz/Vision can open & process it
+    cat > "$PDF_IN" <<'PDFEOF'
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 55 >>
+stream
+BT /F1 18 Tf 40 120 Td (Specular Q01 Test Fixture) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000346 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+416
+%%EOF
+PDFEOF
+
+    # Real valid MP4/M4A fixtures via ffmpeg if available, else repo motion reel / minimal fallback
+    if command -v ffmpeg >/dev/null 2>&1; then
+        ffmpeg -loglevel error -y -f lavfi -i color=c=0x1e293b:s=320x240:d=0.5 -f lavfi -i anullsrc=r=44100:cl=mono -shortest -c:v libx264 -pix_fmt yuv420p -c:a aac "$VID_IN" >/dev/null 2>&1 || true
+        ffmpeg -loglevel error -y -f lavfi -i anullsrc=r=44100:cl=mono -t 0.5 -c:a aac "$AUDIO_IN" >/dev/null 2>&1 || true
+    elif [ -f "$ROOT/build/release-candidate/specular-v3.0.0-motion-reel.mp4" ]; then
+        cp "$ROOT/build/release-candidate/specular-v3.0.0-motion-reel.mp4" "$VID_IN"
+    fi
+    if [ ! -s "$VID_IN" ]; then
+        printf '0000ftypmp42' > "$VID_IN"
+    fi
+    if [ ! -s "$AUDIO_IN" ]; then
+        printf '0000ftypM4A ' > "$AUDIO_IN"
+    fi
+
+    # Dedicated movable file for flux.route-drop so sample.json remains intact for later actions
+    DROP_IN="$FIX_DIR/drop-sample.json"
+    printf '{"drop":true,"fixture":"q01"}\n' > "$DROP_IN"
 
     passed=0
     failed=0
@@ -114,10 +168,15 @@ run_exec_actions() {
 
     jq -r '.actions[] | "\(.action_id)\t\(.cli_consumer)"' "$ACTION_MATRIX" > "$TMPD/actions.tsv"
     while IFS="$(printf '\t')" read -r action_id cli_tmpl; do
+        in_json="$JSON_IN"
+        if [ "$action_id" = "flux.route-drop" ]; then
+            in_json="$DROP_IN"
+        fi
         cmd_str=$(printf '%s' "$cli_tmpl" \
             | sed \
-                -e "s|<json_in>|$JSON_IN|g" \
+                -e "s|<json_in>|$in_json|g" \
                 -e "s|<json_out>|$JSON_OUT|g" \
+                -e "s|<weights_in>|$WEIGHTS_IN|g" \
                 -e "s|<img_in>|$IMG_IN|g" \
                 -e "s|<img_out>|$IMG_OUT|g" \
                 -e "s|<vid_in>|$VID_IN|g" \
@@ -130,11 +189,21 @@ run_exec_actions() {
                 -e "s|<dest_dir>|$DEST_DIR|g" \
                 -e "s|<data_dir>|$DISP_DIR|g")
 
+        if [ "$action_id" = "echo.undo-latest" ]; then
+            # Ensure a journaled undo record exists for echo.undo-latest to pop
+            SPECULAR_DATA_DIR="$DISP_DIR" "$BIN" --state push-undo q01-echo-seed "$JSON_IN" "$JSON_OUT" >/dev/null 2>&1 || true
+        fi
+
         out_file="$TMPD/out_${action_id}.txt"
         err_file="$TMPD/err_${action_id}.txt"
         set +e
-        # shellcheck disable=SC2086
-        SPECULAR_DATA_DIR="$DISP_DIR" "$BIN" $cmd_str >"$out_file" 2>"$err_file"
+        if [ "$action_id" = "encrypt-aes" ]; then
+            # shellcheck disable=SC2086
+            SPECULAR_DATA_DIR="$DISP_DIR" SPECULAR_VAULT_PASSWORD="q01-disposable-pass" "$BIN" $cmd_str >"$out_file" 2>"$err_file"
+        else
+            # shellcheck disable=SC2086
+            SPECULAR_DATA_DIR="$DISP_DIR" "$BIN" $cmd_str >"$out_file" 2>"$err_file"
+        fi
         rc=$?
         set -e
 

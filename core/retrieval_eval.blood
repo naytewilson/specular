@@ -519,10 +519,6 @@ pub fn eval_p95_us_pub(mut latencies: Vec<u64>) -> u64 {
     }
 }
 
-priv fn eval_p95_us(mut latencies: Vec<u64>) -> u64 {
-    eval_p95_us_pub(mut latencies)
-}
-
 pub fn eval_lexical_bytes_pub(idx: MemoryIndex) -> u64 {
     let bytes: u64 = 0
     for i in 0u64..idx.l1.docs.len() {
@@ -532,10 +528,6 @@ pub fn eval_lexical_bytes_pub(idx: MemoryIndex) -> u64 {
         }
     }
     bytes
-}
-
-priv fn eval_lexical_bytes(idx: MemoryIndex) -> u64 {
-    eval_lexical_bytes_pub(idx)
 }
 
 pub fn eval_rank_lexical_filtered(
@@ -595,19 +587,6 @@ pub fn eval_rank_hybrid_pub(
         out.push(scored[i].1)
     }
     out
-}
-
-priv fn eval_score_topk(top: [u64], rel: [u64]) -> (bool, u64, u64) {
-    let hit = false
-    let false_hits: u64 = 0
-    for i in 0u64..top.len {
-        if (eval_id_in(top[i], rel)) {
-            hit = true
-        } else {
-            false_hits += 1
-        }
-    }
-    (hit, false_hits, top.len)
 }
 
 pub struct EvalAccum {

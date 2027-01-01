@@ -279,15 +279,6 @@ priv fn find_port_index(ports: Vec<TypedPort>, name: str) -> i64 {
     -1
 }
 
-priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
-    for i in 0u64..xs.len() {
-        if (xs[i] == needle) {
-            return true
-        }
-    }
-    false
-}
-
 priv fn make_step_id(pipeline_id: str, node_id: str) -> str {
     "${pipeline_id}::$node_id"
 }
@@ -350,7 +341,7 @@ priv fn validate_edges_and_ports(graph: PipelineGraph) -> Result<bool, PipelineE
         let tnid = to_node.id.id
         let tport = e.to_port
         let binding_key = "$tnid.$tport"
-        if (contains_str(bound_inputs, binding_key)) {
+        if (str_slice_contains(bound_inputs.view_of(), binding_key)) {
             return .Err(.DuplicateInputBinding { node_id: to_node.id.id.clone(), port_name: e.to_port.clone() })
         }
         bound_inputs.push(move binding_key)
@@ -365,7 +356,7 @@ priv fn validate_edges_and_ports(graph: PipelineGraph) -> Result<bool, PipelineE
                 let nid = node.id.id
                 let pname = port.name
                 let binding_key = "$nid.$pname"
-                if (!contains_str(bound_inputs, binding_key)) {
+                if (!str_slice_contains(bound_inputs.view_of(), binding_key)) {
                     return .Err(.DisconnectedRequiredInput { node_id: node.id.id.clone(), port_name: port.name.clone() })
                 }
             }
@@ -434,7 +425,7 @@ priv fn build_execution_plan(
         for ei in 0u64..graph.edges.len() {
             let e = graph.edges[ei]
             if (e.to_node.id == node.id.id) {
-                if (!contains_str(deps, e.from_node.id)) {
+                if (!str_slice_contains(deps.view_of(), e.from_node.id)) {
                     deps.push(e.from_node.id.clone())
                 }
                 guards.push(e.condition)

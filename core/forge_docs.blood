@@ -96,15 +96,6 @@ pub fn validate_archive_entry_path(raw: str) -> Result<bool, ArchiveGuardError> 
     .Ok(true)
 }
 
-priv fn has_seen_path(seen: Vec<str>, path: str) -> bool {
-    for i in 0u64..seen.len() {
-        if (seen[i] == path) {
-            return true
-        }
-    }
-    false
-}
-
 // Detect Unix symlink mode bit (S_IFLNK = 0o120000) in external attributes.
 priv fn is_zip_symlink_attr(external_attr: u32) -> bool {
     let mode = (external_attr >> 16) & 0o170000u32
@@ -161,7 +152,7 @@ pub fn inspect_zip_guarded(
         if (is_zip_symlink_attr(e.external_attrs)) {
             return .Err(.SymlinkForbidden { entry_path: e.path.clone() })
         }
-        if (has_seen_path(seen, e.path)) {
+        if (str_slice_contains(seen.view_of(), e.path)) {
             return .Err(.DuplicateEntry { entry_path: e.path.clone() })
         }
         let comp_len = e.raw_compressed.len()
@@ -247,7 +238,7 @@ pub fn inspect_tar_guarded(
             .Err(err) => { return .Err(err) }
             .Ok(_) => {}
         }
-        if (has_seen_path(seen, full_path)) {
+        if (str_slice_contains(seen.view_of(), full_path)) {
             return .Err(.DuplicateEntry { entry_path: full_path })
         }
         if (out.len() + 1 > limits.max_entries) {

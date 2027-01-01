@@ -6,10 +6,7 @@ namespace specular
 //       or bounded in-process executor.
 
 priv fn ar_println(msg: str) needs { std.sys.Stdio } {
-    let line = "$msg\n"
-    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("specular: stdout write error")
-    }
+    println_out(msg)
 }
 
 priv fn ar_parse_u64(text: str, fb: u64) -> u64 {
@@ -48,25 +45,7 @@ priv fn ar_json_escape(s: str) -> str {
 }
 
 priv fn ar_run_worker(op: str, a1: str, a2: str, a3: str) -> (bool, str) needs { NativeHost } {
-    let b_op = std.bytes.of_str(op)
-    let b1 = std.bytes.of_str(a1)
-    let b2 = std.bytes.of_str(a2)
-    let b3 = std.bytes.of_str(a3)
-    let cap: u64 = 1048576
-    let reply: Vec<u8> = Vec.filled(cap, 0u8)
-    let rc = NativeHost.run_worker(
-        b_op.view_of(),
-        b1.view_of(),
-        b2.view_of(),
-        b3.view_of(),
-        mut reply.items.slice_mut(0, cap),
-    )
-    if (rc < 0) {
-        let len = std.num.min((0 - rc).to_u64(), cap)
-        return (false, std.text.from_utf8_lossy(reply.view_of()[0..len]))
-    }
-    let len = std.num.min(rc.to_u64(), cap)
-    (true, std.text.from_utf8_lossy(reply.view_of()[0..len]))
+    dispatch_native_worker(WorkerJob { op: op.clone(), a1: a1.clone(), a2: a2.clone(), a3: a3.clone() })
 }
 
 pub fn load_policy_state(data_dir: str) -> specular_core.PolicyState needs { std.sys.Fs } {
@@ -133,27 +112,7 @@ priv fn ar_param_or(req: specular_core.ActionCallRequest, name: str, fb: str) ->
 }
 
 priv fn ar_parse_bundles_csv(csv: str) -> Vec<specular_core.ColumnSpec> {
-    let bytes = std.bytes.of_str(csv)
-    let v = bytes.view_of()
-    let cols: Vec<specular_core.ColumnSpec> = []
-    let start: u64 = 0
-    for i in 0u64..(v.len + 1) {
-        let sep = i == v.len || v[i] == 44
-        if (sep) {
-            if (i > start) {
-                let bid = std.text.from_utf8_lossy(v[start..i])
-                let panes: Vec<specular_core.PaneSpec> = [specular_core.PaneSpec {
-                    bundle_id: bid.clone()
-                    app_title: bid.clone()
-                    window_hint: ""
-                    v_weight: 1.0
-                }]
-                cols.push(specular_core.ColumnSpec { h_weight: 1.0, panes: move panes })
-            }
-            start = i + 1
-        }
-    }
-    cols
+    parse_profile_columns(csv)
 }
 
 priv fn ar_policy_source_for(req: specular_core.ActionCallRequest) -> specular_core.PolicySource {

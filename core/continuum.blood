@@ -91,15 +91,6 @@ pub struct ContinuumRestorePreview {
     pub needs_user_attention: bool
 }
 
-priv fn str_in_slice(needle: str, xs: [str]) -> bool {
-    for i in 0u64..xs.len {
-        if (xs[i] == needle) {
-            return true
-        }
-    }
-    false
-}
-
 priv fn find_display_by_uuid(displays: [ContinuumDisplayInfo], uuid: str) -> Option<ContinuumDisplayInfo> {
     for i in 0u64..displays.len {
         if (displays[i].uuid == uuid) {
@@ -258,7 +249,7 @@ pub fn continuum_preview_restore(
     let restorable_apps: Vec<ContinuumAppRef> = []
     let missing_apps: Vec<ContinuumAppRef> = []
     for i in 0u64..snap.apps.len() {
-        if (str_in_slice(snap.apps[i].bundle_id, installed_bundles)) {
+        if (str_slice_contains(installed_bundles, snap.apps[i].bundle_id)) {
             restorable_apps.push(snap.apps[i].clone())
         } else {
             // Keep missing apps visible and recoverable (never silently dropped).
@@ -269,7 +260,7 @@ pub fn continuum_preview_restore(
     let available_files: Vec<ContinuumFileRef> = []
     let missing_files: Vec<ContinuumFileRef> = []
     for i in 0u64..snap.files.len() {
-        if (str_in_slice(snap.files[i].path, existing_files)) {
+        if (str_slice_contains(existing_files, snap.files[i].path)) {
             available_files.push(snap.files[i].clone())
         } else {
             // Keep moved/stale files visible and recoverable.

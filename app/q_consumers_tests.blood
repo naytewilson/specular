@@ -7,7 +7,7 @@ namespace specular
 priv fn qc_mktemp(tag: str) -> str needs { std.sys.Fs } {
     let dir = "/tmp/specular-qc-${tag}"
     std.sys.Fs.make_dir_all(dir) catch {
-        std.sys.IoError { .. } => {}
+        std.sys.IoError { .. } => assert(false)
     }
     dir
 }
@@ -109,7 +109,7 @@ test "qc_pipeline_checkpoint_resume_and_compensation" {
         let dir = qc_mktemp("pipe-resume")
         let out_dir = std.path.join(dir, "out")
         std.sys.Fs.make_dir_all(out_dir) catch {
-            std.sys.IoError { .. } => {}
+            std.sys.IoError { .. } => assert(false)
         }
         let f1 = std.path.join(out_dir, "pipe-r1-01-capture.png")
         let f5 = std.path.join(out_dir, "pipe-r1-05-shelf.png")

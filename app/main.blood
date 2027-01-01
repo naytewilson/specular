@@ -13,14 +13,14 @@ extern service NativeHost {
     fn run_self_test(scratch_dir: [u8], mut out_json: [u8]) -> i64 = "specular_host_run_self_test"
 }
 
-priv struct WorkerJob {
-    op: str
-    a1: str
-    a2: str
-    a3: str
+pub struct WorkerJob {
+    pub op: str
+    pub a1: str
+    pub a2: str
+    pub a3: str
 }
 
-priv fn println_out(msg: str) needs { std.sys.Stdio } {
+pub fn println_out(msg: str) needs { std.sys.Stdio } {
     let line = "$msg\n"
     std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("specular: stdout write error")
@@ -32,7 +32,7 @@ priv fn parse_u64_default(text: str, fb: u64) -> u64 {
     v ?? fb
 }
 
-priv fn dispatch_native_worker(job: WorkerJob) -> (bool, str) needs { NativeHost } {
+pub fn dispatch_native_worker(job: WorkerJob) -> (bool, str) needs { NativeHost } {
     let b_op = std.bytes.of_str(job.op)
     let b1 = std.bytes.of_str(job.a1)
     let b2 = std.bytes.of_str(job.a2)
@@ -76,7 +76,7 @@ priv fn state_set_prefs(args: [str], data_dir: str) -> u8 needs { std.sys.Fs, st
     0
 }
 
-priv fn parse_profile_columns(bundles_csv: str) -> Vec<specular_core.ColumnSpec> {
+pub fn parse_profile_columns(bundles_csv: str) -> Vec<specular_core.ColumnSpec> {
     let csv_bytes = std.bytes.of_str(bundles_csv)
     let csv_v = csv_bytes.view_of()
     let cols: Vec<specular_core.ColumnSpec> = []
@@ -256,6 +256,9 @@ priv fn run_worker_subcommand(args: [str], data_dir: str) -> u8 needs { std.sys.
         println_out("{\"ok\":false,\"error\":\"invalid_json\"}")
         return 1
     }
+    if (op == "clean-clipboard") {
+        return state_clean_clipboard(a1)
+    }
     let res = dispatch_native_worker(WorkerJob {
         op: op.clone()
         a1: a1.clone()
@@ -434,107 +437,39 @@ priv fn execute_self_test(data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio
     if (rc >= 0) { 0 } else { 1 }
 }
 
-priv fn dispatch_memory_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let db_path = std.path.join(data_dir, "memory.sqlite")
-    let sub = if (av.len >= 2) { av[1] } else { "count" }
-    if (sub == "init") {
-        let r = memory_store_init_or_recover(db_path, 0)
-        println_out("{\"ok\":${r.ok},\"op\":\"memory\",\"sub\":\"init\",\"recovered\":${r.recovered_from_corrupt},\"renamed_corrupt_path\":\"${r.renamed_corrupt_path}\",\"error_text\":\"${r.error_text}\"}")
-        return if (r.ok) { 0 } else { 1 }
-    }
-    if (sub == "search" && av.len >= 3) {
-        let hits = memory_store_search_fts(db_path, av[2], 0, 10)
-        println_out("{\"ok\":true,\"op\":\"memory\",\"sub\":\"search\",\"hits\":${hits.len()}}")
-        return 0
-    }
-    if (sub == "sweep") {
-        let now_ms = if (av.len >= 3) { parse_u64_default(av[2], 0) } else { 0 }
-        let removed = memory_store_sweep_expired(db_path, now_ms)
-        println_out("{\"ok\":true,\"op\":\"memory\",\"sub\":\"sweep\",\"removed\":$removed}")
-        return 0
-    }
-    if (sub == "revoke" && av.len >= 3) {
-        let removed = memory_store_revoke_source(db_path, av[2])
-        println_out("{\"ok\":true,\"op\":\"memory\",\"sub\":\"revoke\",\"removed\":$removed}")
-        return 0
-    }
-    if (sub == "revoke-object" && av.len >= 3) {
-        let oid = parse_u64_default(av[2], 0)
-        let idx = specular_core.memory_index_new()
-        let obj = specular_core.MemoryObjectRef { kind_code: 1, id: oid, generation: 1 }
-        let removed = specular_core.memory_revoke_object(mut idx, obj)
-        println_out("{\"ok\":true,\"op\":\"memory\",\"sub\":\"revoke-object\",\"id\":$oid,\"removed\":$removed}")
-        return 0
-    }
-    if (sub == "rebuild") {
-        let empty_srcs: Vec<str> = []
-        let empty_recs: Vec<specular_core.MemoryIngestRecord> = []
-        let res = memory_store_rebuild_from_sources(db_path, empty_recs.view_of(), empty_srcs.view_of(), 0)
-        println_out("{\"ok\":true,\"op\":\"memory\",\"sub\":\"rebuild\",\"accepted\":${res.accepted},\"denied_privacy\":${res.denied_privacy}}")
-        return 0
-    }
-    let cnt = memory_store_count_docs(db_path)
-    println_out("{\"ok\":true,\"op\":\"memory\",\"driver\":\"bsqlite\",\"docs\":$cnt}")
-    0
-}
-
-priv fn dispatch_core_cli_route(flag: str, av: [str], data_dir: str) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } {
-    if (flag == "action" && av.len >= 2) {
-        let sub = av[1]
-        if (sub == "list") {
-            let reg = specular_core.build_action_registry()
-            println_out(specular_core.export_action_catalog_json(reg.view_of()))
-            return .Some(0)
-        }
-        println_out("{\"ok\":false,\"error\":\"unsupported_action_subcommand\",\"sub\":\"$sub\"}")
-        return .Some(1)
+priv fn dispatch_core_cli_route(flag: str, av: [str], data_dir: str) -> Option<u8> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, NativeHost } {
+    if (flag == "action") {
+        return .Some(dispatch_action_cli(av, data_dir))
     }
     if (flag == "retrieval-eval") {
-        let corpus = specular_core.eval_frozen_corpus()
-        let queries = specular_core.eval_frozen_queries()
-        println_out("{\"ok\":true,\"corpus\":${corpus.len()},\"queries\":${queries.len()},\"default_mode\":\"lexical\"}")
+        println_out(run_live_retrieval_eval(data_dir))
         return .Some(0)
     }
-    if (flag == "policy" && av.len >= 3 && av[1] == "check") {
-        let src = av[2]
-        let cred = specular_core.policy_is_credential_path(src, 0o644)
-        let label = if (cred) { "Sensitive" } else { "Standard" }
-        println_out("{\"ok\":true,\"source\":\"$src\",\"privacy_class\":\"$label\",\"credential_path\":$cred}")
-        return .Some(0)
+    if (flag == "policy") {
+        return .Some(dispatch_policy_cli(av, data_dir))
     }
     if (flag == "context") {
         let ctx = specular_core.context_state_new()
-        println_out("{\"ok\":true,\"entities\":${ctx.entities.len()},\"display_generation\":${ctx.display_gen.epoch}}")
+        println_out("{\"ok\":true,\"executed\":true,\"entities\":${ctx.entities.len()},\"display_generation\":${ctx.display_gen.epoch}}")
         return .Some(0)
     }
     if (flag == "journal") {
-        let j = specular_core.tx_journal_new()
-        println_out("{\"ok\":true,\"schema_version\":${specular_core.TX_SCHEMA_VERSION},\"records\":${j.records.len()}}")
-        return .Some(0)
+        return .Some(dispatch_journal_cli(av, data_dir))
     }
-    if (flag == "ext" && av.len >= 2) {
-        let sub = av[1]
-        let ext_dir = std.path.join(data_dir, "extensions")
-        println_out("{\"ok\":true,\"op\":\"ext\",\"sub\":\"$sub\",\"extensions_dir\":\"$ext_dir\",\"sdk_version\":${specular_core.EXT_SDK_VERSION}}")
-        return .Some(0)
+    if (flag == "ext") {
+        return .Some(dispatch_ext_cli(av, data_dir))
     }
     if (flag == "shortcut-bridge") {
-        let target = if (av.len >= 2) { av[1] } else { "list" }
-        println_out("{\"ok\":true,\"route\":\"shortcuts\",\"target\":\"$target\",\"sdk_version\":${specular_core.EXT_SDK_VERSION}}")
-        return .Some(0)
+        return .Some(dispatch_shortcut_bridge_cli(av, data_dir))
     }
-    if (flag == "pipeline" && av.len >= 2) {
-        let sub = av[1]
-        println_out("{\"ok\":true,\"op\":\"pipeline\",\"sub\":\"$sub\",\"engine\":\"specular_core.pipelines\"}")
-        return .Some(0)
+    if (flag == "pipeline") {
+        return .Some(dispatch_pipeline_cli(av, data_dir))
     }
     if (flag == "continuum") {
-        println_out("{\"ok\":true,\"op\":\"continuum\",\"schema_version\":${specular_core.CONTINUUM_SCHEMA_V2}}")
-        return .Some(0)
+        return .Some(dispatch_continuum_cli(av, data_dir))
     }
     if (flag == "echo") {
-        println_out("{\"ok\":true,\"op\":\"echo\",\"keystroke_recording\":false}")
-        return .Some(0)
+        return .Some(dispatch_echo_cli(av, data_dir))
     }
     if (flag == "intent" && av.len >= 2) {
         let plan = specular_core.parse_offline_intent(av[1])
@@ -542,23 +477,16 @@ priv fn dispatch_core_cli_route(flag: str, av: [str], data_dir: str) -> Option<u
         return .Some(if (plan.ok) { 0 } else { 1 })
     }
     if (flag == "memory") {
-        return .Some(dispatch_memory_cli(av, data_dir))
+        return .Some(dispatch_memory_store_cli(av, data_dir))
     }
     if (flag == "docs") {
-        let lim = specular_core.archive_limits_default()
-        println_out("{\"ok\":true,\"op\":\"docs\",\"max_entries\":${lim.max_entries},\"max_total_bytes\":${lim.max_total_bytes}}")
-        return .Some(0)
+        return .Some(dispatch_docs_cli(av, data_dir))
     }
     if (flag == "media") {
-        println_out("{\"ok\":true,\"op\":\"media\",\"engine\":\"forge_media\"}")
-        return .Some(0)
+        return .Some(dispatch_media_cli(av, data_dir))
     }
     if (flag == "automation") {
-        let g = specular_core.build_screenshot_studio_pipeline()
-        let l = specular_core.trigger_ledger_new()
-        let _ = specular_core.trigger_ledger_encode(l)
-        println_out("{\"ok\":true,\"op\":\"automation\",\"pipeline_nodes\":${g.nodes.len()},\"pipeline_edges\":${g.edges.len()},\"loop_safe\":true}")
-        return .Some(0)
+        return .Some(dispatch_automation_cli(av, data_dir))
     }
     .None
 }

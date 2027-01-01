@@ -126,13 +126,13 @@ run_subproc() {
 run_subproc sha256 --worker sha256 "$TMPD/sample.txt"
 
 "$TMPD/lw_inproc" format-json "$TMPD/sample.json" "$ITERS" "$TMPD" >> "$ROWS"
-run_subproc format-json --worker format-json "$TMPD/sample.json"
+run_subproc format-json --worker format-json "$TMPD/sample.json" "$TMPD/sample.out.json"
 
 "$TMPD/lw_inproc" inspect-weights "$TMPD/sample.safetensors" "$ITERS" "$TMPD" >> "$ROWS"
 run_subproc inspect-weights --worker inspect-weights "$TMPD/sample.safetensors"
 
 "$TMPD/lw_inproc" clean-clipboard "ignored" "$ITERS" "$TMPD" >> "$ROWS"
-run_subproc clean-clipboard --worker clean-clipboard
+run_subproc clean-clipboard --worker clean-clipboard "https://example.com/item?utm_source=test&ref=abc&ok=1"
 
 jq -s --argjson iters "$ITERS" --arg spec "$SPEC_BIN" '{
   schema: "specular-lightweight-inproc-v1",

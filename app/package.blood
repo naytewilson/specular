@@ -39,6 +39,10 @@ Package {
                 "CoreAudio"
                 "ImageIO"
                 "UniformTypeIdentifiers"
+                "AVFoundation"
+                "CoreMedia"
+                "PDFKit"
+                "Vision"
             ]
         }
     }

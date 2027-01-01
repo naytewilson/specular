@@ -1,4 +1,5 @@
 #import "specular_shared.h"
+#import "worker_supervisor.h"
 
 // ============================================================================
 // Magnetic Window Stage, Draggable Seam Grip & Multi-Display Profiles
@@ -949,16 +950,14 @@ void SpecularSaveCurrentStageProfile(NSString *title, uint32_t topologyId, NSStr
     g_lastProfileId = [profId copy];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSTask *t = [[NSTask alloc] init];
-        t.executableURL = [NSURL fileURLWithPath:exe];
-        t.arguments = @[@"--state", @"profile-save", profId, safeTitle, topoStr, sw, sh, bundlesCsv];
-        if (dirCopy.length > 0) {
-            NSMutableDictionary *env = [NSProcessInfo processInfo].environment.mutableCopy;
-            env[@"SPECULAR_DATA_DIR"] = dirCopy;
-            t.environment = env;
+        @autoreleasepool {
+            SpecularSupervisorOptions *opts = [[SpecularSupervisorOptions alloc] init];
+            opts.timeoutSeconds = 30.0;
+            if (dirCopy.length > 0) {
+                opts.environmentOverrides = @{@"SPECULAR_DATA_DIR": dirCopy};
+            }
+            (void)SpecularSupervisorRun(exe, @[@"--state", @"profile-save", profId, safeTitle, topoStr, sw, sh, bundlesCsv], opts);
         }
-        [t launchAndReturnError:nil];
-        [t waitUntilExit];
     });
 }
 
@@ -1260,25 +1259,17 @@ void SpecularRestoreStageProfile(NSString *profileId, uint32_t materialId, NSStr
     }
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSTask *t = [[NSTask alloc] init];
-        t.executableURL = [NSURL fileURLWithPath:exe];
-        t.arguments = @[@"--state", @"profile-list"];
-        if (dirCopy.length > 0) {
-            NSMutableDictionary *env = [NSProcessInfo processInfo].environment.mutableCopy;
-            env[@"SPECULAR_DATA_DIR"] = dirCopy;
-            t.environment = env;
-        }
-        NSPipe *pipe = [NSPipe pipe];
-        t.standardOutput = pipe;
-        NSError *launchErr = nil;
-        if (![t launchAndReturnError:&launchErr]) {
-            return;
-        }
-        NSData *raw = [[pipe fileHandleForReading] readDataToEndOfFile];
-        [t waitUntilExit];
-        if (raw.length == 0) {
-            return;
-        }
+        @autoreleasepool {
+            SpecularSupervisorOptions *opts = [[SpecularSupervisorOptions alloc] init];
+            opts.timeoutSeconds = 30.0;
+            if (dirCopy.length > 0) {
+                opts.environmentOverrides = @{@"SPECULAR_DATA_DIR": dirCopy};
+            }
+            SpecularSupervisorResult *res = SpecularSupervisorRun(exe, @[@"--state", @"profile-list"], opts);
+            if (!res || res.stdoutString.length == 0) {
+                return;
+            }
+            NSData *raw = [res.stdoutString dataUsingEncoding:NSUTF8StringEncoding];
         NSDictionary *root = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
         if (![root isKindOfClass:[NSDictionary class]]) {
             return;
@@ -1359,5 +1350,6 @@ void SpecularRestoreStageProfile(NSString *profileId, uint32_t materialId, NSStr
                 SpecularApplyProfileLayoutAcrossScreens(bundleIds, windowHints, preferredDisplayUUID, topo, materialId, dirCopy, targetId, missingApps, unavailableDocs);
             }
         });
+        }
     });
 }

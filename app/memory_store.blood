@@ -57,10 +57,7 @@ priv fn privacy_to_db_code(tier: specular_core.MemoryPrivacyTier) -> Option<i64>
 }
 
 pub fn mem_println(msg: str) needs { std.sys.Stdio } {
-    let line = "$msg\n"
-    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("specular: stdout write error")
-    }
+    println_out(msg)
 }
 
 pub fn mem_parse_u64(text: str, fb: u64) -> u64 {
@@ -397,15 +394,6 @@ pub fn memory_store_search_fts(
     out
 }
 
-priv fn str_slice_contains(xs: [str], needle: str) -> bool {
-    for i in 0u64..xs.len {
-        if (xs[i] == needle) {
-            return true
-        }
-    }
-    false
-}
-
 pub fn memory_sources_path(data_dir: str) -> str {
     std.path.join(data_dir, "memory_sources.json")
 }
@@ -439,7 +427,7 @@ pub fn memory_source_add(data_dir: str, source_id: str) -> bool needs { std.sys.
         return false
     }
     let reg = load_memory_sources(data_dir)
-    if (!str_slice_contains(reg.sources.view_of(), sid)) {
+    if (!specular_core.str_slice_contains(reg.sources.view_of(), sid)) {
         reg.sources.push(sid)
     }
     save_memory_sources(data_dir, reg)
@@ -602,7 +590,7 @@ pub fn memory_store_rebuild_from_sources(
 
     for i in 0u64..records.len {
         let rec = records[i]
-        if (!str_slice_contains(allowed_sources, rec.source_id)) {
+        if (!specular_core.str_slice_contains(allowed_sources, rec.source_id)) {
             cnt.denied_unlisted += 1
             continue
         }
@@ -667,7 +655,7 @@ priv fn dispatch_memory_ingest(av: [str], data_dir: str, db_path: str) -> u8 nee
         return 1
     }
     let reg = load_memory_sources(data_dir)
-    if (!str_slice_contains(reg.sources.view_of(), source_id)) {
+    if (!specular_core.str_slice_contains(reg.sources.view_of(), source_id)) {
         mem_println("{\"ok\":false,\"executed\":false,\"op\":\"memory\",\"sub\":\"ingest\",\"error\":\"source_not_opted_in\",\"source_id\":\"$source_id\"}")
         return 1
     }

@@ -1,4 +1,5 @@
 #import "specular_shared.h"
+#import "worker_supervisor.h"
 
 // ============================================================================
 // Runloop Guard Atomics (250 ms lock-free hook bypass, 8 s hang termination)
@@ -1186,15 +1187,10 @@ static void SpecularRunStateCommandAsync(NSArray<NSString *> *args) {
         return;
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        @try {
-            NSTask *task = [[NSTask alloc] init];
-            task.executableURL = [NSURL fileURLWithPath:exe];
-            task.arguments = args;
-            task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-            task.standardError = [NSFileHandle fileHandleWithNullDevice];
-            [task launchAndReturnError:nil];
-        } @catch (NSException *ex) {
-            (void)ex;
+        @autoreleasepool {
+            SpecularSupervisorOptions *opts = [[SpecularSupervisorOptions alloc] init];
+            opts.timeoutSeconds = 30.0;
+            (void)SpecularSupervisorRun(exe, args, opts);
         }
     });
 }

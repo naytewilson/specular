@@ -220,22 +220,13 @@ priv fn path_basename(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-priv fn name_exists(names: [str], candidate: str) -> bool {
-    for i in 0u64..names.len {
-        if (names[i] == candidate) {
-            return true
-        }
-    }
-    false
-}
-
 priv fn disambiguate_filename(base: str, existing: [str], planned: [str]) -> str {
-    if (!name_exists(existing, base) && !name_exists(planned, base)) {
+    if (!str_slice_contains(existing, base) && !str_slice_contains(planned, base)) {
         return base.clone()
     }
     for n in 1u32..500u32 {
         let cand = "${base}.copy-${n}"
-        if (!name_exists(existing, cand) && !name_exists(planned, cand)) {
+        if (!str_slice_contains(existing, cand) && !str_slice_contains(planned, cand)) {
             return cand
         }
     }
@@ -258,7 +249,7 @@ pub fn stash_preview_transfer(
         let sz = if (i < sizes.len) { sizes[i] } else { 0u64 }
         required += sz
         let base = path_basename(src)
-        let collided = name_exists(existing_names, base) || name_exists(planned.view_of(), base)
+        let collided = str_slice_contains(existing_names, base) || str_slice_contains(planned.view_of(), base)
         let suggested = disambiguate_filename(base, existing_names, planned.view_of())
         let dest = "${target.target_dir}/${suggested}"
         planned.push(suggested.clone())
