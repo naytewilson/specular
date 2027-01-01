@@ -1,0 +1,117 @@
+namespace specular_core
+
+test "h02_zip_guard_valid_and_rejects_traversal_and_bomb" {
+    let limits = archive_limits_default()
+
+    // Valid relative ZIP archive built with locked `zip` package
+    let arch = zip.Archive.new()
+    let payload: [u8; 5] = [104, 101, 108, 108, 111] // "hello"
+    let p_ok: Result<(), zip.Error> = try { arch.put("docs/note.txt", payload, .Stored)? }
+    assert(p_ok is .Ok(_))
+    let raw_zip = arch.to_bytes()
+    match (inspect_zip_guarded(raw_zip.view_of(), limits)) {
+        .Err(_) => assert(false)
+        .Ok(entries) => {
+            assert(entries.len() == 1)
+            assert(entries[0].path == "docs/note.txt")
+            assert(entries[0].uncompressed_bytes == 5)
+        }
+    }
+
+    // Path traversal (zip-slip) rejected
+    let slip = zip.Archive.new()
+    let s_ok: Result<(), zip.Error> = try { slip.put("../evil.sh", payload, .Stored)? }
+    assert(s_ok is .Ok(_))
+    let slip_bytes = slip.to_bytes()
+    match (inspect_zip_guarded(slip_bytes.view_of(), limits)) {
+        .Ok(_) => assert(false)
+        .Err(err) => assert(archive_error_label(err).contains("path traversal"))
+    }
+
+    // Absolute path rejected
+    match (validate_archive_entry_path("/etc/passwd")) {
+        .Ok(_) => assert(false)
+        .Err(err) => assert(archive_error_label(err).contains("absolute path"))
+    }
+
+    // Byte cap / zip-bomb guard rejected
+    let tiny = ArchiveGuardLimits {
+        max_entries: 10
+        max_entry_bytes: 4
+        max_total_bytes: 16
+        max_expansion_ratio: 10
+    }
+    match (inspect_zip_guarded(raw_zip.view_of(), tiny)) {
+        .Ok(_) => assert(false)
+        .Err(err) => assert(archive_error_label(err).contains("exceeds cap"))
+    }
+}
+
+test "h02_tar_guard_rejects_symlink_and_accepts_regular" {
+    let hdr: Vec<u8> = []
+    for _i in 0u64..1024 {
+        hdr.push(0u8)
+    }
+    // Name: "a.txt"
+    hdr[0] = 97; hdr[1] = 46; hdr[2] = 116; hdr[3] = 120; hdr[4] = 116
+    // Size octal: "0"
+    hdr[124] = 48
+    // Typeflag '2' = symlink -> MUST be rejected
+    hdr[156] = 50
+    let limits = archive_limits_default()
+    match (inspect_tar_guarded(hdr.view_of(), limits)) {
+        .Ok(_) => assert(false)
+        .Err(err) => assert(archive_error_label(err).contains("symlink"))
+    }
+
+    // Typeflag '0' = regular file -> accepted
+    hdr[156] = 48
+    match (inspect_tar_guarded(hdr.view_of(), limits)) {
+        .Err(_) => assert(false)
+        .Ok(entries) => {
+            assert(entries.len() == 1)
+            assert(entries[0].path == "a.txt")
+        }
+    }
+}
+
+test "h02_yaml_to_json_and_base64_and_diff" {
+    let sample_yaml = "name: specular\nversion: \"3\"\nitems:\n  - a\n  - b\n"
+    match (yaml_to_json_str(sample_yaml)) {
+        .Err(_) => assert(false)
+        .Ok(js) => {
+            assert(js.contains("\"name\":\"specular\""))
+            assert(js.contains("\"items\":[\"a\",\"b\"]"))
+        }
+    }
+
+    let raw: [u8; 3] = [102, 111, 111] // "foo"
+    let enc = base64_encode_bytes(raw)
+    assert(enc == "Zm9v")
+    match (base64_decode_str(enc)) {
+        .Err(_) => assert(false)
+        .Ok(dec) => assert(dec.len() == 3 && dec[0] == 102 && dec[1] == 111 && dec[2] == 111)
+    }
+
+    let d = unified_diff_lines(DiffInput {
+        old_name: "old.txt"
+        new_name: "new.txt"
+        old_text: "a\nb\nc\n"
+        new_text: "a\nx\nb\nc\n"
+    })
+    assert(d.contains("--- old.txt"))
+    assert(d.contains("+x"))
+}
+
+test "h02_two_phase_redaction_plan" {
+    let spans: [RedactionSpan; 2] = [
+        RedactionSpan { start_byte: 0, end_byte: 11, category: 3 },
+        RedactionSpan { start_byte: 20, end_byte: 35, category: 1 }
+    ]
+    let plan = redaction_plan_preview("doc.pdf", spans)
+    assert(!plan.committed)
+    assert(plan.items.len() == 2)
+    let count = redaction_plan_commit(mut plan)
+    assert(plan.committed)
+    assert(count == 2)
+}

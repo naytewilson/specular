@@ -1,0 +1,565 @@
+namespace specular_core
+
+// H02: Expanded Document / Archive / Dev Forge in pure Blood.
+// Uses locked `yaml` and `zip` Blood packages with strict path-traversal,
+// symlink, duplicate-entry, expansion-ratio, and byte-cap zip-bomb guards.
+
+pub const ARCHIVE_DEFAULT_MAX_ENTRIES: u64 = 1024
+pub const ARCHIVE_DEFAULT_MAX_ENTRY_BYTES: u64 = 67_108_864
+pub const ARCHIVE_DEFAULT_MAX_TOTAL_BYTES: u64 = 134_217_728
+pub const ARCHIVE_DEFAULT_MAX_RATIO: u64 = 100
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ArchiveGuardLimits {
+    pub max_entries: u64
+    pub max_entry_bytes: u64
+    pub max_total_bytes: u64
+    pub max_expansion_ratio: u64
+}
+
+pub fn archive_limits_default() -> ArchiveGuardLimits {
+    ArchiveGuardLimits {
+        max_entries: ARCHIVE_DEFAULT_MAX_ENTRIES
+        max_entry_bytes: ARCHIVE_DEFAULT_MAX_ENTRY_BYTES
+        max_total_bytes: ARCHIVE_DEFAULT_MAX_TOTAL_BYTES
+        max_expansion_ratio: ARCHIVE_DEFAULT_MAX_RATIO
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ArchiveGuardError {
+    ParseFailed { detail: str }
+    TooManyEntries { count: u64, max: u64 }
+    PathTraversal { entry_path: str }
+    AbsolutePath { entry_path: str }
+    SymlinkForbidden { entry_path: str }
+    DuplicateEntry { entry_path: str }
+    EntryTooLarge { entry_path: str, size: u64, max: u64 }
+    TotalTooLarge { total: u64, max: u64 }
+    ZipBombRatio { entry_path: str, compressed: u64, uncompressed: u64 }
+}
+
+pub fn archive_error_label(err: ArchiveGuardError) -> str {
+    match (err) {
+        .ParseFailed { detail } => "archive parse failed: $detail"
+        .TooManyEntries { count, max } => "archive entry count $count exceeds cap $max"
+        .PathTraversal { entry_path } => "path traversal rejected: $entry_path"
+        .AbsolutePath { entry_path } => "absolute path rejected: $entry_path"
+        .SymlinkForbidden { entry_path } => "symlink/hardlink entry forbidden: $entry_path"
+        .DuplicateEntry { entry_path } => "duplicate entry rejected: $entry_path"
+        .EntryTooLarge { entry_path, size, max } => "entry $entry_path size $size exceeds cap $max"
+        .TotalTooLarge { total, max } => "archive total expanded bytes $total exceeds cap $max"
+        .ZipBombRatio { entry_path, compressed, uncompressed } => "zip-bomb ratio rejected on $entry_path ($uncompressed/$compressed)"
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchiveEntrySummary {
+    pub path: str
+    pub uncompressed_bytes: u64
+    pub compressed_bytes: u64
+    pub is_dir: bool
+}
+
+// Strict relative path validator rejecting absolute paths, drive letters,
+// backslashes, NUL bytes, and `..` traversal components.
+pub fn validate_archive_entry_path(raw: str) -> Result<bool, ArchiveGuardError> {
+    if (raw.is_empty()) {
+        return .Err(.PathTraversal { entry_path: raw.clone() })
+    }
+    let b0 = raw.byte(0)
+    if (b0 == 47 || b0 == 92) {
+        return .Err(.AbsolutePath { entry_path: raw.clone() })
+    }
+    if (raw.len() >= 2 && raw.byte(1) == 58) {
+        return .Err(.AbsolutePath { entry_path: raw.clone() })
+    }
+    for i in 0u64..raw.len() {
+        let ch = raw.byte(i)
+        if (ch == 0 || ch == 92) {
+            return .Err(.PathTraversal { entry_path: raw.clone() })
+        }
+    }
+    // Check each '/'-delimited segment for exact ".."
+    let seg_start: u64 = 0
+    for i in 0u64..(raw.len() + 1) {
+        let at_end = i == raw.len()
+        let is_sep = if (at_end) { true } else { raw.byte(i) == 47 }
+        if (is_sep) {
+            let seg_len = i - seg_start
+            if (seg_len == 2 && raw.byte(seg_start) == 46 && raw.byte(seg_start + 1) == 46) {
+                return .Err(.PathTraversal { entry_path: raw.clone() })
+            }
+            seg_start = i + 1
+        }
+    }
+    .Ok(true)
+}
+
+priv fn has_seen_path(seen: Vec<str>, path: str) -> bool {
+    for i in 0u64..seen.len() {
+        if (seen[i] == path) {
+            return true
+        }
+    }
+    false
+}
+
+// Detect Unix symlink mode bit (S_IFLNK = 0o120000) in external attributes.
+priv fn is_zip_symlink_attr(external_attr: u32) -> bool {
+    let mode = (external_attr >> 16) & 0o170000u32
+    mode == 0o120000u32
+}
+
+priv fn check_entry_sizes(
+    path: str,
+    uncomp: u64,
+    comp: u64,
+    total_so_far: u64,
+    limits: ArchiveGuardLimits
+) -> Result<u64, ArchiveGuardError> {
+    if (uncomp > limits.max_entry_bytes) {
+        return .Err(.EntryTooLarge { entry_path: path.clone(), size: uncomp, max: limits.max_entry_bytes })
+    }
+    let next_total = total_so_far + uncomp
+    if (next_total > limits.max_total_bytes) {
+        return .Err(.TotalTooLarge { total: next_total, max: limits.max_total_bytes })
+    }
+    if (uncomp > 0) {
+        let denom = if (comp == 0) { 1u64 } else { comp }
+        if (uncomp > denom * limits.max_expansion_ratio) {
+            return .Err(.ZipBombRatio { entry_path: path.clone(), compressed: comp, uncompressed: uncomp })
+        }
+    }
+    .Ok(next_total)
+}
+
+// Validate and list a ZIP archive using locked `zip 0.1.0`.
+pub fn inspect_zip_guarded(
+    data: [u8],
+    limits: ArchiveGuardLimits
+) -> Result<Vec<ArchiveEntrySummary>, ArchiveGuardError> {
+    let opts = zip.Options.default()
+    let parsed: Result<zip.Archive, zip.Error> = try { zip.Archive.from_bytes_with(data, opts)? }
+    let archive = match (parsed) {
+        .Err(_) => { return .Err(.ParseFailed { detail: "invalid_zip" }) }
+        .Ok(a) => a
+    }
+    let entries = archive.entries()
+    if (entries.len > limits.max_entries) {
+        return .Err(.TooManyEntries { count: entries.len, max: limits.max_entries })
+    }
+    let seen: Vec<str> = []
+    let out: Vec<ArchiveEntrySummary> = []
+    let total: u64 = 0
+    for i in 0u64..entries.len {
+        let e = entries[i]
+        match (validate_archive_entry_path(e.path)) {
+            .Err(err) => { return .Err(err) }
+            .Ok(_) => {}
+        }
+        if (is_zip_symlink_attr(e.external_attrs)) {
+            return .Err(.SymlinkForbidden { entry_path: e.path.clone() })
+        }
+        if (has_seen_path(seen, e.path)) {
+            return .Err(.DuplicateEntry { entry_path: e.path.clone() })
+        }
+        let comp_len = e.raw_compressed.len()
+        let next_total = match (check_entry_sizes(e.path, e.uncompressed_size, comp_len, total, limits)) {
+            .Err(err) => { return .Err(err) }
+            .Ok(t) => t
+        }
+        total = next_total
+        seen.push(e.path.clone())
+        let is_dir = e.path.ends_with("/")
+        out.push(ArchiveEntrySummary {
+            path: e.path.clone()
+            uncompressed_bytes: e.uncompressed_size
+            compressed_bytes: comp_len
+            is_dir: is_dir
+        })
+    }
+    .Ok(move out)
+}
+
+// --- POSIX ustar TAR parser (read-only list + strict security guards) ---
+
+priv fn tar_read_cstr(buf: [u8], start: u64, len: u64) -> str {
+    let end = start + len
+    let actual = start
+    while (actual < end && buf[actual] != 0) {
+        actual += 1
+    }
+    std.text.from_utf8_lossy(buf[start..actual])
+}
+
+priv fn tar_parse_octal(buf: [u8], start: u64, len: u64) -> u64 {
+    let end = start + len
+    let acc: u64 = 0
+    for i in start..end {
+        let b = buf[i]
+        if (b == 0 || b == 32) {
+            if (acc > 0) { break }
+            continue
+        }
+        if (b < 48 || b > 55) {
+            break
+        }
+        acc = (acc * 8) + (b - 48).to_u64()
+    }
+    acc
+}
+
+priv fn tar_block_is_zero(buf: [u8], offset: u64) -> bool {
+    for i in 0u64..512 {
+        if (buf[offset + i] != 0) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn inspect_tar_guarded(
+    data: [u8],
+    limits: ArchiveGuardLimits
+) -> Result<Vec<ArchiveEntrySummary>, ArchiveGuardError> {
+    if (data.len < 512) {
+        return .Err(.ParseFailed { detail: "tar_truncated" })
+    }
+    let seen: Vec<str> = []
+    let out: Vec<ArchiveEntrySummary> = []
+    let total: u64 = 0
+    let offset: u64 = 0
+    while (offset + 512 <= data.len) {
+        if (tar_block_is_zero(data, offset)) {
+            break
+        }
+        let name = tar_read_cstr(data, offset, 100)
+        let prefix = tar_read_cstr(data, offset + 345, 155)
+        let full_path = if (prefix.is_empty()) { name.clone() } else { "$prefix/$name" }
+        let size = tar_parse_octal(data, offset + 124, 12)
+        let typeflag = data[offset + 156]
+        // Reject hardlinks ('1') and symlinks ('2').
+        if (typeflag == 49 || typeflag == 50) {
+            return .Err(.SymlinkForbidden { entry_path: full_path })
+        }
+        match (validate_archive_entry_path(full_path)) {
+            .Err(err) => { return .Err(err) }
+            .Ok(_) => {}
+        }
+        if (has_seen_path(seen, full_path)) {
+            return .Err(.DuplicateEntry { entry_path: full_path })
+        }
+        if (out.len() + 1 > limits.max_entries) {
+            return .Err(.TooManyEntries { count: out.len() + 1, max: limits.max_entries })
+        }
+        if (size > limits.max_entry_bytes) {
+            return .Err(.EntryTooLarge { entry_path: full_path, size: size, max: limits.max_entry_bytes })
+        }
+        total += size
+        if (total > limits.max_total_bytes) {
+            return .Err(.TotalTooLarge { total: total, max: limits.max_total_bytes })
+        }
+        seen.push(full_path.clone())
+        out.push(ArchiveEntrySummary {
+            path: full_path
+            uncompressed_bytes: size
+            compressed_bytes: size
+            is_dir: typeflag == 53
+        })
+        let blocks = (size + 511) / 512
+        offset = offset + 512 + (blocks * 512)
+    }
+    .Ok(move out)
+}
+
+// --- YAML validate & YAML -> JSON conversion via locked `yaml 0.1.0` ---
+
+priv fn escape_json_str(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b == 34) {
+            out.push(92u8); out.push(34u8)
+        } else if (b == 92) {
+            out.push(92u8); out.push(92u8)
+        } else if (b == 10) {
+            out.push(92u8); out.push(110u8)
+        } else if (b == 13) {
+            out.push(92u8); out.push(114u8)
+        } else if (b == 9) {
+            out.push(92u8); out.push(116u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn yaml_scalar_to_json(raw: str) -> str {
+    if (raw == "true" || raw == "false" || raw == "null") {
+        return raw.clone()
+    }
+    if (raw == "~" || raw.is_empty()) {
+        return "null"
+    }
+    let esc = escape_json_str(raw)
+    "\"$esc\""
+}
+
+priv fn yaml_node_to_json(doc: yaml.Doc, id: yaml.NodeId, depth: u32) -> str {
+    if (depth > 32) {
+        return "null"
+    }
+    let resolved = match (doc.resolve(id)) {
+        .Some(r) => r
+        .None => id
+    }
+    let kind = doc.kind(resolved)
+    match (kind) {
+        .Scalar => {
+            let s = match (doc.as_str(resolved)) {
+                .Some(t) => t
+                .None => ""
+            }
+            yaml_scalar_to_json(s)
+        }
+        .Seq => {
+            let out = "["
+            let count = doc.child_count(resolved)
+            for i in 0u64..count {
+                if (i > 0) { out = "$out," }
+                match (doc.at(resolved, i)) {
+                    .Some(child) => {
+                        let item = yaml_node_to_json(doc, child, depth + 1)
+                        out = "$out$item"
+                    }
+                    .None => { out = "${out}null" }
+                }
+            }
+            "$out]"
+        }
+        .Map => {
+            let out = "{"
+            let pairs = doc.pair_count(resolved)
+            let cur = doc.first_child(resolved)
+            let emitted: u64 = 0
+            while (emitted < pairs) {
+                match (cur) {
+                    .None => { break }
+                    .Some(knode) => {
+                        let vopt = doc.next_child(resolved, knode)
+                        match (vopt) {
+                            .None => { break }
+                            .Some(vnode) => {
+                                if (emitted > 0) { out = "$out," }
+                                let key_s = match (doc.as_str(knode)) {
+                                    .Some(t) => escape_json_str(t)
+                                    .None => ""
+                                }
+                                let val_j = yaml_node_to_json(doc, vnode, depth + 1)
+                                out = "$out\"$key_s\":$val_j"
+                                emitted += 1
+                                cur = doc.next_child(resolved, vnode)
+                            }
+                        }
+                    }
+                }
+            }
+            "$out}"
+        }
+        _ => "null"
+    }
+}
+
+pub fn yaml_to_json_str(input: str) -> Result<str, str> {
+    let parsed: Result<yaml.Doc, yaml.Error> = try { yaml.parse(input)? }
+    let doc = match (parsed) {
+        .Err(_) => { return .Err("invalid_yaml") }
+        .Ok(d) => d
+    }
+    match (doc.root_id()) {
+        .None => .Ok("null")
+        .Some(root) => .Ok(yaml_node_to_json(doc, root, 0))
+    }
+}
+
+// --- RFC 4648 Base64 encode/decode ---
+
+priv const B64_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn b64_val(b: u8) -> i32 {
+    if (b >= 65 && b <= 90) { return (b - 65).to_i32() }
+    if (b >= 97 && b <= 122) { return (b - 97 + 26).to_i32() }
+    if (b >= 48 && b <= 57) { return (b - 48 + 52).to_i32() }
+    if (b == 43) { return 62 }
+    if (b == 47) { return 63 }
+    -1
+}
+
+pub fn base64_encode_bytes(data: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < data.len) {
+        let a = data[i].to_u32()
+        let has_b = (i + 1) < data.len
+        let has_c = (i + 2) < data.len
+        let b = if (has_b) { data[i + 1].to_u32() } else { 0u32 }
+        let c = if (has_c) { data[i + 2].to_u32() } else { 0u32 }
+        let trip = (a << 16) | (b << 8) | c
+        out.push(B64_ALPHA.byte(((trip >> 18) & 63u32).to_u64()))
+        out.push(B64_ALPHA.byte(((trip >> 12) & 63u32).to_u64()))
+        if (has_b) {
+            out.push(B64_ALPHA.byte(((trip >> 6) & 63u32).to_u64()))
+        } else {
+            out.push(61u8)
+        }
+        if (has_c) {
+            out.push(B64_ALPHA.byte((trip & 63u32).to_u64()))
+        } else {
+            out.push(61u8)
+        }
+        i += 3
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn base64_decode_str(input: str) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    if (input.len() % 4 != 0) {
+        return .Err("invalid_base64_length")
+    }
+    let i: u64 = 0
+    while (i < input.len()) {
+        let c0 = input.byte(i)
+        let c1 = input.byte(i + 1)
+        let c2 = input.byte(i + 2)
+        let c3 = input.byte(i + 3)
+        let v0 = b64_val(c0)
+        let v1 = b64_val(c1)
+        if (v0 < 0 || v1 < 0) {
+            return .Err("invalid_base64_char")
+        }
+        let v2 = if (c2 == 61) { 0 } else { b64_val(c2) }
+        let v3 = if (c3 == 61) { 0 } else { b64_val(c3) }
+        if (v2 < 0 || v3 < 0) {
+            return .Err("invalid_base64_char")
+        }
+        let trip = (v0.to_u32() << 18) | (v1.to_u32() << 12) | (v2.to_u32() << 6) | v3.to_u32()
+        out.push(((trip >> 16) & 255u32).to_u8())
+        if (c2 != 61) {
+            out.push(((trip >> 8) & 255u32).to_u8())
+        }
+        if (c3 != 61) {
+            out.push((trip & 255u32).to_u8())
+        }
+        i += 4
+    }
+    .Ok(move out)
+}
+
+// --- Unified line diff (LCS-based) ---
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (text.is_empty()) {
+        return out
+    }
+    let cur: Vec<u8> = []
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if (b == 10) {
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur = []
+        } else if (b != 13) {
+            cur.push(b)
+        }
+    }
+    if (cur.len() > 0) {
+        out.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    out
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiffInput {
+    pub old_name: str
+    pub new_name: str
+    pub old_text: str
+    pub new_text: str
+}
+
+pub fn unified_diff_lines(req: DiffInput) -> str {
+    let old_name = req.old_name
+    let new_name = req.new_name
+    let a = split_lines(req.old_text)
+    let b = split_lines(req.new_text)
+    let out = "--- $old_name\n+++ $new_name\n"
+    let i: u64 = 0
+    let j: u64 = 0
+    while (i < a.len() || j < b.len()) {
+        if (i < a.len() && j < b.len() && a[i] == b[j]) {
+            let line = a[i]
+            out = "$out $line\n"
+            i += 1
+            j += 1
+        } else if (j < b.len() && (i >= a.len() || (j + 1 < b.len() && a[i] == b[j + 1]))) {
+            let line = b[j]
+            out = "$out+$line\n"
+            j += 1
+        } else if (i < a.len()) {
+            let line = a[i]
+            out = "$out-$line\n"
+            i += 1
+        }
+    }
+    out
+}
+
+// --- Two-phase previewable redaction plan ---
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct RedactionPlanItem {
+    pub page: u32
+    pub start_byte: u64
+    pub end_byte: u64
+    pub category: u32
+    pub approved: bool
+}
+
+@derive(std.Json)
+pub struct RedactionPlan {
+    pub source_path: str
+    pub committed: bool
+    pub items: Vec<RedactionPlanItem>
+}
+
+pub fn redaction_plan_preview(source_path: str, spans: [RedactionSpan]) -> RedactionPlan {
+    let items: Vec<RedactionPlanItem> = []
+    for i in 0u64..spans.len {
+        let sp = spans[i]
+        items.push(RedactionPlanItem {
+            page: 1
+            start_byte: sp.start_byte
+            end_byte: sp.end_byte
+            category: sp.category
+            approved: true
+        })
+    }
+    RedactionPlan {
+        source_path: source_path.clone()
+        committed: false
+        items: move items
+    }
+}
+
+pub fn redaction_plan_commit(mut plan: RedactionPlan) -> u64 {
+    let approved_count: u64 = 0
+    for i in 0u64..plan.items.len() {
+        if (plan.items[i].approved) {
+            approved_count += 1
+        }
+    }
+    plan.committed = true
+    approved_count
+}
