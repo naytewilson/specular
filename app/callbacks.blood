@@ -435,6 +435,11 @@ pub fn impl_scrub_clipboard(raw: [u8], mut out_buf: [u8]) -> u32 {
     write_utf8_out(scrubbed, mut out_buf)
 }
 
+pub fn impl_modifier_label(mod_id: u32, mut out_buf: [u8]) -> u32 {
+    let label = specular_core.modifier_label(mod_id)
+    write_utf8_out(label, mut out_buf)
+}
+
 @export("specular_cb_material_tokens")
 pub fn cb_material_tokens(preset_id: u32, dark_mode: u32, mut out_floats: [f64], mut out_u32s: [u32]) -> i32 {
     impl_material_tokens(preset_id, dark_mode, mut out_floats, mut out_u32s)
@@ -567,4 +572,9 @@ pub fn cb_unique_name(stem: [u8], ext: [u8], siblings_newline: [u8], mut out_buf
 @export("specular_cb_scrub_clipboard")
 pub fn cb_scrub_clipboard(raw: [u8], mut out_buf: [u8]) -> u32 {
     impl_scrub_clipboard(raw, mut out_buf)
+}
+
+@export("specular_cb_modifier_label")
+pub fn cb_modifier_label(mod_id: u32, mut out_buf: [u8]) -> u32 {
+    impl_modifier_label(mod_id, mut out_buf)
 }

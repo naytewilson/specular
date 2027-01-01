@@ -123,6 +123,11 @@ extern uint32_t specular_cb_scrub_clipboard(
     uint8_t *out_buf,
     size_t out_cap
 );
+extern uint32_t specular_cb_modifier_label(
+    uint32_t mod_id,
+    uint8_t *out_buf,
+    size_t out_cap
+);
 
 // ============================================================================
 // Dynamic SkyLight Window Capture Symbols
@@ -250,6 +255,15 @@ NSString *SpecularActiveAudioRoute(void);
 SpecularMaterialTokens SpecularQueryMaterial(uint32_t presetId, BOOL dark);
 NSFont *SpecularHeadingFont(CGFloat size, NSFontWeight weight, BOOL mono);
 NSTextField *SpecularText(NSRect frame, NSString *str, NSFont *font, NSColor *color, NSTextAlignment align);
+NSTextField *SpecularTextWithWrap(
+    NSRect frame,
+    NSString *str,
+    NSFont *font,
+    NSColor *color,
+    NSTextAlignment align,
+    NSLineBreakMode lineBreakMode,
+    NSUInteger maxLines
+);
 NSButton *SpecularButtonPill(
     NSRect frame,
     NSString *title,

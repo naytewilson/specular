@@ -1,0 +1,87 @@
+{
+  "schema": "specular.coverage.v2",
+  "baseline_commit": "12d00298ab5208ac824aeff0370f82083585a7a6",
+  "hud_ops": [
+    {"id": "cutout", "asset_kinds": ["image"], "worker_route": "cutout"},
+    {"id": "privacy-faces", "asset_kinds": ["image"], "worker_route": "privacy-faces"},
+    {"id": "ocr", "asset_kinds": ["image"], "worker_route": "ocr"},
+    {"id": "scale-half", "asset_kinds": ["image"], "worker_route": "in-process"},
+    {"id": "compress-10mb", "asset_kinds": ["video"], "worker_route": "video-op"},
+    {"id": "gif-15fps", "asset_kinds": ["video"], "worker_route": "video-op"},
+    {"id": "strip-audio", "asset_kinds": ["video"], "worker_route": "video-op"},
+    {"id": "speed-2x", "asset_kinds": ["video"], "worker_route": "video-op"},
+    {"id": "extract-m4a", "asset_kinds": ["video"], "worker_route": "video-op"},
+    {"id": "burn-pii", "asset_kinds": ["pdf"], "worker_route": "pdf-op"},
+    {"id": "stamp-sign", "asset_kinds": ["pdf"], "worker_route": "pdf-op"},
+    {"id": "compact-pdf", "asset_kinds": ["pdf"], "worker_route": "pdf-op"},
+    {"id": "extract-text", "asset_kinds": ["pdf"], "worker_route": "pdf-op"},
+    {"id": "encrypt-aes", "asset_kinds": ["pdf"], "worker_route": "pdf-op"},
+    {"id": "inspect-weights", "asset_kinds": ["model"], "worker_route": "inspect-weights"},
+    {"id": "format-json", "asset_kinds": ["json"], "worker_route": "format-json"},
+    {"id": "sha256", "asset_kinds": ["image", "video", "pdf", "model", "json", "other"], "worker_route": "sha256"}
+  ],
+  "core_only_ops": [
+    {"id": "speed-1_5x", "asset_kinds": ["audio"], "drift_note": "Present in core/forge.blood AudioTrack but omitted from hud_and_bar.m forgeOpsForPath:"}
+  ],
+  "known_drift": [
+    "hud_and_bar.m:1540 and README.md:93 claim 19 ops; hud_and_bar.m has 17 unique op IDs and core/forge.blood has 18 unique op IDs.",
+    "core/forge.blood omits sha256 from VideoStream and PdfDocument while hud_and_bar.m includes it.",
+    "core/forge.blood omits .mlmodelc from ModelWeights while hud_and_bar.m includes it.",
+    "hud_and_bar.m omits AudioTrack (.m4a/.mp3/.wav/.flac) and .jsonl while core/forge.blood includes them."
+  ],
+  "cli_routes": [
+    "--daemon",
+    "--open-hud",
+    "--after-workflow",
+    "--worker",
+    "--state",
+    "--self-test",
+    "--version",
+    "--help"
+  ],
+  "state_subcommands": [
+    "ops",
+    "set-material",
+    "set-prefs",
+    "get-prefs",
+    "profile-save",
+    "profile-list",
+    "clean-clipboard",
+    "record-route",
+    "stash-add",
+    "stash-remove",
+    "stash-search",
+    "push-undo",
+    "pop-undo"
+  ],
+  "cb_exports": [
+    "specular_cb_material_tokens",
+    "specular_cb_step_oscillators",
+    "specular_cb_trace_contours",
+    "specular_cb_tap_modifier",
+    "specular_cb_tap_cancel",
+    "specular_cb_tap_poll",
+    "specular_cb_route_module",
+    "specular_cb_check_guard",
+    "specular_cb_snap_state",
+    "specular_cb_compute_tiles",
+    "specular_cb_score_path",
+    "specular_cb_airdrop_epoch",
+    "specular_cb_is_capture_file",
+    "specular_cb_h264_budget",
+    "specular_cb_gif_box",
+    "specular_cb_mosaic_px",
+    "specular_cb_capillary_neck",
+    "specular_cb_squash_stretch",
+    "specular_cb_find_pii",
+    "specular_cb_unique_name",
+    "specular_cb_scrub_clipboard",
+    "specular_cb_modifier_label"
+  ],
+  "hotkey_gestures": [
+    "double-tap-control",
+    "double-tap-option",
+    "double-tap-shift",
+    "double-tap-command"
+  ]
+}
