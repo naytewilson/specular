@@ -15,6 +15,7 @@ pub const EVAL_NEGATIVE_LEN: u64 = 15
 pub const EVAL_BM25_MIN_SCORE: f64 = 10.0
 pub const EVAL_HYBRID_MIN_SCORE: f64 = 0.50
 pub const EVAL_FTS5_MIN_SCORE: f64 = 2.0
+pub const PRIMARY_MEMORY_RANKER: str = "sqlite_fts5"
 
 @derive(std.Json)
 pub struct EvalQueryCase {
@@ -695,6 +696,18 @@ pub fn eval_select_default_v2(lexical: EvalMetricsV2, hybrid: EvalMetricsV2) -> 
         "hybrid"
     } else {
         "lexical"
+    }
+}
+
+pub fn eval_select_primary_ranker(
+    fts5: EvalMetricsV2,
+    lexical: EvalMetricsV2,
+    hybrid: EvalMetricsV2
+) -> str {
+    if (fts5.recall_at_5_bps >= 8500u64 && fts5.index_bytes > 0u64) {
+        PRIMARY_MEMORY_RANKER
+    } else {
+        eval_select_default_v2(lexical, hybrid)
     }
 }
 

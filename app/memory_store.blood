@@ -699,15 +699,131 @@ priv fn dispatch_memory_revoke_object(av: [str], data_dir: str) -> u8 needs { st
     if (ok) { 0 } else { 1 }
 }
 
-priv fn dispatch_memory_search_cmd(av: [str], db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn memory_store_search_lexical_or_hybrid(
+    data_dir: str,
+    query: str,
+    ranker: str,
+    now_ms: u64,
+    limit: i64
+) -> Vec<specular_core.MemorySearchHit> needs { std.sys.Fs } {
+    let out: Vec<specular_core.MemorySearchHit> = []
+    if (query.trim().is_empty() || limit <= 0) {
+        return out
+    }
+    let recs = load_memory_backing(data_dir)
+    if (recs.len() == 0) {
+        return out
+    }
+    let idx = specular_core.memory_index_new()
+    let doc_vecs: Vec<Vec<f64>> = []
+    for i in 0u64..recs.len() {
+        let _ = specular_core.memory_index_ingest(mut idx, recs[i], now_ms)
+        if (ranker == "hybrid") {
+            doc_vecs.push(specular_core.eval_char_ngram_vec("${recs[i].title} ${recs[i].body}"))
+        }
+    }
+    let lim_u = limit.to_u64()
+    if (ranker == "lexical") {
+        return specular_core.memory_search_bm25(idx, query, now_ms, lim_u)
+    }
+    let lex_hits = specular_core.memory_search_bm25(idx, query, now_ms, recs.len())
+    let max_lex: f64 = 0.0
+    if (lex_hits.len() > 0 && lex_hits[0].score > 0.0) {
+        max_lex = lex_hits[0].score
+    }
+    let qvec = specular_core.eval_char_ngram_vec(query)
+    let scored: Vec<(f64, u64)> = []
+    for i in 0u64..idx.l1.docs.len() {
+        let id = idx.l1.docs[i].object_ref.id
+        let bm_raw: f64 = 0.0
+        for h in 0u64..lex_hits.len() {
+            if (lex_hits[h].object_ref.id == id) {
+                bm_raw = lex_hits[h].score
+                break
+            }
+        }
+        let bm_norm = if (max_lex > 0.0) { bm_raw / max_lex } else { 0.0 }
+        let cos = std.f64.max(0.0, specular_core.eval_cosine_sim(qvec.view_of(), doc_vecs[i].view_of()))
+        let combined = 0.65 * bm_norm + 0.35 * cos
+        if (combined > 0.0 && (bm_raw > 0.0 || cos >= 0.35)) {
+            scored.push((combined, id))
+        }
+    }
+    scored.sort_by({ a, b =>
+        if (a.0 > b.0) { .Less } else if (a.0 < b.0) { .Greater } else if (a.1 < b.1) { .Less } else if (a.1 > b.1) { .Greater } else { .Equal }
+    })
+    let k_lim = std.num.min(lim_u, scored.len())
+    for k in 0u64..k_lim {
+        let want_id = scored[k].1
+        let score = scored[k].0
+        for j in 0u64..recs.len() {
+            if (recs[j].object_ref.id == want_id) {
+                out.push(specular_core.MemorySearchHit {
+                    object_ref: recs[j].object_ref
+                    source_kind: recs[j].source_kind.clone()
+                    source_id: recs[j].source_id.clone()
+                    title: recs[j].title.clone()
+                    score: score
+                    created_ms: recs[j].created_ms
+                    from_l0: false
+                })
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn memory_store_search_ranked(
+    data_dir: str,
+    query: str,
+    ranker: str,
+    now_ms: u64,
+    limit: i64
+) -> Vec<specular_core.MemorySearchHit> needs { std.sys.Fs } {
+    if (ranker == "lexical" || ranker == "hybrid") {
+        return memory_store_search_lexical_or_hybrid(data_dir, query, ranker, now_ms, limit)
+    }
+    let db_path = std.path.join(data_dir, "memory.sqlite")
+    memory_store_search_fts(db_path, query, now_ms, limit)
+}
+
+priv fn parse_search_args(av: [str]) -> (str, str, u64, i64) {
+    let query = av[2].clone()
+    let ranker = "fts5"
+    let now_ms: u64 = 0
+    let lim: i64 = 10
+    let pos: u64 = 0
+    let i: u64 = 3
+    while (i < av.len) {
+        if (av[i] == "--ranker" && i + 1 < av.len) {
+            ranker = av[i + 1].clone()
+            i += 2
+            continue
+        }
+        if (pos == 0) {
+            now_ms = mem_parse_u64(av[i], 0)
+        } else if (pos == 1) {
+            lim = mem_parse_u64(av[i], 10).to_i64()
+        }
+        pos += 1
+        i += 1
+    }
+    (query, ranker, now_ms, lim)
+}
+
+priv fn dispatch_memory_search_cmd(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if (av.len < 3) {
         mem_println(mem_json_err("missing_search_query"))
         return 1
     }
-    let now_ms = if (av.len >= 4) { mem_parse_u64(av[3], 0) } else { 0 }
-    let lim = if (av.len >= 5) { mem_parse_u64(av[4], 10).to_i64() } else { 10i64 }
-    let hits = memory_store_search_fts(db_path, av[2], now_ms, lim)
-    mem_println("{\"ok\":true,\"op\":\"memory\",\"sub\":\"search\",\"count\":${hits.len()},\"hits\":${std.json.encode(hits)}}")
+    let (query, ranker, now_ms, lim) = parse_search_args(av)
+    if (ranker != "fts5" && ranker != "lexical" && ranker != "hybrid") {
+        mem_println(mem_json_err("invalid_ranker:$ranker"))
+        return 1
+    }
+    let hits = memory_store_search_ranked(data_dir, query, ranker, now_ms, lim)
+    mem_println("{\"ok\":true,\"op\":\"memory\",\"sub\":\"search\",\"ranker\":\"$ranker\",\"count\":${hits.len()},\"hits\":${std.json.encode(hits)}}")
     0
 }
 
@@ -746,7 +862,8 @@ pub fn dispatch_memory_store_cli(av: [str], data_dir: str) -> u8 needs { std.sys
         return 0
     }
     if (sub == "ingest") { return dispatch_memory_ingest(av, data_dir, db_path) }
-    if (sub == "search") { return dispatch_memory_search_cmd(av, db_path) }
+    if (sub == "search") { return dispatch_memory_search_cmd(av, data_dir) }
+    if (sub == "watch-sync") { return dispatch_memory_watch_sync(av, data_dir) }
     if (sub == "sweep") {
         let now_ms = if (av.len >= 3) { mem_parse_u64(av[2], 0) } else { 0 }
         let (sql_rm, jsonl_rm) = memory_store_sweep_expired_persisted(data_dir, now_ms)
@@ -771,6 +888,401 @@ pub fn dispatch_memory_store_cli(av: [str], data_dir: str) -> u8 needs { std.sys
     1
 }
 
+priv fn watch_ascii_lower(s: str) -> str {
+    let bs: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b >= 65u8 && b <= 90u8) {
+            bs.push(b + 32u8)
+        } else {
+            bs.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(bs.view_of())
+}
+
+priv fn watch_str_ends_with(s: str, suffix: str) -> bool {
+    if (suffix.len() > s.len()) {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if (s.byte(off + i) != suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn watch_hash_u64(s: str) -> u64 {
+    let m: u64 = 2147483647u64
+    let h: u64 = 5381u64
+    for i in 0u64..s.len() {
+        h = (h * 131u64 + s.byte(i).to_u64()) % m
+    }
+    h
+}
+
+priv fn watch_content_tag(text: str) -> str {
+    let h = watch_hash_u64(text)
+    "${text.len()}:$h"
+}
+
+priv fn watch_object_id(path: str) -> u64 {
+    let h = watch_hash_u64(path)
+    1000000u64 + h
+}
+
+priv fn watch_is_allowed_ext(name: str) -> bool {
+    let low = watch_ascii_lower(name)
+    if (watch_str_ends_with(low, ".md")) { return true }
+    if (watch_str_ends_with(low, ".txt")) { return true }
+    if (watch_str_ends_with(low, ".json")) { return true }
+    if (watch_str_ends_with(low, ".toml")) { return true }
+    if (watch_str_ends_with(low, ".yaml")) { return true }
+    if (watch_str_ends_with(low, ".yml")) { return true }
+    if (watch_str_ends_with(low, ".csv")) { return true }
+    if (watch_str_ends_with(low, ".log")) { return true }
+    if (watch_str_ends_with(low, ".blood")) { return true }
+    if (watch_str_ends_with(low, ".swift")) { return true }
+    if (watch_str_ends_with(low, ".m")) { return true }
+    if (watch_str_ends_with(low, ".h")) { return true }
+    if (watch_str_ends_with(low, ".sh")) { return true }
+    watch_str_ends_with(low, ".rs")
+}
+
+priv fn watch_is_secret_path(path: str, name: str) -> bool {
+    let lp = watch_ascii_lower(path)
+    let ln = watch_ascii_lower(name)
+    if (ln == ".env" || watch_str_ends_with(ln, ".env") || ln.contains(".env.")) { return true }
+    if (watch_str_ends_with(ln, ".pem") || watch_str_ends_with(ln, ".key")) { return true }
+    if (watch_str_ends_with(ln, ".p12") || watch_str_ends_with(ln, ".pfx")) { return true }
+    if (lp.contains("/.ssh/") || ln == ".ssh") { return true }
+    if (ln.contains("credentials")) { return true }
+    if (ln.contains("id_rsa") || ln.contains("id_ed25519")) { return true }
+    false
+}
+
+priv fn watch_is_secret_mode(mode: u16) -> bool {
+    if (mode == 0u16) {
+        return false
+    }
+    (mode & 0o077u16) == 0u16
+}
+
+priv fn watch_is_under_dir(path: str, dir_path: str) -> bool {
+    let prefix = if (watch_str_ends_with(dir_path, "/")) { dir_path.clone() } else { "${dir_path}/" }
+    if (path.len() < prefix.len()) {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if (path.byte(i) != prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn watch_stat_mtime_ms(st: std.sys.Stat) -> u64 {
+    if (st.modified.ns > 0i64) {
+        (st.modified.ns / 1000000i64).to_u64()
+    } else {
+        0u64
+    }
+}
+
+@derive(std.Json)
+pub struct WatchCursorEntry {
+    pub path: str
+    pub mtime_ms: u64
+    pub size: u64
+    pub content_tag: str
+    pub object_id: u64
+}
+
+@derive(std.Json)
+pub struct WatchCursorStore {
+    pub entries: Vec<WatchCursorEntry>
+}
+
+@derive(std.Json)
+pub struct WatchSyncReport {
+    pub ok: bool
+    pub indexed: u64
+    pub updated: u64
+    pub purged: u64
+    pub skipped_privacy: u64
+    pub skipped_unchanged: u64
+    pub skipped_non_dir: u64
+    pub watch_ms: u64
+    pub mode: str
+}
+
+pub fn memory_watch_cursor_path(data_dir: str) -> str {
+    std.path.join(data_dir, "memory_watch_cursor.json")
+}
+
+pub fn load_watch_cursor(data_dir: str) -> WatchCursorStore needs { std.sys.Fs } {
+    let p = memory_watch_cursor_path(data_dir)
+    let raw: Option<str> = try std.sys.Fs.read_text(p)
+    if (raw is .Some(txt)) {
+        let dec: Option<WatchCursorStore> = try std.json.decode<WatchCursorStore>(txt)
+        if (dec is .Some(store)) {
+            return store
+        }
+    }
+    let empty: Vec<WatchCursorEntry> = []
+    WatchCursorStore { entries: move empty }
+}
+
+pub fn save_watch_cursor(data_dir: str, store: WatchCursorStore) -> bool needs { std.sys.Fs } {
+    let p = memory_watch_cursor_path(data_dir)
+    let bytes = std.bytes.of_str(std.json.encode(store))
+    (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
+}
+
+priv fn watch_find_cursor_idx(entries: [WatchCursorEntry], path: str) -> Option<u64> {
+    for i in 0u64..entries.len {
+        if (entries[i].path == path) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn watch_collect_files(dir_path: str, mut out_files: Vec<str>, mut skipped_priv: u64) needs { std.sys.Fs } {
+    let lres = try std.sys.Fs.list(dir_path)
+    let entries = match (lres) {
+        .Ok(list) => list
+        .Err(_) => { return }
+    }
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        let full = std.path.join(dir_path, ent.name)
+        if (ent.kind == .Dir) {
+            if (watch_is_secret_path(full, ent.name)) {
+                skipped_priv += 1
+            } else {
+                watch_collect_files(full, mut out_files, mut skipped_priv)
+            }
+            continue
+        }
+        if (ent.kind != .File) {
+            continue
+        }
+        if (watch_is_secret_path(full, ent.name)) {
+            skipped_priv += 1
+            continue
+        }
+        if (watch_is_allowed_ext(ent.name)) {
+            out_files.push(full)
+        }
+    }
+}
+
+priv fn watch_file_name(path: str) -> str {
+    let last: i64 = -1
+    for i in 0u64..path.len() {
+        if (path.byte(i) == 47u8) {
+            last = i.to_i64()
+        }
+    }
+    if (last < 0) {
+        return path.clone()
+    }
+    let start = (last + 1).to_u64()
+    let bs: Vec<u8> = []
+    for j in start..path.len() {
+        bs.push(path.byte(j))
+    }
+    std.text.from_utf8_lossy(bs.view_of())
+}
+
+priv struct WatchSyncTarget {
+    data_dir: str
+    db_path: str
+    dir_path: str
+}
+
+priv fn watch_upsert_file(
+    target: WatchSyncTarget,
+    full_path: str,
+    now_ms: u64,
+    mut cursor: WatchCursorStore,
+    mut rep: WatchSyncReport
+) needs { std.sys.Fs } {
+    let st_res = try std.sys.Fs.stat(full_path)
+    let st = match (st_res) {
+        .Ok(info) => info
+        .Err(_) => { return }
+    }
+    if (st.kind != .File) {
+        return
+    }
+    if (watch_is_secret_mode(st.mode)) {
+        rep.skipped_privacy += 1
+        return
+    }
+    let mtime_ms = watch_stat_mtime_ms(st)
+    let prev_opt = watch_find_cursor_idx(cursor.entries.view_of(), full_path)
+    if (prev_opt is .Some(pidx)) {
+        if (cursor.entries[pidx].mtime_ms == mtime_ms && cursor.entries[pidx].size == st.len) {
+            rep.skipped_unchanged += 1
+            return
+        }
+    }
+    let raw_res = try std.sys.Fs.read_regular_bounded(full_path, 262144u64)
+    let raw_bytes = match (raw_res) {
+        .Ok(b) => b
+        .Err(_) => { return }
+    }
+    let body = std.text.from_utf8_lossy(raw_bytes.view_of())
+    let tag = watch_content_tag(body)
+    if (prev_opt is .Some(pidx2)) {
+        if (cursor.entries[pidx2].content_tag == tag) {
+            cursor.entries[pidx2].mtime_ms = mtime_ms
+            cursor.entries[pidx2].size = st.len
+            rep.skipped_unchanged += 1
+            return
+        }
+    }
+    let oid = watch_object_id(full_path)
+    let title = watch_file_name(full_path)
+    let rec = specular_core.MemoryIngestRecord {
+        object_ref: specular_core.MemoryObjectRef { kind_code: 2u32, id: oid, generation: 1 }
+        source_kind: "watch_file"
+        source_id: target.dir_path.clone()
+        title: title
+        body: body
+        created_ms: if (mtime_ms > 0u64) { mtime_ms } else { now_ms }
+        expires_ms: 0
+        privacy_class: .Standard
+        revoked: false
+    }
+    let st_ing = memory_store_upsert(target.db_path, rec, now_ms)
+    if (st_ing != .Stored) {
+        return
+    }
+    let _ = memory_backing_upsert(target.data_dir, rec)
+    if (prev_opt is .Some(u_idx)) {
+        cursor.entries[u_idx].mtime_ms = mtime_ms
+        cursor.entries[u_idx].size = st.len
+        cursor.entries[u_idx].content_tag = tag
+        cursor.entries[u_idx].object_id = oid
+        rep.updated += 1
+    } else {
+        cursor.entries.push(WatchCursorEntry {
+            path: full_path.clone()
+            mtime_ms: mtime_ms
+            size: st.len
+            content_tag: tag
+            object_id: oid
+        })
+        rep.indexed += 1
+    }
+}
+
+pub fn memory_watch_sync_dir(
+    data_dir: str,
+    dir_path: str,
+    now_ms: u64
+) -> WatchSyncReport needs { std.sys.Fs } {
+    let rep = WatchSyncReport {
+        ok: true
+        indexed: 0
+        updated: 0
+        purged: 0
+        skipped_privacy: 0
+        skipped_unchanged: 0
+        skipped_non_dir: 0
+        watch_ms: 0
+        mode: "incremental_sync"
+    }
+    let st_res = try std.sys.Fs.stat(dir_path)
+    let is_dir = match (st_res) {
+        .Ok(info) => info.kind == .Dir
+        .Err(_) => false
+    }
+    if (!is_dir) {
+        rep.skipped_non_dir = 1
+        return rep
+    }
+    let db_path = std.path.join(data_dir, "memory.sqlite")
+    let _ = memory_store_init_or_recover(db_path, now_ms)
+    let cursor = load_watch_cursor(data_dir)
+    let files: Vec<str> = []
+    let priv_skips: u64 = 0
+    watch_collect_files(dir_path, mut files, mut priv_skips)
+    rep.skipped_privacy += priv_skips
+
+    let target = WatchSyncTarget {
+        data_dir: data_dir.clone()
+        db_path: db_path
+        dir_path: dir_path.clone()
+    }
+    for i in 0u64..files.len() {
+        watch_upsert_file(target, files[i], now_ms, mut cursor, mut rep)
+    }
+
+    let kept: Vec<WatchCursorEntry> = []
+    for j in 0u64..cursor.entries.len() {
+        let ent = cursor.entries[j]
+        if (watch_is_under_dir(ent.path, dir_path) && !specular_core.str_slice_contains(files.view_of(), ent.path)) {
+            let _ = memory_store_revoke_object_persisted(data_dir, 2u32, ent.object_id)
+            rep.purged += 1
+        } else {
+            kept.push(ent.clone())
+        }
+    }
+    cursor.entries = move kept
+    let _ = save_watch_cursor(data_dir, cursor)
+    rep
+}
+
+pub fn memory_watch_sync_all(data_dir: str, now_ms: u64) -> WatchSyncReport needs { std.sys.Fs } {
+    let total = WatchSyncReport {
+        ok: true
+        indexed: 0
+        updated: 0
+        purged: 0
+        skipped_privacy: 0
+        skipped_unchanged: 0
+        skipped_non_dir: 0
+        watch_ms: 0
+        mode: "incremental_sync"
+    }
+    let reg = load_memory_sources(data_dir)
+    for i in 0u64..reg.sources.len() {
+        let r = memory_watch_sync_dir(data_dir, reg.sources[i], now_ms)
+        total.indexed += r.indexed
+        total.updated += r.updated
+        total.purged += r.purged
+        total.skipped_privacy += r.skipped_privacy
+        total.skipped_unchanged += r.skipped_unchanged
+        total.skipped_non_dir += r.skipped_non_dir
+    }
+    total
+}
+
+priv fn dispatch_memory_watch_sync(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let watch_ms: u64 = 0
+    let now_ms: u64 = 0
+    let i: u64 = 2
+    while (i < av.len) {
+        if (av[i] == "--watch-for-ms" && i + 1 < av.len) {
+            watch_ms = mem_parse_u64(av[i + 1], 0)
+            i += 2
+            continue
+        }
+        now_ms = mem_parse_u64(av[i], 0)
+        i += 1
+    }
+    let rep = memory_watch_sync_all(data_dir, now_ms)
+    rep.watch_ms = watch_ms
+    mem_println(std.json.encode(rep))
+    0
+}
+
 @derive(std.Json)
 pub struct LiveRetrievalEvalReport {
     pub corpus_docs: u64
@@ -791,26 +1303,47 @@ priv fn file_size_bytes(path: str) -> u64 needs { std.sys.Fs } {
     }
 }
 
+priv fn remove_eval_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn db_exec_ok(mut db: bsqlite.Database, sql: str) -> bool needs { std.sys.Fs } {
+    match (try db.exec(sql)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn db_exec_params_ok(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bool needs { std.sys.Fs } {
+    match (try db.exec_params(sql, params)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
 pub fn run_live_retrieval_eval(data_dir: str) -> str needs { std.sys.Clock, std.sys.Fs } {
     let cmp = specular_core.eval_run_retrieval_comparison_v2()
     let corpus = specular_core.eval_frozen_corpus()
     let queries = specular_core.eval_frozen_queries()
 
     let eval_db = std.path.join(data_dir, "memory_eval_k01.sqlite")
-    let _ = try std.sys.Fs.remove(eval_db)
+    let _ = remove_eval_file(eval_db)
     let _ = memory_store_init_or_recover(eval_db, 5000)
 
     let open_res = try bsqlite.Database.open_rw(eval_db)
     match (open_res) {
         .Ok(db) => {
-            let _ = try db.exec("BEGIN TRANSACTION;")
+            let _ = db_exec_ok(mut db, "BEGIN TRANSACTION;")
             let sql = specular_core.memory_sqlite_upsert_sql()
             for i in 0u64..corpus.len() {
                 let rec = corpus[i]
                 let params = build_memory_upsert_params(rec, 0)
-                let _ = try db.exec_params(sql, params.view_of())
+                let _ = db_exec_params_ok(mut db, sql, params.view_of())
             }
-            let _ = try db.exec("COMMIT;")
+            let _ = db_exec_ok(mut db, "COMMIT;")
             bsqlite.Database.close(move db)
         }
         .Err(_) => {}
@@ -833,7 +1366,7 @@ pub fn run_live_retrieval_eval(data_dir: str) -> str needs { std.sys.Clock, std.
         specular_core.eval_accum_record(mut fts_acc, ids.view_of(), qc.relevant_ids.view_of(), dt_us)
     }
     let fts_m = specular_core.eval_accum_finalize(mut fts_acc)
-    let _ = try std.sys.Fs.remove(eval_db)
+    let _ = remove_eval_file(eval_db)
 
     let report = LiveRetrievalEvalReport {
         corpus_docs: corpus.len()
@@ -843,7 +1376,7 @@ pub fn run_live_retrieval_eval(data_dir: str) -> str needs { std.sys.Clock, std.
         lexical: cmp.lexical
         hybrid: cmp.hybrid
         sqlite_fts5: fts_m
-        selected_default: cmp.selected_default
+        selected_default: specular_core.PRIMARY_MEMORY_RANKER
     }
     std.json.encode(report)
 }

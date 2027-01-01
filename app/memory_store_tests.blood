@@ -322,11 +322,100 @@ test "q04_live_retrieval_eval_250_docs_60_queries_with_sqlite_fts5" {
                 assert(rep.sqlite_fts5.recall_at_5_bps >= 8500)
                 assert(rep.sqlite_fts5.index_bytes > 0)
                 assert(rep.lexical.negative_false_alarm_bps == 0)
-                assert(rep.selected_default == "lexical" || rep.selected_default == "hybrid")
+                assert(rep.selected_default == "sqlite_fts5")
             }
             .None => {
                 assert(false)
             }
         }
+    }
+}
+
+priv fn write_mode_file(path: str, content: str, mode: u32) needs { std.sys.Fs } {
+    let fd = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateTrunc, mode)
+    match (fd) {
+        .Ok(h) => {
+            let bs = std.bytes.of_str(content)
+            let _ = try std.sys.Fs.write_all(h, bs.view_of())
+            std.sys.Fs.close_quiet(move h)
+        }
+        .Err(_) => {
+            assert(false)
+        }
+    }
+}
+
+test "s507_memory_watch_sync_lifecycle_privacy_and_rankers" {
+    let dir = "/tmp/specular_s507_watch_data"
+    let watch_dir = "/tmp/specular_s507_watch_src"
+    provide { std.sys.Host } {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.remove_tree(watch_dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.Fs.make_dir_all(watch_dir)
+
+        // Opt in both a real directory AND a non-directory source id.
+        assert(memory_source_add(dir, "notes.local"))
+        assert(memory_source_add(dir, watch_dir))
+
+        let note_path = std.path.join(watch_dir, "alpha.md")
+        let env_path = std.path.join(watch_dir, ".env")
+        let pem_path = std.path.join(watch_dir, "server.pem")
+        let secret_mode_path = std.path.join(watch_dir, "private.txt")
+
+        // Create normal 0644 file + secret files (.env, .pem, and 0600 mode).
+        write_mode_file(note_path, "prism refraction lattice baseline", 0o644u32)
+        write_mode_file(env_path, "API_TOKEN=envsecretvalue123", 0o644u32)
+        write_mode_file(pem_path, "PRIVATE_KEY=pemsecretvalue456", 0o644u32)
+        write_mode_file(secret_mode_path, "MODE_SECRET=modesecretvalue789", 0o600u32)
+
+        // Initial sync: 1 indexed, 3 privacy skipped, 1 non-dir skipped.
+        let r1 = memory_watch_sync_all(dir, 10000)
+        assert(r1.indexed == 1)
+        assert(r1.purged == 0)
+        assert(r1.skipped_privacy >= 3)
+        assert(r1.skipped_non_dir == 1)
+
+        let db_path = std.path.join(dir, "memory.sqlite")
+        assert(memory_store_search_fts(db_path, "refraction lattice", 10001, 5).len() == 1)
+        assert(memory_store_search_ranked(dir, "refraction lattice", "fts5", 10001, 5).len() == 1)
+        assert(memory_store_search_ranked(dir, "refraction lattice", "lexical", 10001, 5).len() == 1)
+        assert(memory_store_search_ranked(dir, "refraction lattice", "hybrid", 10001, 5).len() == 1)
+
+        // Verify CLI --ranker flag works and invalid ranker fails non-zero.
+        let cli_def: [str; 3] = ["memory", "search", "refraction"]
+        assert(dispatch_memory_store_cli(cli_def, dir) == 0)
+        let cli_lex: [str; 5] = ["memory", "search", "refraction", "--ranker", "lexical"]
+        assert(dispatch_memory_store_cli(cli_lex, dir) == 0)
+        let cli_bad: [str; 5] = ["memory", "search", "refraction", "--ranker", "bogus"]
+        assert(dispatch_memory_store_cli(cli_bad, dir) == 1)
+
+        // ZERO secret bytes in SQLite FTS5 or backing JSONL.
+        assert(memory_store_search_fts(db_path, "envsecretvalue123", 10002, 5).len() == 0)
+        assert(memory_store_search_fts(db_path, "pemsecretvalue456", 10002, 5).len() == 0)
+        assert(memory_store_search_fts(db_path, "modesecretvalue789", 10002, 5).len() == 0)
+        let backing_opt: Option<str> = try std.sys.Fs.read_text(memory_backing_path(dir))
+        let backing_txt = backing_opt ?? ""
+        assert(!backing_txt.contains("envsecretvalue123"))
+        assert(!backing_txt.contains("pemsecretvalue456"))
+        assert(!backing_txt.contains("modesecretvalue789"))
+
+        // Edit file -> updated in FTS5 & backing JSONL.
+        write_mode_file(note_path, "obsidian resonance cascade updatedcontent", 0o644u32)
+        let r2 = memory_watch_sync_dir(dir, watch_dir, 10500)
+        assert(r2.updated == 1)
+        assert(memory_store_search_fts(db_path, "refraction lattice", 10501, 5).len() == 0)
+        assert(memory_store_search_fts(db_path, "obsidian resonance", 10501, 5).len() == 1)
+
+        // Delete file -> purged from FTS5, backing JSONL, and cursor.
+        let _ = try std.sys.Fs.remove(note_path)
+        let r3 = memory_watch_sync_dir(dir, watch_dir, 11000)
+        assert(r3.purged == 1)
+        assert(memory_store_search_fts(db_path, "obsidian resonance", 11001, 5).len() == 0)
+        assert(load_memory_backing(dir).len() == 0)
+        assert(load_watch_cursor(dir).entries.len() == 0)
+
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.remove_tree(watch_dir)
     }
 }
