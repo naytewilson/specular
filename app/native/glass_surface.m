@@ -297,17 +297,35 @@ static NSColor *SpecularDaylightOpaqueColor(void) {
 }
 @end
 
-NSTextField *SpecularText(NSRect frame, NSString *str, NSFont *font, NSColor *color, NSTextAlignment align) {
-    NSTextField *tf = [NSTextField labelWithString:(str ?: @"")];
+NSTextField *SpecularTextWithWrap(
+    NSRect frame,
+    NSString *str,
+    NSFont *font,
+    NSColor *color,
+    NSTextAlignment align,
+    NSLineBreakMode lineBreakMode,
+    NSUInteger maxLines
+) {
+    NSString *text = str ?: @"";
+    BOOL wraps = (lineBreakMode == NSLineBreakByWordWrapping ||
+                  lineBreakMode == NSLineBreakByCharWrapping ||
+                  maxLines != 1);
+
+    NSTextField *tf = [NSTextField labelWithString:text];
     tf.frame = frame;
-    tf.lineBreakMode = NSLineBreakByTruncatingTail;
+    tf.usesSingleLineMode = !wraps;
+    tf.cell.wraps = wraps;
+    tf.cell.scrollable = NO;
+    tf.lineBreakMode = lineBreakMode;
+    tf.maximumNumberOfLines = maxLines;
+
     NSColor *c = color ?: [NSColor whiteColor];
     NSColor *srgb = [c colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
     CGFloat brightness = srgb ? (0.299 * srgb.redComponent + 0.587 * srgb.greenComponent + 0.114 * srgb.blueComponent) : 1.0;
 
     NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
     ps.alignment = align;
-    ps.lineBreakMode = NSLineBreakByTruncatingTail;
+    ps.lineBreakMode = lineBreakMode;
     NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithDictionary:@{
         NSFontAttributeName: font ?: [NSFont systemFontOfSize:13.0],
         NSForegroundColorAttributeName: c,
@@ -320,8 +338,12 @@ NSTextField *SpecularText(NSRect frame, NSString *str, NSFont *font, NSColor *co
         sh.shadowColor = [NSColor colorWithWhite:0.0 alpha:0.34];
         attrs[NSShadowAttributeName] = sh;
     }
-    tf.attributedStringValue = [[NSAttributedString alloc] initWithString:(str ?: @"") attributes:attrs];
+    tf.attributedStringValue = [[NSAttributedString alloc] initWithString:text attributes:attrs];
     return tf;
+}
+
+NSTextField *SpecularText(NSRect frame, NSString *str, NSFont *font, NSColor *color, NSTextAlignment align) {
+    return SpecularTextWithWrap(frame, str, font, color, align, NSLineBreakByTruncatingTail, 1);
 }
 
 
