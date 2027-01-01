@@ -65,7 +65,60 @@ priv fn cc_split_csv_json_array(csv: str) -> str {
     "$out]"
 }
 
-// --- media CLI ---
+// --- media CLI helpers ---
+
+priv fn cc_emit_worker(op: str, sub: str, args: str) -> u8 needs { std.sys.Stdio, NativeHost } {
+    let res = cc_run_worker(op, sub, args, "")
+    cc_println(res.1)
+    if (res.0) { 0 } else { 1 }
+}
+
+priv fn cc_media_convert_or_resize(sub: str, av: [str]) -> Option<u8> needs { std.sys.Stdio, NativeHost } {
+    if (sub == "convert" && av.len >= 4) {
+        let fmt = if (av.len >= 5) { av[4] } else { "" }
+        let mw = if (av.len >= 6) { av[5] } else { "0" }
+        let mh = if (av.len >= 7) { av[6] } else { "0" }
+        let q = if (av.len >= 8) { av[7] } else { "0.92" }
+        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"format\":\"${cc_json_escape(fmt)}\",\"max_width\":$mw,\"max_height\":$mh,\"quality\":$q}"
+        return .Some(cc_emit_worker("media-op", "convert", args))
+    }
+    if (sub == "resize" && av.len >= 5) {
+        let mh = if (av.len >= 6) { av[5] } else { "0" }
+        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"max_width\":${av[4]},\"max_height\":$mh}"
+        return .Some(cc_emit_worker("media-op", "resize", args))
+    }
+    if (sub == "strip-exif" && av.len >= 4) {
+        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\"}"
+        return .Some(cc_emit_worker("media-op", "strip-exif", args))
+    }
+    .None
+}
+
+priv fn cc_media_av(sub: str, av: [str]) -> Option<u8> needs { std.sys.Stdio, NativeHost } {
+    if (sub == "transcode" && av.len >= 4) {
+        let codec = if (av.len >= 5) { av[4] } else { "h264" }
+        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"codec\":\"${cc_json_escape(codec)}\"}"
+        return .Some(cc_emit_worker("media-op", "transcode", args))
+    }
+    if (sub == "trim" && av.len >= 6) {
+        let codec = if (av.len >= 7) { av[6] } else { "h264" }
+        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"start_sec\":${av[4]},\"duration_sec\":${av[5]},\"codec\":\"${cc_json_escape(codec)}\"}"
+        return .Some(cc_emit_worker("media-op", "trim", args))
+    }
+    if (sub == "extract-audio" && av.len >= 4) {
+        let fmt = if (av.len >= 5) { av[4] } else { "" }
+        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"format\":\"${cc_json_escape(fmt)}\"}"
+        return .Some(cc_emit_worker("media-op", "extract-audio", args))
+    }
+    if (sub == "normalize-audio" && av.len >= 4) {
+        let fmt = if (av.len >= 5) { av[4] } else { "" }
+        let tp = if (av.len >= 6) { av[5] } else { "-1.0" }
+        let tr = if (av.len >= 7) { av[6] } else { "-14.0" }
+        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"format\":\"${cc_json_escape(fmt)}\",\"target_peak_db\":$tp,\"target_rms_db\":$tr}"
+        return .Some(cc_emit_worker("media-op", "normalize-audio", args))
+    }
+    .None
+}
 
 pub fn dispatch_media_cli(av: [str], _data_dir: str) -> u8 needs { std.sys.Stdio, NativeHost } {
     if (av.len < 2) {
@@ -74,105 +127,28 @@ pub fn dispatch_media_cli(av: [str], _data_dir: str) -> u8 needs { std.sys.Stdio
     }
     let sub = av[1]
     if (sub == "capabilities") {
-        let res = cc_run_worker("media-op", "capabilities", "{}", "")
-        cc_println(res.1)
-        return if (res.0) { 0 } else { 1 }
+        return cc_emit_worker("media-op", "capabilities", "{}")
     }
-    if (sub == "convert" && av.len >= 4) {
-        let fmt = if (av.len >= 5) { av[4] } else { "" }
-        let mw = if (av.len >= 6) { av[5] } else { "0" }
-        let mh = if (av.len >= 7) { av[6] } else { "0" }
-        let q = if (av.len >= 8) { av[7] } else { "0.92" }
-        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"format\":\"${cc_json_escape(fmt)}\",\"max_width\":$mw,\"max_height\":$mh,\"quality\":$q}"
-        let res = cc_run_worker("media-op", "convert", args, "")
-        cc_println(res.1)
-        return if (res.0) { 0 } else { 1 }
-    }
-    if (sub == "resize" && av.len >= 5) {
-        let mh = if (av.len >= 6) { av[5] } else { "0" }
-        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"max_width\":${av[4]},\"max_height\":$mh}"
-        let res = cc_run_worker("media-op", "resize", args, "")
-        cc_println(res.1)
-        return if (res.0) { 0 } else { 1 }
-    }
-    if (sub == "strip-exif" && av.len >= 4) {
-        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\"}"
-        let res = cc_run_worker("media-op", "strip-exif", args, "")
-        cc_println(res.1)
-        return if (res.0) { 0 } else { 1 }
-    }
-    if (sub == "transcode" && av.len >= 4) {
-        let codec = if (av.len >= 5) { av[4] } else { "h264" }
-        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"codec\":\"${cc_json_escape(codec)}\"}"
-        let res = cc_run_worker("media-op", "transcode", args, "")
-        cc_println(res.1)
-        return if (res.0) { 0 } else { 1 }
-    }
-    if (sub == "trim" && av.len >= 6) {
-        let codec = if (av.len >= 7) { av[6] } else { "h264" }
-        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"start_sec\":${av[4]},\"duration_sec\":${av[5]},\"codec\":\"${cc_json_escape(codec)}\"}"
-        let res = cc_run_worker("media-op", "trim", args, "")
-        cc_println(res.1)
-        return if (res.0) { 0 } else { 1 }
-    }
-    if (sub == "extract-audio" && av.len >= 4) {
-        let fmt = if (av.len >= 5) { av[4] } else { "" }
-        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"format\":\"${cc_json_escape(fmt)}\"}"
-        let res = cc_run_worker("media-op", "extract-audio", args, "")
-        cc_println(res.1)
-        return if (res.0) { 0 } else { 1 }
-    }
-    if (sub == "normalize-audio" && av.len >= 4) {
-        let fmt = if (av.len >= 5) { av[4] } else { "" }
-        let tp = if (av.len >= 6) { av[5] } else { "-1.0" }
-        let tr = if (av.len >= 7) { av[6] } else { "-14.0" }
-        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"format\":\"${cc_json_escape(fmt)}\",\"target_peak_db\":$tp,\"target_rms_db\":$tr}"
-        let res = cc_run_worker("media-op", "normalize-audio", args, "")
-        cc_println(res.1)
-        return if (res.0) { 0 } else { 1 }
-    }
+    if (cc_media_convert_or_resize(sub, av) is .Some(rc1)) { return rc1 }
+    if (cc_media_av(sub, av) is .Some(rc2)) { return rc2 }
     cc_println("{\"ok\":false,\"executed\":false,\"error\":\"unknown_media_subcommand\",\"sub\":\"${cc_json_escape(sub)}\"}")
     1
 }
 
 // --- docs CLI ---
 
-priv fn cc_docs_pdf_and_checksum(sub: str, av: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
-    if (sub == "pdf-merge" && av.len >= 4) {
-        let ov = av.len >= 5 && av[4] == "overwrite"
-        let inputs = cc_split_csv_json_array(av[2])
-        let args = "{\"inputs\":$inputs,\"output\":\"${cc_json_escape(av[3])}\",\"overwrite\":$ov}"
-        let res = cc_run_worker("docs-op", "pdf-merge", args, "")
-        cc_println(res.1)
-        return .Some(if (res.0) { 0 } else { 1 })
-    }
-    if (sub == "pdf-split" && av.len >= 6) {
-        let ov = av.len >= 7 && av[6] == "overwrite"
-        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"start_page\":${av[4]},\"end_page\":${av[5]},\"overwrite\":$ov}"
-        let res = cc_run_worker("docs-op", "pdf-split", args, "")
-        cc_println(res.1)
-        return .Some(if (res.0) { 0 } else { 1 })
-    }
-    if (sub == "pdf-annotate" && av.len >= 7) {
-        let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"page\":${av[4]},\"kind\":\"${cc_json_escape(av[5])}\",\"text\":\"${cc_json_escape(av[6])}\"}"
-        let res = cc_run_worker("docs-op", "pdf-annotate", args, "")
-        cc_println(res.1)
-        return .Some(if (res.0) { 0 } else { 1 })
-    }
+priv fn cc_docs_pdf_redact(sub: str, av: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
     if (sub == "pdf-redact-preview" && av.len >= 3) {
         let txt_opt: Option<str> = try std.sys.Fs.read_text(av[2])
-        let content = if (txt_opt is .Some(t)) {
-            t
-        } else {
-            let ocr_args = "{\"input\":\"${cc_json_escape(av[2])}\"}"
-            let w = cc_run_worker("docs-op", "pdf-ocr", ocr_args, "")
-            w.1
+        let content = match (txt_opt) {
+            .Some(t) => t
+            .None => cc_run_worker("docs-op", "pdf-ocr", "{\"input\":\"${cc_json_escape(av[2])}\"}", "").1
         }
         let spans = specular_core.find_pii_redactions(content)
         let plan = specular_core.redaction_plan_preview(av[2], spans.view_of())
         let encoded = std.json.encode(plan)
         if (av.len >= 4) {
-            let _ = try std.sys.Fs.write_atomic(av[3], std.bytes.of_str(encoded).view_of())
+            let _ = std.sys.Fs.write_atomic(av[3], std.bytes.of_str(encoded).view_of()) catch { std.sys.IoError { .. } => {} }
         }
         cc_println("{\"ok\":true,\"executed\":true,\"spans\":${plan.items.len()},\"plan\":$encoded}")
         return .Some(0)
@@ -192,198 +168,136 @@ priv fn cc_docs_pdf_and_checksum(sub: str, av: [str]) -> Option<u8> needs { std.
         cc_println(res.1)
         return .Some(if (res.0) { 0 } else { 1 })
     }
+    .None
+}
+
+priv fn cc_docs_pdf_and_checksum(sub: str, av: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
+    if (sub == "pdf-merge" && av.len >= 4) {
+        let ov = av.len >= 5 && av[4] == "overwrite"
+        let inputs = cc_split_csv_json_array(av[2])
+        return .Some(cc_emit_worker("docs-op", "pdf-merge", "{\"inputs\":$inputs,\"output\":\"${cc_json_escape(av[3])}\",\"overwrite\":$ov}"))
+    }
+    if (sub == "pdf-split" && av.len >= 6) {
+        let ov = av.len >= 7 && av[6] == "overwrite"
+        return .Some(cc_emit_worker("docs-op", "pdf-split", "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"start_page\":${av[4]},\"end_page\":${av[5]},\"overwrite\":$ov}"))
+    }
+    if (sub == "pdf-annotate" && av.len >= 7) {
+        return .Some(cc_emit_worker("docs-op", "pdf-annotate", "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\",\"page\":${av[4]},\"kind\":\"${cc_json_escape(av[5])}\",\"text\":\"${cc_json_escape(av[6])}\"}"))
+    }
     if (sub == "checksum" && av.len >= 3) {
-        let args = "{\"input\":\"${cc_json_escape(av[2])}\"}"
-        let res = cc_run_worker("docs-op", "checksum", args, "")
-        cc_println(res.1)
-        return .Some(if (res.0) { 0 } else { 1 })
+        return .Some(cc_emit_worker("docs-op", "checksum", "{\"input\":\"${cc_json_escape(av[2])}\"}"))
+    }
+    cc_docs_pdf_redact(sub, av)
+}
+
+priv fn cc_read_bytes_or_err(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    let res = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
+            return .None
+        }
+    }
+    .Some(move res)
+}
+
+priv fn cc_read_text_or_err(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    if (raw_opt is .Some(t)) { return .Some(t) }
+    cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
+    .None
+}
+
+priv fn cc_docs_archive(sub: str, av: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
+    let lim = specular_core.archive_limits_default()
+    if ((sub == "zip-list" && av.len >= 3) || (sub == "zip-extract" && av.len >= 4)) {
+        let Some(bytes) = cc_read_bytes_or_err(av[2]) else { return .Some(1) }
+        match (specular_core.inspect_zip_guarded(bytes.view_of(), lim)) {
+            .Err(err) => {
+                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.archive_error_label(err)}\"}")
+                return .Some(1)
+            }
+            .Ok(entries) => {
+                if (sub == "zip-list") {
+                    cc_println("{\"ok\":true,\"executed\":true,\"count\":${entries.len()},\"entries\":${std.json.encode(entries)}}")
+                    return .Some(0)
+                }
+                return .Some(cc_emit_worker("docs-op", "zip-extract", "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\"}"))
+            }
+        }
+    }
+    if ((sub == "tar-list" && av.len >= 3) || (sub == "tar-extract" && av.len >= 4)) {
+        let Some(bytes) = cc_read_bytes_or_err(av[2]) else { return .Some(1) }
+        match (specular_core.inspect_tar_guarded(bytes.view_of(), lim)) {
+            .Err(err) => {
+                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.archive_error_label(err)}\"}")
+                return .Some(1)
+            }
+            .Ok(entries) => {
+                if (sub == "tar-list") {
+                    cc_println("{\"ok\":true,\"executed\":true,\"count\":${entries.len()},\"entries\":${std.json.encode(entries)}}")
+                    return .Some(0)
+                }
+                return .Some(cc_emit_worker("docs-op", "tar-extract", "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\"}"))
+            }
+        }
     }
     .None
 }
 
-priv fn cc_docs_archive_and_text(sub: str, av: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
-    let lim = specular_core.archive_limits_default()
-    if (sub == "zip-list" && av.len >= 3) {
-        let bytes = std.sys.Fs.read(av[2]) catch {
-            std.sys.IoError { .. } => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
-                return .Some(1)
-            }
-        }
-        match (specular_core.inspect_zip_guarded(bytes.view_of(), lim)) {
-            .Ok(entries) => {
-                cc_println("{\"ok\":true,\"executed\":true,\"count\":${entries.len()},\"entries\":${std.json.encode(entries)}}")
-                return .Some(0)
-            }
-            .Err(err) => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.archive_error_label(err)}\"}")
-                return .Some(1)
-            }
-        }
-    }
-    if (sub == "zip-extract" && av.len >= 4) {
-        let bytes = std.sys.Fs.read(av[2]) catch {
-            std.sys.IoError { .. } => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
-                return .Some(1)
-            }
-        }
-        match (specular_core.inspect_zip_guarded(bytes.view_of(), lim)) {
-            .Err(err) => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.archive_error_label(err)}\"}")
-                return .Some(1)
-            }
-            .Ok(_) => {
-                let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\"}"
-                let res = cc_run_worker("docs-op", "zip-extract", args, "")
-                cc_println(res.1)
-                return .Some(if (res.0) { 0 } else { 1 })
-            }
-        }
-    }
-    if (sub == "tar-list" && av.len >= 3) {
-        let bytes = std.sys.Fs.read(av[2]) catch {
-            std.sys.IoError { .. } => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
-                return .Some(1)
-            }
-        }
-        match (specular_core.inspect_tar_guarded(bytes.view_of(), lim)) {
-            .Ok(entries) => {
-                cc_println("{\"ok\":true,\"executed\":true,\"count\":${entries.len()},\"entries\":${std.json.encode(entries)}}")
-                return .Some(0)
-            }
-            .Err(err) => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.archive_error_label(err)}\"}")
-                return .Some(1)
-            }
-        }
-    }
-    if (sub == "tar-extract" && av.len >= 4) {
-        let bytes = std.sys.Fs.read(av[2]) catch {
-            std.sys.IoError { .. } => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
-                return .Some(1)
-            }
-        }
-        match (specular_core.inspect_tar_guarded(bytes.view_of(), lim)) {
-            .Err(err) => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.archive_error_label(err)}\"}")
-                return .Some(1)
-            }
-            .Ok(_) => {
-                let args = "{\"input\":\"${cc_json_escape(av[2])}\",\"output\":\"${cc_json_escape(av[3])}\"}"
-                let res = cc_run_worker("docs-op", "tar-extract", args, "")
-                cc_println(res.1)
-                return .Some(if (res.0) { 0 } else { 1 })
-            }
-        }
-    }
+priv fn cc_docs_yaml_and_diff(sub: str, av: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } {
     if (sub == "yaml-to-json" && av.len >= 3) {
-        let raw_opt: Option<str> = try std.sys.Fs.read_text(av[2])
-        let raw = match (raw_opt) {
-            .Some(t) => t
-            .None => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
-                return .Some(1)
-            }
-        }
+        let Some(raw) = cc_read_text_or_err(av[2]) else { return .Some(1) }
         match (specular_core.yaml_to_json_str(raw)) {
             .Ok(j) => {
                 if (av.len >= 4) {
-                    let _ = try std.sys.Fs.write_atomic(av[3], std.bytes.of_str(j).view_of())
+                    let _ = std.sys.Fs.write_atomic(av[3], std.bytes.of_str(j).view_of()) catch { std.sys.IoError { .. } => {} }
                 }
                 cc_println(j)
                 return .Some(0)
             }
-            .Err(err) => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"$err\"}")
-                return .Some(1)
-            }
+            .Err(err) => { cc_println("{\"ok\":false,\"executed\":false,\"error\":\"$err\"}"); return .Some(1) }
         }
     }
     if (sub == "json-to-yaml" && av.len >= 3) {
-        let raw_opt: Option<str> = try std.sys.Fs.read_text(av[2])
-        let raw = match (raw_opt) {
-            .Some(t) => t
-            .None => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
-                return .Some(1)
-            }
-        }
+        let Some(raw) = cc_read_text_or_err(av[2]) else { return .Some(1) }
         let pretty: Option<str> = try std.json.format_pretty(raw)
-        let out_txt = match (pretty) {
-            .Some(p) => p
-            .None => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"invalid_json\"}")
-                return .Some(1)
-            }
+        let Some(out_txt) = pretty else { cc_println("{\"ok\":false,\"executed\":false,\"error\":\"invalid_json\"}"); return .Some(1) }
+        let dest = if (av.len >= 4) { av[3] } else { "" }
+        if (!dest.is_empty()) {
+            let _ = std.sys.Fs.write_atomic(dest, std.bytes.of_str(out_txt).view_of()) catch { std.sys.IoError { .. } => {} }
         }
-        if (av.len >= 4) {
-            let _ = try std.sys.Fs.write_atomic(av[3], std.bytes.of_str(out_txt).view_of())
-        }
-        cc_println("{\"ok\":true,\"executed\":true,\"format\":\"json-normalized-yaml\",\"output\":\"${cc_json_escape(if (av.len >= 4) { av[3] } else { "" })}\",\"text\":\"${cc_json_escape(out_txt)}\"}")
+        cc_println("{\"ok\":true,\"executed\":true,\"format\":\"json-normalized-yaml\",\"output\":\"${cc_json_escape(dest)}\",\"text\":\"${cc_json_escape(out_txt)}\"}")
         return .Some(0)
     }
     if (sub == "diff" && av.len >= 4) {
-        let a_opt: Option<str> = try std.sys.Fs.read_text(av[2])
-        let b_opt: Option<str> = try std.sys.Fs.read_text(av[3])
-        let a_txt = match (a_opt) {
-            .Some(t) => t
-            .None => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
-                return .Some(1)
-            }
-        }
-        let b_txt = match (b_opt) {
-            .Some(t) => t
-            .None => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
-                return .Some(1)
-            }
-        }
-        let diff = specular_core.unified_diff_lines(specular_core.DiffInput {
-            old_name: av[2].clone()
-            new_name: av[3].clone()
-            old_text: a_txt
-            new_text: b_txt
-        })
+        let Some(a_txt) = cc_read_text_or_err(av[2]) else { return .Some(1) }
+        let Some(b_txt) = cc_read_text_or_err(av[3]) else { return .Some(1) }
+        let diff = specular_core.unified_diff_lines(specular_core.DiffInput { old_name: av[2].clone(), new_name: av[3].clone(), old_text: a_txt, new_text: b_txt })
         cc_println("{\"ok\":true,\"executed\":true,\"diff\":\"${cc_json_escape(diff)}\"}")
         return .Some(0)
     }
+    .None
+}
+
+priv fn cc_docs_b64(sub: str, av: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } {
     if (sub == "base64-encode" && av.len >= 3) {
-        let bytes = std.sys.Fs.read(av[2]) catch {
-            std.sys.IoError { .. } => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
-                return .Some(1)
-            }
-        }
+        let Some(bytes) = cc_read_bytes_or_err(av[2]) else { return .Some(1) }
         let enc = specular_core.base64_encode_bytes(bytes.view_of())
         if (av.len >= 4) {
-            let _ = try std.sys.Fs.write_atomic(av[3], std.bytes.of_str(enc).view_of())
+            let _ = std.sys.Fs.write_atomic(av[3], std.bytes.of_str(enc).view_of()) catch { std.sys.IoError { .. } => {} }
         }
         cc_println("{\"ok\":true,\"executed\":true,\"base64\":\"$enc\"}")
         return .Some(0)
     }
     if (sub == "base64-decode" && av.len >= 4) {
-        let raw_opt: Option<str> = try std.sys.Fs.read_text(av[2])
-        let raw = match (raw_opt) {
-            .Some(t) => t
-            .None => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"file_not_found\"}")
-                return .Some(1)
-            }
-        }
+        let Some(raw) = cc_read_text_or_err(av[2]) else { return .Some(1) }
         match (specular_core.base64_decode_str(raw.trim())) {
             .Ok(decoded) => {
                 let wrote = (try std.sys.Fs.write_atomic(av[3], decoded.view_of())).is_ok()
                 cc_println("{\"ok\":$wrote,\"executed\":$wrote,\"bytes\":${decoded.len()},\"output\":\"${cc_json_escape(av[3])}\"}")
                 return .Some(if (wrote) { 0 } else { 1 })
             }
-            .Err(err) => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"$err\"}")
-                return .Some(1)
-            }
+            .Err(err) => { cc_println("{\"ok\":false,\"executed\":false,\"error\":\"$err\"}"); return .Some(1) }
         }
     }
     .None
@@ -397,15 +311,13 @@ pub fn dispatch_docs_cli(av: [str], _data_dir: str) -> u8 needs { std.sys.Fs, st
     let sub = av[1]
     if (sub == "capabilities") {
         let lim = specular_core.archive_limits_default()
-        cc_println("{\"ok\":true,\"descriptor_only\":true,\"executed\":false,\"op\":\"docs\",\"max_entries\":${lim.max_entries},\"max_total_bytes\":${lim.max_total_bytes}}")
+        cc_println("{\"ok\":true,\"status\":\"capability_descriptor\",\"descriptor_only\":true,\"executed\":false,\"op\":\"docs\",\"max_entries\":${lim.max_entries},\"max_total_bytes\":${lim.max_total_bytes}}")
         return 0
     }
-    if (cc_docs_pdf_and_checksum(sub, av) is .Some(rc1)) {
-        return rc1
-    }
-    if (cc_docs_archive_and_text(sub, av) is .Some(rc2)) {
-        return rc2
-    }
+    if (cc_docs_pdf_and_checksum(sub, av) is .Some(rc1)) { return rc1 }
+    if (cc_docs_archive(sub, av) is .Some(rc2)) { return rc2 }
+    if (cc_docs_yaml_and_diff(sub, av) is .Some(rc3)) { return rc3 }
+    if (cc_docs_b64(sub, av) is .Some(rc4)) { return rc4 }
     cc_println("{\"ok\":false,\"executed\":false,\"error\":\"unknown_docs_subcommand\",\"sub\":\"${cc_json_escape(sub)}\"}")
     1
 }
@@ -492,6 +404,77 @@ pub fn save_automation_store(data_dir: str, store: AutomationStore) -> bool need
     (try std.sys.Fs.write_atomic(p, bytes.view_of())).is_ok()
 }
 
+priv fn cc_find_rule(rules: [specular_core.TriggerRule], rule_id: str) -> Option<specular_core.TriggerRule> {
+    for i in 0u64..rules.len {
+        if (rules[i].rule_id == rule_id) {
+            return .Some(rules[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn cc_stamp_automation_outputs(data_dir: str, run_id: str, fallback_digest: str, mut ledger: specular_core.TriggerLedger) needs { std.sys.Fs, NativeHost } {
+    let loaded = load_pipeline_run(data_dir, run_id)
+    let Some(pst) = loaded else { return }
+    for ai in 0u64..pst.artifacts.len() {
+        let out_path = pst.artifacts[ai].output_path.clone()
+        let out_digest = fallback_digest.clone()
+        let hash_res = cc_run_worker("sha256", out_path, "", "")
+        if (hash_res.0 && hash_res.1.contains("\"sha256\":\"")) {
+            let parts = hash_res.1.split("\"sha256\":\"")
+            if (parts.len() >= 2) {
+                let tail = parts[1].split("\"")
+                if (tail.len() >= 1 && !tail[0].is_empty()) {
+                    out_digest = tail[0].clone()
+                }
+            }
+        }
+        specular_core.trigger_ledger_record_self_write(mut ledger, out_path, 0, out_digest)
+    }
+}
+
+priv fn cc_automation_trigger(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
+    let store = load_automation_store(data_dir)
+    let rule_id = av[2]
+    let path = av[3]
+    let inode = cc_parse_u64(av[4], 1)
+    let digest = av[5]
+    let out_dir = if (av.len >= 7) { av[6] } else { std.path.join(data_dir, "automation-out") }
+    let Some(rule) = cc_find_rule(store.rules.view_of(), rule_id) else {
+        cc_println("{\"ok\":false,\"executed\":false,\"error\":\"rule_not_found\",\"rule_id\":\"${cc_json_escape(rule_id)}\"}")
+        return 1
+    }
+    let ev = specular_core.TriggerEvent {
+        kind: .FolderWatch
+        path: path.clone()
+        inode: inode
+        content_digest: digest.clone()
+        timestamp_ms: store.ledger.fired_count + 1
+    }
+    let dec = specular_core.evaluate_trigger(rule, ev, mut store.ledger)
+    if (dec == .SuppressSelfWrite) {
+        let _ = save_automation_store(data_dir, store)
+        cc_println("{\"ok\":true,\"executed\":false,\"decision\":\"SuppressSelfWrite\",\"own_write_suppressed\":true,\"duplicate_suppressed\":false}")
+        return 0
+    }
+    if (dec == .SuppressDuplicate) {
+        let _ = save_automation_store(data_dir, store)
+        cc_println("{\"ok\":true,\"executed\":false,\"decision\":\"SuppressDuplicate\",\"own_write_suppressed\":false,\"duplicate_suppressed\":true}")
+        return 0
+    }
+    if (dec != .Fire) {
+        let _ = save_automation_store(data_dir, store)
+        cc_println("{\"ok\":false,\"executed\":false,\"decision\":\"$dec\",\"own_write_suppressed\":false,\"duplicate_suppressed\":false}")
+        return 1
+    }
+    let run_id = "auto-${rule_id}-${inode}"
+    let pipe_res = run_pipeline_with_options(data_dir, run_id, path, out_dir, 0, 0, false)
+    cc_stamp_automation_outputs(data_dir, run_id, digest, mut store.ledger)
+    let _ = save_automation_store(data_dir, store)
+    cc_println("{\"ok\":${pipe_res.0},\"executed\":true,\"decision\":\"Fire\",\"own_write_suppressed\":false,\"duplicate_suppressed\":false,\"run_id\":\"${cc_json_escape(run_id)}\"}")
+    if (pipe_res.0) { 0 } else { 1 }
+}
+
 pub fn dispatch_automation_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
     if (av.len < 2) {
         cc_println("{\"ok\":false,\"executed\":false,\"error\":\"missing_automation_subcommand\"}")
@@ -525,79 +508,7 @@ pub fn dispatch_automation_cli(av: [str], data_dir: str) -> u8 needs { std.sys.F
         return if (ok) { 0 } else { 1 }
     }
     if (sub == "trigger" && av.len >= 6) {
-        let store = load_automation_store(data_dir)
-        let rule_id = av[2]
-        let path = av[3]
-        let inode = cc_parse_u64(av[4], 1)
-        let digest = av[5]
-        let out_dir = if (av.len >= 7) { av[6] } else { std.path.join(data_dir, "automation-out") }
-
-        let matched: Option<specular_core.TriggerRule> = .None
-        for i in 0u64..store.rules.len() {
-            if (store.rules[i].rule_id == rule_id) {
-                matched = .Some(store.rules[i].clone())
-                break
-            }
-        }
-        let rule = match (matched) {
-            .Some(r) => r
-            .None => {
-                cc_println("{\"ok\":false,\"executed\":false,\"error\":\"rule_not_found\",\"rule_id\":\"${cc_json_escape(rule_id)}\"}")
-                return 1
-            }
-        }
-        let ev = specular_core.TriggerEvent {
-            kind: .FolderWatch
-            path: path.clone()
-            inode: inode
-            content_digest: digest.clone()
-            timestamp_ms: store.ledger.fired_count + 1
-        }
-        let dec = specular_core.evaluate_trigger(rule, ev, mut store.ledger)
-        if (dec == .SuppressSelfWrite) {
-            let _ = save_automation_store(data_dir, store)
-            cc_println("{\"ok\":true,\"executed\":false,\"decision\":\"SuppressSelfWrite\",\"own_write_suppressed\":true,\"duplicate_suppressed\":false}")
-            return 0
-        }
-        if (dec == .SuppressDuplicate) {
-            let _ = save_automation_store(data_dir, store)
-            cc_println("{\"ok\":true,\"executed\":false,\"decision\":\"SuppressDuplicate\",\"own_write_suppressed\":false,\"duplicate_suppressed\":true}")
-            return 0
-        }
-        if (dec != .Fire) {
-            let _ = save_automation_store(data_dir, store)
-            cc_println("{\"ok\":false,\"executed\":false,\"decision\":\"$dec\",\"own_write_suppressed\":false,\"duplicate_suppressed\":false}")
-            return 1
-        }
-        let run_id = "auto-${rule_id}-${inode}"
-        let pipe_res = run_pipeline_with_options(data_dir, run_id, path, out_dir, 0, 0, false)
-        // Stamp emitted outputs using their actual content digest so watching out_dir never triggers a loop.
-        let loaded = load_pipeline_run(data_dir, run_id)
-        if (loaded is .Some(pst)) {
-            for ai in 0u64..pst.artifacts.len() {
-                let out_path = pst.artifacts[ai].output_path.clone()
-                let out_digest = digest.clone()
-                let hash_res = cc_run_worker("sha256", out_path, "", "")
-                if (hash_res.0 && hash_res.1.contains("\"sha256\":\"")) {
-                    let parts = hash_res.1.split("\"sha256\":\"")
-                    if (parts.len() >= 2) {
-                        let tail = parts[1].split("\"")
-                        if (tail.len() >= 1 && !tail[0].is_empty()) {
-                            out_digest = tail[0].clone()
-                        }
-                    }
-                }
-                specular_core.trigger_ledger_record_self_write(
-                    mut store.ledger,
-                    out_path,
-                    0,
-                    out_digest,
-                )
-            }
-        }
-        let _ = save_automation_store(data_dir, store)
-        cc_println("{\"ok\":${pipe_res.0},\"executed\":true,\"decision\":\"Fire\",\"own_write_suppressed\":false,\"duplicate_suppressed\":false,\"run_id\":\"${cc_json_escape(run_id)}\"}")
-        return if (pipe_res.0) { 0 } else { 1 }
+        return cc_automation_trigger(av, data_dir)
     }
     cc_println("{\"ok\":false,\"executed\":false,\"error\":\"unknown_automation_subcommand\",\"sub\":\"${cc_json_escape(sub)}\"}")
     1

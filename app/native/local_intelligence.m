@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreML/CoreML.h>
 #import <sys/statvfs.h>
+#import "worker_supervisor.h"
 
 static double specular_root_free_gb(void) {
     struct statvfs st;
@@ -16,20 +17,13 @@ static double specular_root_free_gb(void) {
 }
 
 static NSString *specular_run_seat_status(void) {
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
-    task.arguments = @[@"anvil-seat", @"lease", @"status"];
-    NSPipe *out = [NSPipe pipe];
-    task.standardOutput = out;
-    task.standardError = [NSPipe pipe];
-    NSError *err = nil;
-    if (![task launchAndReturnError:&err]) {
+    SpecularSupervisorOptions *opts = [[SpecularSupervisorOptions alloc] init];
+    opts.timeoutSeconds = 5.0;
+    SpecularSupervisorResult *res = SpecularSupervisorRun(@"/usr/bin/env", @[@"anvil-seat", @"lease", @"status"], opts);
+    if (!res.ok) {
         return @"unknown";
     }
-    [task waitUntilExit];
-    NSData *data = [[out fileHandleForReading] readDataToEndOfFile];
-    NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
-    return [str stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return [res.stdoutString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
 static uint64_t specular_dir_size_bytes(NSString *dirPath) {

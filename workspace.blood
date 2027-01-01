@@ -1,4 +1,8 @@
 Workspace {
     toolchain: "0.0.29"
     members: ["core", "app"]
+    grants: [
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

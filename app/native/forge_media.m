@@ -706,6 +706,7 @@ NSString *SpecularMediaDispatchWorkerJSON(NSString *subOp, NSString *argsJson, B
     if ([op isEqualToString:@"capabilities"]) {
         NSString *base = SpecularMediaProbeCapabilitiesJSON();
         NSMutableDictionary *d = [sm_parse_json_dict(base) mutableCopy];
+        d[@"status"] = @"capability_descriptor";
         d[@"descriptor_only"] = @(YES);
         d[@"executed"] = @(NO);
         if (okOut) *okOut = [d[@"ok"] boolValue];

@@ -501,11 +501,11 @@ pub fn main() -> u8 {
             let flag = av[0]
             if (flag == "--version" || flag == "-V") {
                 let g = NativeHost.glass_supported()
-                println_out("Specular ${specular_core.version()} (Blood 0.0.28, macOS Liquid Glass=$g)")
+                println_out("Specular ${specular_core.version()} (Blood 0.0.29, macOS Liquid Glass=$g)")
                 return 0
             }
             if (flag == "--help" || flag == "-h") {
-                println_out("Specular ${specular_core.version()} — Native Blood 0.0.28 + macOS 27 Liquid Glass workspace engine")
+                println_out("Specular ${specular_core.version()} — Native Blood 0.0.29 + macOS 27 Liquid Glass workspace engine")
                 println_out("Usage: Specular [--daemon | --open-hud | --after-workflow | --worker <op> ... | --state <cmd> ... | --self-test | --version | action | ext | shortcut-bridge | pipeline | memory | intent | docs | media | continuum | echo | retrieval-eval | policy | context | journal | automation]")
                 return 0
             }

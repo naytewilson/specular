@@ -330,77 +330,67 @@ pub fn compensate_pipeline_run(data_dir: str, run_id: str) -> (bool, str) needs 
     (ok, "{\"ok\":$ok,\"executed\":$ok,\"run_id\":\"${pr_json_escape(run_id)}\",\"status\":\"compensated\",\"rolled_back\":$rolled_back}")
 }
 
+priv fn pr_dispatch_plan(sub: str) -> Option<u8> needs { std.sys.Stdio } {
+    if (sub != "compile" && sub != "dry-run") { return .None }
+    let g = specular_core.build_screenshot_studio_pipeline()
+    match (specular_core.validate_and_compile(g)) {
+        .Err(err) => {
+            pr_println("{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.pipeline_error_label(err)}\"}")
+            .Some(1)
+        }
+        .Ok(plan) => {
+            if (sub == "compile") {
+                let encoded = specular_core.emit_dry_run_plan_json(plan)
+                pr_println("{\"ok\":true,\"status\":\"capability_descriptor\",\"descriptor_only\":true,\"executed\":false,\"plan\":$encoded}")
+            } else {
+                let txt = specular_core.emit_dry_run_plan_text(plan)
+                pr_println("{\"ok\":true,\"status\":\"capability_descriptor\",\"descriptor_only\":true,\"executed\":false,\"text\":\"${pr_json_escape(txt)}\"}")
+            }
+            .Some(0)
+        }
+    }
+}
+
+priv fn pr_dispatch_run(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
+    let input_p = av[2]
+    let out_dir = av[3]
+    let run_id = "run-default"
+    let fail_after: i64 = 0
+    let cancel_after: i64 = 0
+    let i: u64 = 4
+    while (i < av.len) {
+        if (av[i] == "--run-id" && i + 1 < av.len) {
+            run_id = av[i + 1].clone(); i += 2
+        } else if (av[i] == "--fail-after-step" && i + 1 < av.len) {
+            fail_after = pr_parse_i64(av[i + 1], 0); i += 2
+        } else if (av[i] == "--cancel-after-step" && i + 1 < av.len) {
+            cancel_after = pr_parse_i64(av[i + 1], 0); i += 2
+        } else {
+            i += 1
+        }
+    }
+    let res = run_pipeline_with_options(data_dir, run_id, input_p, out_dir, fail_after, cancel_after, false)
+    pr_println(res.1)
+    if (res.0) { 0 } else { 1 }
+}
+
 pub fn dispatch_pipeline_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, NativeHost } {
     if (av.len < 2) {
         pr_println("{\"ok\":false,\"executed\":false,\"error\":\"missing_pipeline_subcommand\"}")
         return 2
     }
     let sub = av[1]
-    if (sub == "compile") {
-        let g = specular_core.build_screenshot_studio_pipeline()
-        match (specular_core.validate_and_compile(g)) {
-            .Ok(plan) => {
-                let encoded = specular_core.emit_dry_run_plan_json(plan)
-                pr_println("{\"ok\":true,\"descriptor_only\":true,\"executed\":false,\"plan\":$encoded}")
-                return 0
-            }
-            .Err(err) => {
-                pr_println("{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.pipeline_error_label(err)}\"}")
-                return 1
-            }
-        }
-    }
-    if (sub == "dry-run") {
-        let g = specular_core.build_screenshot_studio_pipeline()
-        match (specular_core.validate_and_compile(g)) {
-            .Ok(plan) => {
-                let txt = specular_core.emit_dry_run_plan_text(plan)
-                pr_println("{\"ok\":true,\"descriptor_only\":true,\"executed\":false,\"text\":\"${pr_json_escape(txt)}\"}")
-                return 0
-            }
-            .Err(err) => {
-                pr_println("{\"ok\":false,\"executed\":false,\"error\":\"${specular_core.pipeline_error_label(err)}\"}")
-                return 1
-            }
-        }
-    }
-    if (sub == "run" && av.len >= 4) {
-        let input_p = av[2]
-        let out_dir = av[3]
-        let run_id = "run-default"
-        let fail_after: i64 = 0
-        let cancel_after: i64 = 0
-        let i: u64 = 4
-        while (i < av.len) {
-            if (av[i] == "--run-id" && i + 1 < av.len) {
-                run_id = av[i + 1].clone()
-                i += 2
-            } else if (av[i] == "--fail-after-step" && i + 1 < av.len) {
-                fail_after = pr_parse_i64(av[i + 1], 0)
-                i += 2
-            } else if (av[i] == "--cancel-after-step" && i + 1 < av.len) {
-                cancel_after = pr_parse_i64(av[i + 1], 0)
-                i += 2
-            } else {
-                i += 1
-            }
-        }
-        let res = run_pipeline_with_options(data_dir, run_id, input_p, out_dir, fail_after, cancel_after, false)
-        pr_println(res.1)
-        return if (res.0) { 0 } else { 1 }
-    }
+    if (pr_dispatch_plan(sub) is .Some(rc)) { return rc }
+    if (sub == "run" && av.len >= 4) { return pr_dispatch_run(av, data_dir) }
     if (sub == "resume" && av.len >= 3) {
         let res = run_pipeline_with_options(data_dir, av[2], "", "", 0, 0, true)
         pr_println(res.1)
         return if (res.0) { 0 } else { 1 }
     }
     if (sub == "cancel" && av.len >= 3) {
-        let st = match (load_pipeline_run(data_dir, av[2])) {
-            .Some(s) => s
-            .None => {
-                pr_println("{\"ok\":false,\"executed\":false,\"error\":\"pipeline_run_not_found\"}")
-                return 1
-            }
+        let Some(st) = load_pipeline_run(data_dir, av[2]) else {
+            pr_println("{\"ok\":false,\"executed\":false,\"error\":\"pipeline_run_not_found\"}")
+            return 1
         }
         st.status = "cancelled"
         let ok = save_pipeline_run(data_dir, st)
@@ -413,13 +403,12 @@ pub fn dispatch_pipeline_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs,
         return if (res.0) { 0 } else { 1 }
     }
     if (sub == "status" && av.len >= 3) {
-        let loaded = load_pipeline_run(data_dir, av[2])
-        if (loaded is .Some(st)) {
-            pr_println(std.json.encode(st))
-            return 0
+        let Some(st) = load_pipeline_run(data_dir, av[2]) else {
+            pr_println("{\"ok\":false,\"executed\":false,\"error\":\"pipeline_run_not_found\"}")
+            return 1
         }
-        pr_println("{\"ok\":false,\"executed\":false,\"error\":\"pipeline_run_not_found\"}")
-        return 1
+        pr_println(std.json.encode(st))
+        return 0
     }
     pr_println("{\"ok\":false,\"executed\":false,\"error\":\"unknown_pipeline_subcommand\",\"sub\":\"${pr_json_escape(sub)}\"}")
     1

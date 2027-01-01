@@ -614,12 +614,28 @@ priv fn echo_revoke_source(data_dir: str, src: str) -> (u64, u64) needs { std.sy
     (r_rm, d_rm)
 }
 
+priv fn echo_text_has_secret_marker(text: str) -> bool {
+    text.contains("ssh-rsa")
+        || text.contains("-----BEGIN")
+        || text.contains("AKIA")
+        || text.contains("ghp_")
+        || text.contains("sk-")
+}
+
 priv fn echo_clip_pin_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if (av.len < 4) {
         ce_println(ce_err("usage: echo clip-pin <clip_id> <text> [privacy] [created_ms]"))
         return 1
     }
     let priv_raw = if (av.len >= 5) { av[4] } else { "Public" }
+    let clip_text = av[3]
+    if (priv_raw == "Credential" || echo_text_has_secret_marker(clip_text)) {
+        let store = load_echo_store(data_dir)
+        store.denied_retention_count += 1
+        let _ = save_echo_store(data_dir, mut store)
+        ce_println("{\"ok\":false,\"executed\":false,\"op\":\"echo\",\"sub\":\"clip-pin\",\"status\":\"DeniedCredential\",\"bytes_retained\":0}")
+        return 1
+    }
     let priv_opt = echo_parse_privacy(priv_raw)
     let privacy = match (priv_opt) {
         .Some(p) => p
@@ -630,7 +646,7 @@ priv fn echo_clip_pin_cli(av: [str], data_dir: str) -> u8 needs { std.sys.Fs, st
     }
     let created_ms = if (av.len >= 6) { ce_parse_u64(av[5], 1000) } else { 1000 }
     let store = load_echo_store(data_dir)
-    let st = specular_core.echo_clip_add(mut store.clipboard, av[2], av[3], privacy, true, created_ms)
+    let st = specular_core.echo_clip_add(mut store.clipboard, av[2], clip_text, privacy, true, created_ms)
     if (st != .Stored) {
         store.denied_retention_count += 1
         let _ = save_echo_store(data_dir, mut store)
