@@ -1,0 +1,299 @@
+namespace specular_core
+
+// I02: Echo deterministic repeated-action subsequence miner + opt-in clipboard manager.
+// Hard guarantees:
+//   - STRICTLY ZERO keystroke recording (no keystroke types or APIs).
+//   - Sensitive and Excluded receipts/clips are discarded before mining or storage.
+//   - Draft workflows ALWAYS start with approved: false and require permission recheck.
+
+pub const ECHO_CLIP_CAP: u64 = 64
+
+@derive(std.Json, Eq, Show)
+pub struct EchoActionReceipt {
+    pub receipt_id: str
+    pub action_id: str
+    pub target_path: str
+    pub target_ext: str
+    pub privacy_class: MemoryPrivacyTier
+    pub permission_tag: str
+    pub timestamp_ms: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EchoDraftStep {
+    pub action_id: str
+    pub param_ext_hint: str
+    pub permission_tag: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EchoDraftWorkflow {
+    pub workflow_id: str
+    pub title: str
+    pub steps: Vec<EchoDraftStep>
+    pub occurrences: u64
+    pub approved: bool
+    pub requires_recheck: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EchoClipItem {
+    pub clip_id: str
+    pub clean_text: str
+    pub pinned: bool
+    pub created_ms: u64
+    pub privacy_class: MemoryPrivacyTier
+}
+
+@derive(std.Json)
+pub struct EchoClipboardStore {
+    pub items: Vec<EchoClipItem>
+    pub cap: u64
+    pub denied_count: u64
+}
+
+priv fn echo_perm_granted(perm: str, granted: [str]) -> bool {
+    if (perm.is_empty()) {
+        return true
+    }
+    for i in 0u64..granted.len {
+        if (granted[i] == perm) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn echo_filter_allowed(receipts: [EchoActionReceipt]) -> Vec<EchoActionReceipt> {
+    let clean: Vec<EchoActionReceipt> = []
+    for i in 0u64..receipts.len {
+        if (memory_privacy_allowed(receipts[i].privacy_class)) {
+            clean.push(receipts[i].clone())
+        }
+    }
+    clean
+}
+
+priv fn echo_subseq_matches(clean: [EchoActionReceipt], start_a: u64, start_b: u64, len: u64) -> bool {
+    for k in 0u64..len {
+        if (clean[start_a + k].action_id != clean[start_b + k].action_id) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn echo_count_nonoverlapping(clean: [EchoActionReceipt], pattern_start: u64, len: u64) -> u64 {
+    let count: u64 = 0
+    let pos: u64 = 0
+    let limit = clean.len
+    while (pos + len <= limit) {
+        if (echo_subseq_matches(clean, pattern_start, pos, len)) {
+            count += 1
+            pos += len
+        } else {
+            pos += 1
+        }
+    }
+    count
+}
+
+priv fn echo_pattern_key(clean: [EchoActionReceipt], start: u64, len: u64) -> str {
+    let out = ""
+    for k in 0u64..len {
+        if (k > 0) {
+            out.push("->")
+        }
+        out.push(clean[start + k].action_id)
+    }
+    out
+}
+
+priv fn echo_key_seen(seen: [str], key: str) -> bool {
+    for i in 0u64..seen.len {
+        if (seen[i] == key) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn echo_build_draft(clean: [EchoActionReceipt], start: u64, len: u64, count: u64, key: str) -> EchoDraftWorkflow {
+    let steps: Vec<EchoDraftStep> = []
+    for k in 0u64..len {
+        let r = clean[start + k]
+        let hint = if (r.target_ext.trim().is_empty()) { "any" } else { r.target_ext.clone() }
+        steps.push(EchoDraftStep {
+            action_id: r.action_id.clone()
+            param_ext_hint: hint
+            permission_tag: r.permission_tag.clone()
+        })
+    }
+    EchoDraftWorkflow {
+        workflow_id: "echo-${key}"
+        title: "Draft: ${key}"
+        steps: move steps
+        occurrences: count
+        approved: false
+        requires_recheck: true
+    }
+}
+
+pub fn echo_mine_repeated_workflows(
+    receipts: [EchoActionReceipt],
+    min_reps: u64,
+    min_len: u64,
+    max_len: u64
+) -> Vec<EchoDraftWorkflow> {
+    let drafts: Vec<EchoDraftWorkflow> = []
+    let clean = echo_filter_allowed(receipts)
+    if (clean.len() < min_len || min_reps == 0 || min_len == 0) {
+        return drafts
+    }
+    let seen: Vec<str> = []
+    // Prefer longest repeated sequences first for crisp workflow capture.
+    let upper = std.num.min(max_len, clean.len())
+    let len = upper
+    while (len >= min_len) {
+        let start: u64 = 0
+        while (start + len <= clean.len()) {
+            let key = echo_pattern_key(clean.view_of(), start, len)
+            if (!echo_key_seen(seen.view_of(), key)) {
+                let count = echo_count_nonoverlapping(clean.view_of(), start, len)
+                if (count >= min_reps) {
+                    seen.push(key.clone())
+                    drafts.push(echo_build_draft(clean.view_of(), start, len, count, key))
+                }
+            }
+            start += 1
+        }
+        if (len == min_len) {
+            break
+        }
+        len -= 1
+    }
+    drafts
+}
+
+pub fn echo_approve_workflow(mut wf: EchoDraftWorkflow, granted_permissions: [str]) -> bool {
+    for i in 0u64..wf.steps.len() {
+        if (!echo_perm_granted(wf.steps[i].permission_tag, granted_permissions)) {
+            return false
+        }
+    }
+    wf.approved = true
+    wf.requires_recheck = false
+    true
+}
+
+pub fn echo_can_replay(wf: EchoDraftWorkflow, granted_permissions: [str]) -> bool {
+    if (!wf.approved) {
+        return false
+    }
+    for i in 0u64..wf.steps.len() {
+        if (!echo_perm_granted(wf.steps[i].permission_tag, granted_permissions)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn echo_strip_ansi(raw: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let n = raw.len()
+    while (i < n) {
+        let b = raw.byte(i)
+        if (b == 27 && i + 1 < n && raw.byte(i + 1) == 91) {
+            // Skip CSI escape sequence ESC [ ... final byte (0x40..0x7E)
+            i += 2
+            while (i < n) {
+                let c = raw.byte(i)
+                i += 1
+                if (c >= 64 && c <= 126) {
+                    break
+                }
+            }
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn echo_strip_ansi_and_tracking(raw: str) -> str {
+    let no_ansi = echo_strip_ansi(raw)
+    scrub_clipboard_text(no_ansi)
+}
+
+pub fn echo_clipboard_new() -> EchoClipboardStore {
+    let items: Vec<EchoClipItem> = []
+    EchoClipboardStore {
+        items: move items
+        cap: ECHO_CLIP_CAP
+        denied_count: 0
+    }
+}
+
+pub fn echo_clip_add(
+    mut store: EchoClipboardStore,
+    clip_id: str,
+    raw_text: str,
+    privacy: MemoryPrivacyTier,
+    pinned: bool,
+    created_ms: u64
+) -> MemoryIngestStatus {
+    match (privacy) {
+        .Sensitive => {
+            store.denied_count = store.denied_count + 1
+            return .DeniedSensitive
+        }
+        .Excluded => {
+            store.denied_count = store.denied_count + 1
+            return .DeniedExcluded
+        }
+        .Public => {}
+        .Standard => {}
+    }
+    let clean = echo_strip_ansi_and_tracking(raw_text)
+    if (clean.trim().is_empty()) {
+        return .DeniedEmpty
+    }
+    let item = EchoClipItem {
+        clip_id: clip_id.clone()
+        clean_text: move clean
+        pinned: pinned
+        created_ms: created_ms
+        privacy_class: privacy
+    }
+    let next: Vec<EchoClipItem> = []
+    next.push(move item)
+    let limit = if (store.cap > 0 && store.cap <= ECHO_CLIP_CAP) { store.cap } else { ECHO_CLIP_CAP }
+    for i in 0u64..store.items.len() {
+        if (store.items[i].clip_id == clip_id) {
+            continue
+        }
+        if (next.len() < limit || store.items[i].pinned) {
+            next.push(store.items[i].clone())
+        }
+    }
+    store.items = move next
+    .Stored
+}
+
+pub fn echo_clip_batch_format(clips: [str], separator: str) -> str {
+    let out = ""
+    let wrote = false
+    for i in 0u64..clips.len {
+        let cleaned = echo_strip_ansi_and_tracking(clips[i]).trim()
+        if (!cleaned.is_empty()) {
+            if (wrote) {
+                out.push(separator)
+            }
+            out.push(cleaned)
+            wrote = true
+        }
+    }
+    out
+}

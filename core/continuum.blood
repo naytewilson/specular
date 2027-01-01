@@ -1,0 +1,309 @@
+namespace specular_core
+
+// I03: Continuum workspace/activity snapshot schema (v1 -> v2 migration),
+// dry-run restore preview, changed-display adaptation, and missing-item visibility.
+
+pub const CONTINUUM_SCHEMA_V1: u32 = 1
+pub const CONTINUUM_SCHEMA_V2: u32 = 2
+
+@derive(std.Json, Eq, Show)
+pub struct ContinuumDisplayInfo {
+    pub uuid: str
+    pub width_px: u32
+    pub height_px: u32
+    pub scale_factor: u32
+    pub is_primary: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContinuumAppRef {
+    pub bundle_id: str
+    pub display_name: str
+    pub display_uuid: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContinuumFileRef {
+    pub path: str
+    pub display_name: str
+    pub last_seen_ms: u64
+    pub content_hint: str
+}
+
+@derive(std.Json)
+pub struct ContinuumWindowSlot {
+    pub app_bundle_id: str
+    pub display_uuid: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+@derive(std.Json)
+pub struct ContinuumSnapshotV1 {
+    pub schema_version: u32
+    pub snapshot_id: str
+    pub title: str
+    pub created_ms: u64
+    pub app_bundles: Vec<str>
+    pub file_paths: Vec<str>
+    pub window_slots: Vec<ContinuumWindowSlot>
+}
+
+@derive(std.Json)
+pub struct ContinuumSnapshot {
+    pub schema_version: u32
+    pub snapshot_id: str
+    pub title: str
+    pub created_ms: u64
+    pub apps: Vec<ContinuumAppRef>
+    pub files: Vec<ContinuumFileRef>
+    pub shelf_collection_ids: Vec<str>
+    pub activity_note: str
+    pub displays: Vec<ContinuumDisplayInfo>
+    pub window_slots: Vec<ContinuumWindowSlot>
+}
+
+@derive(std.Json)
+pub struct ContinuumAdaptedSlot {
+    pub app_bundle_id: str
+    pub target_display_uuid: str
+    pub remapped: bool
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+@derive(std.Json)
+pub struct ContinuumRestorePreview {
+    pub dry_run: bool
+    pub snapshot_id: str
+    pub schema_version: u32
+    pub restorable_apps: Vec<ContinuumAppRef>
+    pub missing_apps: Vec<ContinuumAppRef>
+    pub available_files: Vec<ContinuumFileRef>
+    pub missing_or_moved_files: Vec<ContinuumFileRef>
+    pub shelf_collection_ids: Vec<str>
+    pub adapted_slots: Vec<ContinuumAdaptedSlot>
+    pub remapped_display_count: u64
+    pub needs_user_attention: bool
+}
+
+priv fn str_in_slice(needle: str, xs: [str]) -> bool {
+    for i in 0u64..xs.len {
+        if (xs[i] == needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_display_by_uuid(displays: [ContinuumDisplayInfo], uuid: str) -> Option<ContinuumDisplayInfo> {
+    for i in 0u64..displays.len {
+        if (displays[i].uuid == uuid) {
+            return .Some(displays[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn primary_display_or_first(displays: [ContinuumDisplayInfo]) -> ContinuumDisplayInfo {
+    for i in 0u64..displays.len {
+        if (displays[i].is_primary) {
+            return displays[i].clone()
+        }
+    }
+    if (displays.len > 0) {
+        return displays[0].clone()
+    }
+    ContinuumDisplayInfo {
+        uuid: "fallback-primary"
+        width_px: 1512
+        height_px: 982
+        scale_factor: 2
+        is_primary: true
+    }
+}
+
+priv fn basename_from_path(path: str) -> str {
+    let last_slash: u64 = 0
+    let found = false
+    for i in 0u64..path.len() {
+        if (path.byte(i) == 47) {
+            last_slash = i + 1
+            found = true
+        }
+    }
+    if (!found || last_slash >= path.len()) {
+        return path.clone()
+    }
+    let bytes: Vec<u8> = []
+    for i in last_slash..path.len() {
+        bytes.push(path.byte(i))
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+pub fn continuum_migrate_v1_to_v2(v1: ContinuumSnapshotV1) -> ContinuumSnapshot {
+    let legacy_disp = ContinuumDisplayInfo {
+        uuid: "primary-legacy"
+        width_px: 1512
+        height_px: 982
+        scale_factor: 2
+        is_primary: true
+    }
+    let apps: Vec<ContinuumAppRef> = []
+    for i in 0u64..v1.app_bundles.len() {
+        let bid = v1.app_bundles[i].clone()
+        apps.push(ContinuumAppRef {
+            bundle_id: bid.clone()
+            display_name: bid
+            display_uuid: "primary-legacy"
+        })
+    }
+    let files: Vec<ContinuumFileRef> = []
+    for i in 0u64..v1.file_paths.len() {
+        let p = v1.file_paths[i].clone()
+        files.push(ContinuumFileRef {
+            path: p.clone()
+            display_name: basename_from_path(p)
+            last_seen_ms: v1.created_ms
+            content_hint: "migrated-from-v1"
+        })
+    }
+    let slots: Vec<ContinuumWindowSlot> = []
+    for i in 0u64..v1.window_slots.len() {
+        let s = v1.window_slots[i]
+        let du = if (s.display_uuid.is_empty()) { "primary-legacy" } else { s.display_uuid.clone() }
+        slots.push(ContinuumWindowSlot {
+            app_bundle_id: s.app_bundle_id.clone()
+            display_uuid: du
+            x: s.x
+            y: s.y
+            w: s.w
+            h: s.h
+        })
+    }
+    let displays: Vec<ContinuumDisplayInfo> = []
+    displays.push(move legacy_disp)
+    let shelf_ids: Vec<str> = []
+    ContinuumSnapshot {
+        schema_version: CONTINUUM_SCHEMA_V2
+        snapshot_id: v1.snapshot_id.clone()
+        title: v1.title.clone()
+        created_ms: v1.created_ms
+        apps: move apps
+        files: move files
+        shelf_collection_ids: move shelf_ids
+        activity_note: ""
+        displays: move displays
+        window_slots: move slots
+    }
+}
+
+priv fn adapt_window_slot(
+    slot: ContinuumWindowSlot,
+    orig_displays: [ContinuumDisplayInfo],
+    active_displays: [ContinuumDisplayInfo]
+) -> ContinuumAdaptedSlot {
+    let direct = find_display_by_uuid(active_displays, slot.display_uuid)
+    match (direct) {
+        .Some(d) => ContinuumAdaptedSlot {
+            app_bundle_id: slot.app_bundle_id.clone()
+            target_display_uuid: d.uuid.clone()
+            remapped: false
+            x: slot.x
+            y: slot.y
+            w: slot.w
+            h: slot.h
+        }
+        .None => {
+            let target = primary_display_or_first(active_displays)
+            let orig = find_display_by_uuid(orig_displays, slot.display_uuid)
+            let (sx, sy): (f64, f64) = match (orig) {
+                .Some(o) => {
+                    let ow = if (o.width_px > 0) { o.width_px.to_f64() } else { 1512.0 }
+                    let oh = if (o.height_px > 0) { o.height_px.to_f64() } else { 982.0 }
+                    (target.width_px.to_f64() / ow, target.height_px.to_f64() / oh)
+                }
+                .None => (1.0, 1.0)
+            }
+            let max_w = target.width_px.to_f64()
+            let max_h = target.height_px.to_f64()
+            let nw = std.f64.min(max_w, std.f64.max(240.0, slot.w * sx))
+            let nh = std.f64.min(max_h, std.f64.max(180.0, slot.h * sy))
+            let nx = std.f64.min(std.f64.max(0.0, max_w - nw), std.f64.max(0.0, slot.x * sx))
+            let ny = std.f64.min(std.f64.max(0.0, max_h - nh), std.f64.max(0.0, slot.y * sy))
+            ContinuumAdaptedSlot {
+                app_bundle_id: slot.app_bundle_id.clone()
+                target_display_uuid: target.uuid.clone()
+                remapped: true
+                x: nx
+                y: ny
+                w: nw
+                h: nh
+            }
+        }
+    }
+}
+
+pub fn continuum_preview_restore(
+    snap: ContinuumSnapshot,
+    installed_bundles: [str],
+    existing_files: [str],
+    active_displays: [ContinuumDisplayInfo]
+) -> ContinuumRestorePreview {
+    let restorable_apps: Vec<ContinuumAppRef> = []
+    let missing_apps: Vec<ContinuumAppRef> = []
+    for i in 0u64..snap.apps.len() {
+        if (str_in_slice(snap.apps[i].bundle_id, installed_bundles)) {
+            restorable_apps.push(snap.apps[i].clone())
+        } else {
+            // Keep missing apps visible and recoverable (never silently dropped).
+            missing_apps.push(snap.apps[i].clone())
+        }
+    }
+
+    let available_files: Vec<ContinuumFileRef> = []
+    let missing_files: Vec<ContinuumFileRef> = []
+    for i in 0u64..snap.files.len() {
+        if (str_in_slice(snap.files[i].path, existing_files)) {
+            available_files.push(snap.files[i].clone())
+        } else {
+            // Keep moved/stale files visible and recoverable.
+            missing_files.push(snap.files[i].clone())
+        }
+    }
+
+    let adapted_slots: Vec<ContinuumAdaptedSlot> = []
+    let remapped_count: u64 = 0
+    for i in 0u64..snap.window_slots.len() {
+        let a = adapt_window_slot(snap.window_slots[i], snap.displays.view_of(), active_displays)
+        if (a.remapped) {
+            remapped_count += 1
+        }
+        adapted_slots.push(move a)
+    }
+
+    let shelf_copy: Vec<str> = []
+    for i in 0u64..snap.shelf_collection_ids.len() {
+        shelf_copy.push(snap.shelf_collection_ids[i].clone())
+    }
+
+    let needs_attention = missing_apps.len() > 0 || missing_files.len() > 0 || remapped_count > 0
+    ContinuumRestorePreview {
+        dry_run: true
+        snapshot_id: snap.snapshot_id.clone()
+        schema_version: snap.schema_version
+        restorable_apps: move restorable_apps
+        missing_apps: move missing_apps
+        available_files: move available_files
+        missing_or_moved_files: move missing_files
+        shelf_collection_ids: move shelf_copy
+        adapted_slots: move adapted_slots
+        remapped_display_count: remapped_count
+        needs_user_attention: needs_attention
+    }
+}

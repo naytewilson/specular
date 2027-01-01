@@ -1,0 +1,365 @@
+namespace specular_core
+
+// K01: Frozen consented 50-document + 25-held-out-query retrieval evaluation harness.
+// Compares I01 lexical BM25 vs local hybrid (0.65*BM25 + 0.35*hashed char-3-gram cosine).
+// Rule: keep "lexical" as default on tie or regression.
+
+pub const EVAL_VEC_DIMS: u64 = 64
+pub const EVAL_CORPUS_LEN: u64 = 50
+pub const EVAL_QUERY_LEN: u64 = 25
+
+@derive(std.Json)
+pub struct EvalQueryCase {
+    pub query: str
+    pub relevant_ids: Vec<u64>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct EvalMetrics {
+    pub doc_count: u64
+    pub query_count: u64
+    pub recall_at_5_bps: u64
+    pub false_hit_bps: u64
+    pub p95_latency_us: u64
+    pub index_bytes: u64
+}
+
+@derive(std.Json)
+pub struct EvalComparison {
+    pub lexical: EvalMetrics
+    pub hybrid: EvalMetrics
+    pub selected_default: str
+}
+
+priv fn fnv1a_3gram(a: u8, b: u8, c: u8) -> u64 {
+    // Prime-modulus polynomial hash avoids trapping on Blood checked multiplication.
+    let m: u64 = 2147483647u64
+    let h: u64 = 1315423911u64 % m
+    h = (h * 131u64 + a.to_u64()) % m
+    h = (h * 131u64 + b.to_u64()) % m
+    h = (h * 131u64 + c.to_u64()) % m
+    h
+}
+
+priv fn eval_lower(b: u8) -> u8 {
+    if (b >= 65 && b <= 90) { b + 32 } else { b }
+}
+
+pub fn eval_char_ngram_vec(text: str) -> Vec<f64> {
+    let vec: Vec<f64> = []
+    for _d in 0u64..EVAL_VEC_DIMS {
+        vec.push(0.0)
+    }
+    let n = text.len()
+    if (n < 3) {
+        return vec
+    }
+    let i: u64 = 0
+    while (i + 3 <= n) {
+        let h = fnv1a_3gram(
+            eval_lower(text.byte(i)),
+            eval_lower(text.byte(i + 1)),
+            eval_lower(text.byte(i + 2))
+        )
+        let bucket = h % EVAL_VEC_DIMS
+        let sign = if (((h >> 7) & 1u64) == 0u64) { 1.0 } else { -1.0 }
+        vec[bucket] = vec[bucket] + sign
+        i += 1
+    }
+    vec
+}
+
+pub fn eval_cosine_sim(a: [f64], b: [f64]) -> f64 {
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    let n = std.num.min(a.len, b.len)
+    for i in 0u64..n {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    if (na <= 0.0 || nb <= 0.0) {
+        return 0.0
+    }
+    dot / (std.f64.sqrt(na) * std.f64.sqrt(nb))
+}
+
+priv fn eval_id_in(id: u64, rel: [u64]) -> bool {
+    for i in 0u64..rel.len {
+        if (rel[i] == id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn eval_corpus_entry(id: u64, title: str, body: str) -> MemoryIngestRecord {
+    MemoryIngestRecord {
+        object_ref: MemoryObjectRef { kind_code: 1, id: id, generation: 1 }
+        source_kind: "eval"
+        source_id: "consented-corpus"
+        title: title.clone()
+        body: body.clone()
+        created_ms: 1000u64 + id * 10u64
+        expires_ms: 0
+        privacy_class: .Public
+        revoked: false
+    }
+}
+
+pub fn eval_frozen_corpus() -> Vec<MemoryIngestRecord> {
+    let c: Vec<MemoryIngestRecord> = []
+    c.push(eval_corpus_entry(1, "CoreML Compilation Guide", "neural engine quantization graph optimization latency"))
+    c.push(eval_corpus_entry(2, "Metal 4 Render Pipeline", "shader command buffer ray tracing half resolution"))
+    c.push(eval_corpus_entry(3, "Specular Glass Surface", "nsglasseffectview refractive frosted nocturne daylight"))
+    c.push(eval_corpus_entry(4, "Window Stage Tiling", "eight point grid split columns quad matrix golden focus"))
+    c.push(eval_corpus_entry(5, "Hotkey Tap Detector", "double tap modifier guard runloop timeout bypass"))
+    c.push(eval_corpus_entry(6, "Privacy Policy Gate", "sensitive excluded zero bytes retention ttl revocation"))
+    c.push(eval_corpus_entry(7, "BM25 Lexical Scorer", "inverse document frequency term saturation average length"))
+    c.push(eval_corpus_entry(8, "SQLite FTS5 Schema", "virtual table porter unicode61 triggers fallback tokens"))
+    c.push(eval_corpus_entry(9, "Continuum Workspace Restore", "display uuid disconnect remap missing app recoverable"))
+    c.push(eval_corpus_entry(10, "Echo Workflow Miner", "repeated action subsequence draft approval permission recheck"))
+    c.push(eval_corpus_entry(11, "Clipboard URL Scrubber", "strip utm source fbclid gclid ansi escape sequences"))
+    c.push(eval_corpus_entry(12, "PDF PII Redaction", "burn ocr spans rotation mixed pages zero surviving text"))
+    c.push(eval_corpus_entry(13, "AES Vault Encryption", "standard security 128 bit password fd reject wrong"))
+    c.push(eval_corpus_entry(14, "GGUF Header Inspector", "v2 v3 tensor count metadata architecture ram footprint"))
+    c.push(eval_corpus_entry(15, "Safetensors X-Ray", "little endian header json dtype bf16 f16 f32"))
+    c.push(eval_corpus_entry(16, "CoreML Bundle Manifest", "mlpackage mlmodelc metadata validation zero mmap"))
+    c.push(eval_corpus_entry(17, "Worker Pipe Supervisor", "nonblocking dispatch io stdout stderr flood reap waitpid"))
+    c.push(eval_corpus_entry(18, "Benchmark Harness Cold Idle", "phys footprint dylib count ready marker negative witness"))
+    c.push(eval_corpus_entry(19, "Action Registry Schema", "typed parameter capability flags resource class reversal"))
+    c.push(eval_corpus_entry(20, "Extension SDK Sandbox", "manifest allowlist json stdio timeout crash isolation"))
+    c.push(eval_corpus_entry(21, "Motion Spring Oscillator", "critically damped converge zero overshoot display link"))
+    c.push(eval_corpus_entry(22, "Reduce Motion Accessibility", "workspace accessibility reduce transparency increase contrast"))
+    c.push(eval_corpus_entry(23, "Flux Object Provenance", "content hash stale detection compatible actions transform"))
+    c.push(eval_corpus_entry(24, "Shelf Collection Manager", "quarantine airdrop epoch screen capture filter keep"))
+    c.push(eval_corpus_entry(25, "Folder Route Cache", "subsequence path scorer lru 256 sibling collision dash"))
+    c.push(eval_corpus_entry(26, "Undo Ring History", "32 entry action origin result path timestamp rollback"))
+    c.push(eval_corpus_entry(27, "LUT4 ANE Compute Plan", "mlcomputeplan placement hardware execution perplexity gate"))
+    c.push(eval_corpus_entry(28, "Schmitt Snap Hysteresis", "approaching snapped detached anchor gap jitter free"))
+    c.push(eval_corpus_entry(29, "Display Link Frame Budget", "120 hz 8.33 ms 60 hz 16.67 ms idle stop"))
+    c.push(eval_corpus_entry(30, "C2 Cubic SDF Contours", "pill box cutout smooth blend marching squares chaikin"))
+    c.push(eval_corpus_entry(31, "Blood Toolchain Release", "opt z lto full reproducible macho sha256 identical"))
+    c.push(eval_corpus_entry(32, "Bandage Complexity Gate", "cognitive complexity limit lint findings zero warnings"))
+    c.push(eval_corpus_entry(33, "Shunt Worktree Isolation", "parallel fork branch merge clean status main untouched"))
+    c.push(eval_corpus_entry(34, "Context Reducer Epochs", "object id generation source revision event transition"))
+    c.push(eval_corpus_entry(35, "Transaction Journal Prepare", "two phase prepare commit abort crash recovery log"))
+    c.push(eval_corpus_entry(36, "Audio Track Speed Forge", "m4a mp3 wav flac speed 1.5x transcode"))
+    c.push(eval_corpus_entry(37, "Video Stream SHA256", "checksum integrity verification export media stream"))
+    c.push(eval_corpus_entry(38, "Image Resize 1280 Pipeline", "strip metadata exif resize thumbnail aspect ratio"))
+    c.push(eval_corpus_entry(39, "OCR Vision Text Extract", "bounded pdf page raster recognize text json output"))
+    c.push(eval_corpus_entry(40, "JSON Pretty Formatter", "cursor parse validate indentation clipboard output"))
+    c.push(eval_corpus_entry(41, "Log Rotation Retention", "bounded ring size oldest eviction zero sensitive fields"))
+    c.push(eval_corpus_entry(42, "Notch Safe Area Layout", "macbook display cutout top inset menu bar clearance"))
+    c.push(eval_corpus_entry(43, "Mixed DPI Backing Scale", "1x external 2x retina coordinate conversion window"))
+    c.push(eval_corpus_entry(44, "Sleep Wake Reset Guard", "display reconfiguration timer drift oscillator reset"))
+    c.push(eval_corpus_entry(45, "Corrupt Index Recovery", "checksum mismatch refuse reads rebuild opt in sources"))
+    c.push(eval_corpus_entry(46, "TTL Expiration Sweep", "epoch millis purge expired l0 l1 memory documents"))
+    c.push(eval_corpus_entry(47, "Source Revocation Purge", "opt out delete all entries matching source id"))
+    c.push(eval_corpus_entry(48, "Haptics Preferences Config", "hotkey modifier launch at login settings json fallback"))
+    c.push(eval_corpus_entry(49, "Coverage Matrix Diff", "hud ops core forge state commands cb exports unmapped"))
+    c.push(eval_corpus_entry(50, "ANE Network First Load", "ssd write reduction remote tensor transfer verification"))
+    c
+}
+
+priv fn eval_q(query: str, rel_id: u64) -> EvalQueryCase {
+    let rel: Vec<u64> = []
+    rel.push(rel_id)
+    EvalQueryCase { query: query.clone(), relevant_ids: move rel }
+}
+
+pub fn eval_frozen_queries() -> Vec<EvalQueryCase> {
+    let qs: Vec<EvalQueryCase> = []
+    qs.push(eval_q("coreml neural quantization", 1))
+    qs.push(eval_q("metal ray tracing buffer", 2))
+    qs.push(eval_q("nsglasseffectview frosted nocturne", 3))
+    qs.push(eval_q("golden focus split columns", 4))
+    qs.push(eval_q("double tap modifier guard", 5))
+    qs.push(eval_q("sensitive excluded zero bytes", 6))
+    qs.push(eval_q("bm25 inverse document frequency", 7))
+    qs.push(eval_q("fts5 porter unicode61 triggers", 8))
+    qs.push(eval_q("display uuid disconnect remap", 9))
+    qs.push(eval_q("repeated action subsequence draft", 10))
+    qs.push(eval_q("strip utm fbclid ansi", 11))
+    qs.push(eval_q("pdf pii redaction surviving", 12))
+    qs.push(eval_q("aes vault password fd", 13))
+    qs.push(eval_q("gguf tensor metadata footprint", 14))
+    qs.push(eval_q("safetensors dtype bf16 f16", 15))
+    qs.push(eval_q("mlpackage mlmodelc manifest", 16))
+    qs.push(eval_q("dispatch io stdout stderr flood", 17))
+    qs.push(eval_q("phys footprint dylib ready marker", 18))
+    qs.push(eval_q("critically damped oscillator overshoot", 21))
+    qs.push(eval_q("reduce transparency increase contrast", 22))
+    qs.push(eval_q("quarantine airdrop epoch", 24))
+    qs.push(eval_q("schmitt snap hysteresis jitter", 28))
+    qs.push(eval_q("macho sha256 identical reproducible", 31))
+    qs.push(eval_q("corrupt index checksum rebuild", 45))
+    qs.push(eval_q("ane network ssd write reduction", 50))
+    qs
+}
+
+priv fn eval_p95_us(mut latencies: Vec<u64>) -> u64 {
+    if (latencies.len() == 0) {
+        return 0
+    }
+    latencies.sort_by({ a, b =>
+        if (a < b) { .Less } else if (a > b) { .Greater } else { .Equal }
+    })
+    let idx = (latencies.len() * 95u64) / 100u64
+    if (idx >= latencies.len()) {
+        latencies[latencies.len() - 1]
+    } else {
+        latencies[idx]
+    }
+}
+
+priv fn eval_lexical_bytes(idx: MemoryIndex) -> u64 {
+    let bytes: u64 = 0
+    for i in 0u64..idx.l1.docs.len() {
+        bytes += 64 + idx.l1.docs[i].title.len() + idx.l1.docs[i].source_id.len()
+        for j in 0u64..idx.l1.docs[i].terms.len() {
+            bytes += 16 + idx.l1.docs[i].terms[j].term.len()
+        }
+    }
+    bytes
+}
+
+priv fn eval_rank_hybrid(
+    idx: MemoryIndex,
+    doc_vecs: [Vec<f64>],
+    query: str,
+    now_ms: u64,
+    limit: u64
+) -> Vec<u64> {
+    let lex_hits = memory_search_bm25(idx, query, now_ms, idx.l1.docs.len())
+    let max_lex: f64 = 1.0
+    if (lex_hits.len() > 0 && lex_hits[0].score > 0.0) {
+        max_lex = lex_hits[0].score
+    }
+    let qvec = eval_char_ngram_vec(query)
+    let scored: Vec<(f64, u64)> = []
+    for i in 0u64..idx.l1.docs.len() {
+        let id = idx.l1.docs[i].object_ref.id
+        let bm_norm: f64 = 0.0
+        for h in 0u64..lex_hits.len() {
+            if (lex_hits[h].object_ref.id == id) {
+                bm_norm = lex_hits[h].score / max_lex
+                break
+            }
+        }
+        let cos = std.f64.max(0.0, eval_cosine_sim(qvec.view_of(), doc_vecs[i].view_of()))
+        let combined = 0.65 * bm_norm + 0.35 * cos
+        if (combined > 0.0) {
+            scored.push((combined, id))
+        }
+    }
+    scored.sort_by({ a, b =>
+        if (a.0 > b.0) { .Less } else if (a.0 < b.0) { .Greater } else if (a.1 < b.1) { .Less } else if (a.1 > b.1) { .Greater } else { .Equal }
+    })
+    let out: Vec<u64> = []
+    let k = std.num.min(limit, scored.len())
+    for i in 0u64..k {
+        out.push(scored[i].1)
+    }
+    out
+}
+
+priv fn eval_score_topk(top: [u64], rel: [u64]) -> (bool, u64, u64) {
+    let hit = false
+    let false_hits: u64 = 0
+    for i in 0u64..top.len {
+        if (eval_id_in(top[i], rel)) {
+            hit = true
+        } else {
+            false_hits += 1
+        }
+    }
+    (hit, false_hits, top.len)
+}
+
+pub fn eval_select_default_mode(lexical: EvalMetrics, hybrid: EvalMetrics) -> str {
+    // Keep lexical as default on tie or regression.
+    if (hybrid.recall_at_5_bps > lexical.recall_at_5_bps && hybrid.false_hit_bps <= lexical.false_hit_bps) {
+        "hybrid"
+    } else {
+        "lexical"
+    }
+}
+
+pub fn eval_run_retrieval_comparison() -> EvalComparison needs { std.sys.Clock } {
+    let corpus = eval_frozen_corpus()
+    let queries = eval_frozen_queries()
+    let idx = memory_index_new()
+    let doc_vecs: Vec<Vec<f64>> = []
+    for i in 0u64..corpus.len() {
+        let _ = memory_index_ingest(mut idx, corpus[i], 5000)
+        doc_vecs.push(eval_char_ngram_vec("${corpus[i].title} ${corpus[i].body}"))
+    }
+
+    let lex_hits_ok: u64 = 0
+    let lex_false: u64 = 0
+    let lex_total_ret: u64 = 0
+    let lex_lat: Vec<u64> = []
+
+    let hyb_hits_ok: u64 = 0
+    let hyb_false: u64 = 0
+    let hyb_total_ret: u64 = 0
+    let hyb_lat: Vec<u64> = []
+
+    for q in 0u64..queries.len() {
+        let qc = queries[q]
+        let t0 = std.sys.Clock.now()
+        let lhits = memory_search_bm25(idx, qc.query, 6000, 5)
+        let t1 = std.sys.Clock.now()
+        let lex_dt = if (t1 >= t0) { (t1 - t0) / 1000u64 } else { 0u64 }
+        lex_lat.push(lex_dt)
+
+        let lids: Vec<u64> = []
+        for k in 0u64..lhits.len() {
+            lids.push(lhits[k].object_ref.id)
+        }
+        let (lok, lf, lr) = eval_score_topk(lids.view_of(), qc.relevant_ids.view_of())
+        if (lok) { lex_hits_ok += 1 }
+        lex_false += lf
+        lex_total_ret += lr
+
+        let t2 = std.sys.Clock.now()
+        let hids = eval_rank_hybrid(idx, doc_vecs.view_of(), qc.query, 6000, 5)
+        let t3 = std.sys.Clock.now()
+        let hyb_dt = if (t3 >= t2) { (t3 - t2) / 1000u64 } else { 0u64 }
+        hyb_lat.push(hyb_dt)
+
+        let (hok, hf, hr) = eval_score_topk(hids.view_of(), qc.relevant_ids.view_of())
+        if (hok) { hyb_hits_ok += 1 }
+        hyb_false += hf
+        hyb_total_ret += hr
+    }
+
+    let qn = if (queries.len() > 0) { queries.len() } else { 1 }
+    let lex_bytes = eval_lexical_bytes(idx)
+    let vec_bytes = corpus.len() * EVAL_VEC_DIMS * 8u64
+
+    let lex_m = EvalMetrics {
+        doc_count: corpus.len()
+        query_count: queries.len()
+        recall_at_5_bps: (lex_hits_ok * 10000u64) / qn
+        false_hit_bps: if (lex_total_ret > 0) { (lex_false * 10000u64) / lex_total_ret } else { 0 }
+        p95_latency_us: eval_p95_us(mut lex_lat)
+        index_bytes: lex_bytes
+    }
+    let hyb_m = EvalMetrics {
+        doc_count: corpus.len()
+        query_count: queries.len()
+        recall_at_5_bps: (hyb_hits_ok * 10000u64) / qn
+        false_hit_bps: if (hyb_total_ret > 0) { (hyb_false * 10000u64) / hyb_total_ret } else { 0 }
+        p95_latency_us: eval_p95_us(mut hyb_lat)
+        index_bytes: lex_bytes + vec_bytes
+    }
+
+    EvalComparison {
+        lexical: lex_m
+        hybrid: hyb_m
+        selected_default: eval_select_default_mode(lex_m, hyb_m)
+    }
+}
