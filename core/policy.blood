@@ -1,0 +1,340 @@
+namespace specular_core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PolicyAction {
+    CollectContext
+    RecordHistory
+    WriteLog
+    CachePreview
+    SuggestAction
+    RunWorker
+    ReadClipboard
+    WatchDirectory
+}
+
+@derive(Copy, Eq, Show)
+pub enum PolicyReason {
+    Allowed
+    RevokedGlobal
+    RevokedSource
+    ExcludedPasswordManager
+    ExcludedPrivateBrowsing
+    ExcludedCredentialPath
+    UnknownSourceHistoryOff
+    SensitiveNoPersistence
+    ExcludedSourceDenied
+}
+
+@derive(Copy, Eq, Show)
+pub struct PolicyDecision {
+    pub allowed: bool
+    pub reason: PolicyReason
+    pub retention_ttl_sec: u64
+    pub allow_raw_content: bool
+}
+
+@derive(std.Json)
+pub struct PolicySource {
+    pub bundle_id: str
+    pub app_title: str
+    pub window_title: str
+    pub path: str
+    pub file_mode: u32
+    pub privacy_hint: PrivacyClass
+}
+
+@derive(std.Json)
+pub struct PolicyState {
+    pub global_revoked: bool
+    pub revoked_sources: Vec<str>
+    pub standard_history_ttl_sec: u64
+    pub public_history_ttl_sec: u64
+    pub preview_cache_ttl_sec: u64
+}
+
+pub fn policy_state_new() -> PolicyState {
+    let revoked: Vec<str> = []
+    PolicyState {
+        global_revoked: false
+        revoked_sources: move revoked
+        standard_history_ttl_sec: 86400u64 * 7u64
+        public_history_ttl_sec: 86400u64 * 30u64
+        preview_cache_ttl_sec: 3600u64 * 6u64
+    }
+}
+
+pub fn policy_revoke_all(mut state: PolicyState) {
+    state.global_revoked = true
+}
+
+pub fn policy_restore_all(mut state: PolicyState) {
+    state.global_revoked = false
+}
+
+pub fn policy_revoke_source(mut state: PolicyState, source_key: str) {
+    let low = std.text.ascii_lower_str(source_key.trim())
+    if (low.is_empty()) {
+        return
+    }
+    if (!state.revoked_sources.contains(low)) {
+        state.revoked_sources.push(move low)
+    }
+}
+
+pub fn policy_is_password_manager(bundle_id: str, app_title: str) -> bool {
+    let b = std.text.ascii_lower_str(bundle_id)
+    let a = std.text.ascii_lower_str(app_title)
+    b.contains("1password")
+        || b.contains("bitwarden")
+        || b.contains("keepass")
+        || b.contains("lastpass")
+        || b.contains("dashlane")
+        || b.contains("enpass")
+        || b.contains("keychainaccess")
+        || b.contains("com.apple.passwords")
+        || a.contains("1password")
+        || a.contains("bitwarden")
+        || a.contains("keepassxc")
+        || a.contains("lastpass")
+        || a.contains("dashlane")
+        || a.contains("keychain access")
+        || a == "passwords"
+}
+
+pub fn policy_is_private_browsing(bundle_id: str, window_title: str) -> bool {
+    let b = std.text.ascii_lower_str(bundle_id)
+    let t = std.text.ascii_lower_str(window_title)
+    b.contains("torbrowser")
+        || t.contains("private browsing")
+        || t.contains("incognito")
+        || t.contains("inprivate")
+        || t.contains("private window")
+}
+
+pub fn policy_is_credential_path(path: str, file_mode: u32) -> bool {
+    let p = std.text.ascii_lower_str(path.trim())
+    if (p.is_empty()) {
+        return false
+    }
+    if (p.ends_with("/.env")
+        || p == ".env"
+        || p.contains("/.env.")
+        || p.ends_with(".env.local")
+        || p.ends_with(".env.production")
+        || p.contains("/.ssh/")
+        || p.ends_with("/.ssh")
+        || p.contains("/.gnupg/")
+        || p.contains("/.aws/credentials")
+        || p.ends_with("/.netrc")
+        || p.ends_with("/id_rsa")
+        || p.ends_with("/id_ed25519")
+        || p.ends_with(".pem")
+        || p.ends_with(".p12")
+        || p.ends_with(".pfx")
+        || p.ends_with(".key")
+        || p.ends_with("/credentials.json")
+        || p.ends_with("/secrets.json")) {
+        return true
+    }
+    // Strict owner-only credential file permission (0600 / 0400) when in hidden/config/key location
+    let perm = file_mode & 0o777u32
+    if (perm == 0o600u32 || perm == 0o400u32) {
+        if (p.contains("secret") || p.contains("token") || p.contains("credential") || p.contains("/.") || p.contains("key")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_source_revoked(state: PolicyState, source: PolicySource) -> bool {
+    let b = std.text.ascii_lower_str(source.bundle_id.trim())
+    let p = std.text.ascii_lower_str(source.path.trim())
+    for i in 0u64..state.revoked_sources.len() {
+        let key = state.revoked_sources[i]
+        if (!key.is_empty()) {
+            if (!b.is_empty() && b == key) {
+                return true
+            }
+            if (!p.is_empty() && p.starts_with(key)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn deny(reason: PolicyReason) -> PolicyDecision {
+    PolicyDecision {
+        allowed: false
+        reason: reason
+        retention_ttl_sec: 0
+        allow_raw_content: false
+    }
+}
+
+pub fn policy_classify_source(source: PolicySource) -> PrivacyClass {
+    if (policy_is_password_manager(source.bundle_id, source.app_title)
+        || policy_is_private_browsing(source.bundle_id, source.window_title)
+        || policy_is_credential_path(source.path, source.file_mode)) {
+        return .Excluded
+    }
+    if (source.privacy_hint == .Excluded) {
+        return .Excluded
+    }
+    if (source.privacy_hint == .Sensitive) {
+        return .Sensitive
+    }
+    if (source.bundle_id.trim().is_empty() && source.path.trim().is_empty()) {
+        // Unknown sources default to sensitive (history_off)
+        return .Sensitive
+    }
+    source.privacy_hint
+}
+
+pub fn policy_retention_ttl_sec(state: PolicyState, privacy: PrivacyClass, action: PolicyAction) -> u64 {
+    match (privacy) {
+        .Excluded => 0
+        .Sensitive => 0
+        .Standard => match (action) {
+            .RecordHistory => state.standard_history_ttl_sec
+            .CachePreview => state.preview_cache_ttl_sec
+            .WriteLog => 0
+            _ => state.standard_history_ttl_sec
+        }
+        .Public => match (action) {
+            .RecordHistory => state.public_history_ttl_sec
+            .CachePreview => state.preview_cache_ttl_sec
+            .WriteLog => state.standard_history_ttl_sec
+            _ => state.public_history_ttl_sec
+        }
+    }
+}
+
+pub fn policy_evaluate(state: PolicyState, source: PolicySource, action: PolicyAction) -> PolicyDecision {
+    if (state.global_revoked) {
+        return deny(.RevokedGlobal)
+    }
+    if (is_source_revoked(state, source)) {
+        return deny(.RevokedSource)
+    }
+    if (policy_is_password_manager(source.bundle_id, source.app_title)) {
+        return deny(.ExcludedPasswordManager)
+    }
+    if (policy_is_private_browsing(source.bundle_id, source.window_title)) {
+        return deny(.ExcludedPrivateBrowsing)
+    }
+    if (policy_is_credential_path(source.path, source.file_mode)) {
+        return deny(.ExcludedCredentialPath)
+    }
+    let effective = policy_classify_source(source)
+    if (effective == .Excluded) {
+        return deny(.ExcludedSourceDenied)
+    }
+    let unknown = source.bundle_id.trim().is_empty() && source.path.trim().is_empty()
+    if (unknown) {
+        match (action) {
+            .RecordHistory => return deny(.UnknownSourceHistoryOff)
+            .CachePreview => return deny(.UnknownSourceHistoryOff)
+            .WriteLog => return deny(.UnknownSourceHistoryOff)
+            .ReadClipboard => return deny(.UnknownSourceHistoryOff)
+            _ => {
+                return PolicyDecision {
+                    allowed: true
+                    reason: .Allowed
+                    retention_ttl_sec: 0
+                    allow_raw_content: false
+                }
+            }
+        }
+    }
+    if (effective == .Sensitive) {
+        match (action) {
+            .RecordHistory => return deny(.SensitiveNoPersistence)
+            .CachePreview => return deny(.SensitiveNoPersistence)
+            .WriteLog => return deny(.SensitiveNoPersistence)
+            _ => {
+                return PolicyDecision {
+                    allowed: true
+                    reason: .Allowed
+                    retention_ttl_sec: 0
+                    allow_raw_content: false
+                }
+            }
+        }
+    }
+    let ttl = policy_retention_ttl_sec(state, effective, action)
+    let raw_ok = match (action) {
+        .WriteLog => false
+        _ => effective == .Public
+    }
+    PolicyDecision {
+        allowed: true
+        reason: .Allowed
+        retention_ttl_sec: ttl
+        allow_raw_content: raw_ok
+    }
+}
+
+pub fn policy_collect_content(
+    state: PolicyState,
+    source: PolicySource,
+    action: PolicyAction,
+    raw_content: str,
+) -> str {
+    let dec = policy_evaluate(state, source, action)
+    if (!dec.allowed) {
+        return ""
+    }
+    if (!dec.allow_raw_content) {
+        return policy_redact_for_log(raw_content)
+    }
+    raw_content.clone()
+}
+
+priv fn redact_secret_values(input: str) -> str {
+    let raw = std.bytes.of_str(input)
+    let b = raw.view_of()
+    let has_sensitive_token = false
+    let low = std.text.ascii_lower_str(input)
+    if (low.contains("password=")
+        || low.contains("token=")
+        || low.contains("api_key=")
+        || low.contains("apikey=")
+        || low.contains("secret=")
+        || low.contains("bearer ")
+        || low.contains("sk-")
+        || low.contains("ghp_")
+        || low.contains("aws_secret_access_key")) {
+        has_sensitive_token = true
+    }
+    if (has_sensitive_token) {
+        return "[REDACTED:secret]"
+    }
+    let pii = find_pii_redactions(input)
+    if (!pii.is_empty()) {
+        return "[REDACTED:pii]"
+    }
+    if (b.len > 128) {
+        return "[REDACTED:oversized]"
+    }
+    input.clone()
+}
+
+pub fn policy_redact_for_log(raw_input: str) -> str {
+    let clean = raw_input.trim()
+    if (clean.is_empty()) {
+        return ""
+    }
+    redact_secret_values(clean)
+}
+
+pub fn policy_format_log_line(state: PolicyState, source: PolicySource, action: PolicyAction, raw_detail: str) -> str {
+    let dec = policy_evaluate(state, source, action)
+    let status = if (dec.allowed) { "allow" } else { "deny" }
+    let detail = if (!dec.allowed || !dec.allow_raw_content) {
+        "[REDACTED]"
+    } else {
+        policy_redact_for_log(raw_detail)
+    }
+    "policy=${status} detail=${detail}"
+}
