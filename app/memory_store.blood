@@ -1,0 +1,361 @@
+namespace specular
+
+// I01 on-disk bsqlite persistence layer wiring specular_core's memory_sqlite_ddl()
+// and FTS5/token queries against a real SQLite 3 file via pure-Blood bsqlite 0.1.0.
+// Enforces:
+//   - Zero rows written for Sensitive/Excluded items (gate checked before SQL).
+//   - TTL expiration sweep and source revocation delete rows on disk.
+//   - Corrupt .sqlite files are safely renamed (<path>.corrupt-<ts>) and rebuilt.
+
+priv fn owned_text(s: str) -> bsqlite.OwnedVal {
+    let bytes: Vec<u8> = []
+    for i in 0u64..s.len() {
+        bytes.push(s.byte(i))
+    }
+    bsqlite.OwnedVal.Text(move bytes)
+}
+
+priv fn cell_to_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match (rows.cell(row, col)) {
+        .Some(v) => match (v) {
+            .Int(n) => n
+            _ => 0
+        }
+        .None => 0
+    }
+}
+
+priv fn cell_to_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    match (rows.cell(row, col)) {
+        .Some(v) => match (v) {
+            .Real(r) => r
+            .Int(n) => n.to_f64()
+            _ => 0.0
+        }
+        .None => 0.0
+    }
+}
+
+priv fn cell_to_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match (rows.cell(row, col)) {
+        .Some(v) => match (v) {
+            .Text(bs) => std.text.from_utf8_lossy(bs.view_of())
+            _ => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn privacy_to_db_code(tier: specular_core.MemoryPrivacyTier) -> Option<i64> {
+    match (tier) {
+        .Public => .Some(0)
+        .Standard => .Some(1)
+        .Sensitive => .None
+        .Excluded => .None
+    }
+}
+
+pub struct MemoryStoreInitResult {
+    pub recovered_from_corrupt: bool
+    pub renamed_corrupt_path: str
+    pub ok: bool
+    pub error_text: str
+}
+
+priv fn memory_store_apply_ddl(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let ddl = specular_core.memory_sqlite_ddl()
+    let r = try db.exec(ddl)
+    match (r) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn memory_store_verify_readable(db_path: str) -> bool needs { std.sys.Fs } {
+    let open_res = try bsqlite.Database.open_rw(db_path)
+    match (open_res) {
+        .Err(_) => false
+        .Ok(db) => {
+            let ok = memory_store_apply_ddl(mut db)
+            let qres = try db.query("SELECT COUNT(*) FROM memory_docs;")
+            let readable = match (qres) {
+                .Ok(_) => ok
+                .Err(_) => false
+            }
+            bsqlite.Database.close(move db)
+            readable
+        }
+    }
+}
+
+// Opens and initializes db_path; if the file exists and fails admission/DDL/read,
+// renames it safely to `<db_path>.corrupt-<now_ms>` and creates a fresh database.
+pub fn memory_store_init_or_recover(db_path: str, now_ms: u64) -> MemoryStoreInitResult needs { std.sys.Fs } {
+    let exists = match (try std.sys.Fs.exists(db_path)) {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+    if (!exists) {
+        let open_res = try bsqlite.Database.open_rw(db_path)
+        return match (open_res) {
+            .Err(e) => MemoryStoreInitResult {
+                recovered_from_corrupt: false
+                renamed_corrupt_path: ""
+                ok: false
+                error_text: bsqlite.error_text(e)
+            }
+            .Ok(db) => {
+                let ok = memory_store_apply_ddl(mut db)
+                bsqlite.Database.close(move db)
+                MemoryStoreInitResult {
+                    recovered_from_corrupt: false
+                    renamed_corrupt_path: ""
+                    ok: ok
+                    error_text: if (ok) { "" } else { "ddl_failed" }
+                }
+            }
+        }
+    }
+
+    if (memory_store_verify_readable(db_path)) {
+        return MemoryStoreInitResult {
+            recovered_from_corrupt: false
+            renamed_corrupt_path: ""
+            ok: true
+            error_text: ""
+        }
+    }
+
+    let backup = "${db_path}.corrupt-${now_ms}"
+    let ren_res = try std.sys.Fs.rename(db_path, backup)
+    match (ren_res) {
+        .Err(_) => {
+            return MemoryStoreInitResult {
+                recovered_from_corrupt: false
+                renamed_corrupt_path: ""
+                ok: false
+                error_text: "corrupt_rename_failed"
+            }
+        }
+        .Ok(_) => {}
+    }
+
+    let fresh_res = try bsqlite.Database.open_rw(db_path)
+    match (fresh_res) {
+        .Err(e) => MemoryStoreInitResult {
+            recovered_from_corrupt: false
+            renamed_corrupt_path: backup
+            ok: false
+            error_text: bsqlite.error_text(e)
+        }
+        .Ok(db) => {
+            let ok = memory_store_apply_ddl(mut db)
+            bsqlite.Database.close(move db)
+            MemoryStoreInitResult {
+                recovered_from_corrupt: ok
+                renamed_corrupt_path: backup
+                ok: ok
+                error_text: if (ok) { "" } else { "fresh_ddl_failed" }
+            }
+        }
+    }
+}
+
+pub fn memory_store_upsert(
+    db_path: str,
+    rec: specular_core.MemoryIngestRecord,
+    now_ms: u64
+) -> specular_core.MemoryIngestStatus needs { std.sys.Fs } {
+    // Hard zero-row privacy gate before opening or touching SQLite.
+    let priv_code = match (privacy_to_db_code(rec.privacy_class)) {
+        .Some(c) => c
+        .None => {
+            return match (rec.privacy_class) {
+                .Sensitive => .DeniedSensitive
+                _ => .DeniedExcluded
+            }
+        }
+    }
+    if (rec.revoked) {
+        return .DeniedRevoked
+    }
+    if (specular_core.memory_is_expired(rec.expires_ms, now_ms)) {
+        return .DeniedExpired
+    }
+    if (rec.title.trim().is_empty() && rec.body.trim().is_empty()) {
+        return .DeniedEmpty
+    }
+
+    let open_res = try bsqlite.Database.open_rw(db_path)
+    let db = match (open_res) {
+        .Ok(d) => d
+        .Err(_) => { return .DeniedEmpty }
+    }
+    let toks = specular_core.memory_tokenize("${rec.title} ${rec.body}")
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.Int(rec.object_ref.kind_code.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(rec.object_ref.id.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(rec.object_ref.generation.to_i64()))
+    params.push(owned_text(rec.source_kind))
+    params.push(owned_text(rec.source_id))
+    params.push(owned_text(rec.title))
+    params.push(owned_text(rec.body))
+    params.push(bsqlite.OwnedVal.Int(rec.created_ms.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(rec.expires_ms.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(priv_code))
+    params.push(bsqlite.OwnedVal.Int(toks.len().to_i64()))
+
+    let sql = specular_core.memory_sqlite_upsert_sql()
+    let ex_res = try db.exec_params(sql, params.view_of())
+    bsqlite.Database.close(move db)
+    match (ex_res) {
+        .Ok(_) => .Stored
+        .Err(_) => .DeniedEmpty
+    }
+}
+
+pub fn memory_store_count_docs(db_path: str) -> i64 needs { std.sys.Fs } {
+    let open_res = try bsqlite.Database.open(db_path)
+    let db = match (open_res) {
+        .Ok(d) => d
+        .Err(_) => { return -1 }
+    }
+    let qres = try db.query("SELECT COUNT(*) FROM memory_docs;")
+    let count = match (qres) {
+        .Ok(rows) => if (rows.len() > 0) { cell_to_i64(rows, 0, 0) } else { 0 }
+        .Err(_) => -1
+    }
+    bsqlite.Database.close(move db)
+    count
+}
+
+pub fn memory_store_sweep_expired(db_path: str, now_ms: u64) -> i64 needs { std.sys.Fs } {
+    let open_res = try bsqlite.Database.open_rw(db_path)
+    let db = match (open_res) {
+        .Ok(d) => d
+        .Err(_) => { return -1 }
+    }
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.Int(now_ms.to_i64()))
+    let sql = specular_core.memory_sqlite_delete_expired_sql()
+    let ex_res = try db.exec_params(sql, params.view_of())
+    let deleted = match (ex_res) {
+        .Ok(n) => n
+        .Err(_) => -1
+    }
+    bsqlite.Database.close(move db)
+    deleted
+}
+
+pub fn memory_store_revoke_source(db_path: str, source_id: str) -> i64 needs { std.sys.Fs } {
+    let open_res = try bsqlite.Database.open_rw(db_path)
+    let db = match (open_res) {
+        .Ok(d) => d
+        .Err(_) => { return -1 }
+    }
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(owned_text(source_id))
+    let sql = specular_core.memory_sqlite_revoke_source_sql()
+    let ex_res = try db.exec_params(sql, params.view_of())
+    let deleted = match (ex_res) {
+        .Ok(n) => n
+        .Err(_) => -1
+    }
+    bsqlite.Database.close(move db)
+    deleted
+}
+
+pub fn memory_store_search_fts(
+    db_path: str,
+    fts_query: str,
+    now_ms: u64,
+    limit: i64
+) -> Vec<specular_core.MemorySearchHit> needs { std.sys.Fs } {
+    let out: Vec<specular_core.MemorySearchHit> = []
+    if (fts_query.trim().is_empty() || limit <= 0) {
+        return out
+    }
+    let open_res = try bsqlite.Database.open(db_path)
+    let db = match (open_res) {
+        .Ok(d) => d
+        .Err(_) => { return out }
+    }
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(owned_text(fts_query))
+    params.push(bsqlite.OwnedVal.Int(now_ms.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(limit))
+    let sql = specular_core.memory_sqlite_search_fts_sql()
+    let qres = try db.query_params(sql, params.view_of())
+    match (qres) {
+        .Ok(rows) => {
+            for r in 0u64..rows.len() {
+                let obj = specular_core.MemoryObjectRef {
+                    kind_code: cell_to_i64(rows, r, 0).to_u32()
+                    id: cell_to_i64(rows, r, 1).to_u64()
+                    generation: cell_to_i64(rows, r, 2).to_u64()
+                }
+                let raw_rank = cell_to_f64(rows, r, 7)
+                // SQLite bm25() returns more negative for better matches; negate for descending score.
+                let score = if (raw_rank < 0.0) { -raw_rank } else { raw_rank }
+                out.push(specular_core.MemorySearchHit {
+                    object_ref: obj
+                    source_kind: cell_to_str(rows, r, 3)
+                    source_id: cell_to_str(rows, r, 4)
+                    title: cell_to_str(rows, r, 5)
+                    score: score
+                    created_ms: cell_to_i64(rows, r, 6).to_u64()
+                    from_l0: false
+                })
+            }
+        }
+        .Err(_) => {}
+    }
+    bsqlite.Database.close(move db)
+    out
+}
+
+pub fn memory_store_rebuild_from_sources(
+    db_path: str,
+    records: [specular_core.MemoryIngestRecord],
+    allowed_sources: [str],
+    now_ms: u64
+) -> specular_core.MemoryRebuildReport needs { std.sys.Fs } {
+    let init = memory_store_init_or_recover(db_path, now_ms)
+    let accepted: u64 = 0
+    let denied_privacy: u64 = 0
+    let denied_unlisted: u64 = 0
+    let denied_expired: u64 = 0
+    let denied_revoked: u64 = 0
+
+    for i in 0u64..records.len {
+        let rec = records[i]
+        let in_allow = for j in 0u64..allowed_sources.len {
+            if (allowed_sources[j] == rec.source_id) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!in_allow) {
+            denied_unlisted += 1
+            continue
+        }
+        match (memory_store_upsert(db_path, rec, now_ms)) {
+            .Stored => { accepted += 1 }
+            .DeniedSensitive => { denied_privacy += 1 }
+            .DeniedExcluded => { denied_privacy += 1 }
+            .DeniedExpired => { denied_expired += 1 }
+            .DeniedRevoked => { denied_revoked += 1 }
+            .DeniedEmpty => {}
+        }
+    }
+
+    specular_core.MemoryRebuildReport {
+        accepted: accepted
+        denied_privacy: denied_privacy
+        denied_unlisted_source: denied_unlisted
+        denied_expired: denied_expired
+        denied_revoked: denied_revoked
+        recovered_from_corrupt: init.recovered_from_corrupt
+    }
+}

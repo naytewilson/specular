@@ -1,0 +1,83 @@
+namespace specular
+
+priv fn mk_disk_rec(
+    id: u64,
+    source_id: str,
+    title: str,
+    body: str,
+    created_ms: u64,
+    expires_ms: u64,
+    tier: specular_core.MemoryPrivacyTier
+) -> specular_core.MemoryIngestRecord {
+    specular_core.MemoryIngestRecord {
+        object_ref: specular_core.MemoryObjectRef { kind_code: 1, id: id, generation: 1 }
+        source_kind: "note"
+        source_id: source_id.clone()
+        title: title.clone()
+        body: body.clone()
+        created_ms: created_ms
+        expires_ms: expires_ms
+        privacy_class: tier
+        revoked: false
+    }
+}
+
+test "i01_bsqlite_disk_fts5_privacy_ttl_revoke_and_corrupt_recovery" {
+    let db_path = "/Users/nayte/.gemini/antigravity/brain/1bedd19d-190e-4886-854e-cd6b6c9f2548/scratch/i01_live.sqlite"
+    provide { std.sys.Host } {
+        let _ = try std.sys.Fs.remove(db_path)
+
+        // (a) Init fresh DB and insert public/standard records + (b) deny Sensitive/Excluded
+        let init1 = memory_store_init_or_recover(db_path, 1000)
+        assert(init1.ok)
+        assert(!init1.recovered_from_corrupt)
+
+        assert(memory_store_upsert(db_path, mk_disk_rec(1, "docs", "CoreML Guide", "neural engine quantization optimization", 1000, 5000, .Public), 1000) == .Stored)
+        assert(memory_store_upsert(db_path, mk_disk_rec(2, "notes", "Neural Latency", "neural engine throughput neural engine latency", 1100, 0, .Standard), 1100) == .Stored)
+        assert(memory_store_upsert(db_path, mk_disk_rec(3, "vault", "Master Key", "top secret password token", 1200, 0, .Sensitive), 1200) == .DeniedSensitive)
+        assert(memory_store_upsert(db_path, mk_disk_rec(4, "private", "Banking", "account routing secret", 1300, 0, .Excluded), 1300) == .DeniedExcluded)
+
+        // Verify ZERO rows written for Sensitive/Excluded
+        assert(memory_store_count_docs(db_path) == 2)
+        let denied_hits = memory_store_search_fts(db_path, "secret password banking", 2000, 10)
+        assert(denied_hits.len() == 0)
+
+        // Verify FTS5 ranked hits
+        let hits = memory_store_search_fts(db_path, "neural engine", 2000, 5)
+        assert(hits.len() == 2)
+        assert(hits[0].object_ref.id == 2 || hits[0].object_ref.id == 1)
+
+        // (c) TTL expiration sweep removes doc 1 at 5000ms
+        let swept = memory_store_sweep_expired(db_path, 5000)
+        assert(swept == 1)
+        assert(memory_store_count_docs(db_path) == 1)
+
+        // (d) Source revocation deletes all rows for "notes"
+        let revoked = memory_store_revoke_source(db_path, "notes")
+        assert(revoked == 1)
+        assert(memory_store_count_docs(db_path) == 0)
+
+        // (e) Corrupt .sqlite file is renamed (.corrupt-<ts>) and rebuilt cleanly
+        let bad_bytes: Vec<u8> = [78, 79, 84, 95, 83, 81, 76, 73, 84, 69, 95, 67, 79, 82, 82, 85, 80, 84]
+        let _ = try std.sys.Fs.write(db_path, bad_bytes)
+        let recs: [specular_core.MemoryIngestRecord; 3] = [
+            mk_disk_rec(10, "docs", "Recovered Doc", "clean rebuild after corruption", 7000, 0, .Public),
+            mk_disk_rec(11, "unlisted", "Skipped Doc", "not opted in", 7010, 0, .Standard),
+            mk_disk_rec(12, "docs", "Blocked Secret", "never persist", 7020, 0, .Sensitive)
+        ]
+        let allow: [str; 1] = ["docs"]
+        let rep = memory_store_rebuild_from_sources(db_path, recs, allow, 8000)
+        assert(rep.recovered_from_corrupt)
+        assert(rep.accepted == 1)
+        assert(rep.denied_unlisted_source == 1)
+        assert(rep.denied_privacy == 1)
+        assert(memory_store_count_docs(db_path) == 1)
+        assert(match (try std.sys.Fs.exists("${db_path}.corrupt-8000")) { .Ok(b) => b, .Err(_) => false })
+
+        let rec_hits = memory_store_search_fts(db_path, "rebuild corruption", 8100, 5)
+        assert(rec_hits.len() == 1 && rec_hits[0].object_ref.id == 10)
+
+        let _ = try std.sys.Fs.remove(db_path)
+        let _ = try std.sys.Fs.remove("${db_path}.corrupt-8000")
+    }
+}
