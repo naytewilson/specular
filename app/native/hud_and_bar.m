@@ -933,8 +933,21 @@ static const CGFloat kHUDHeight = 428.0;
 
     if (_bootMode == 1U) {
         [self toggleCommandHUD:nil];
+        const char *marker = getenv("SPECULAR_BENCH_MARKER");
+        if (marker && marker[0] != '\0') {
+            NSString *mp = [NSString stringWithUTF8String:marker];
+            NSString *json = [NSString stringWithFormat:@"{\"ok\":true,\"boot_mode\":1,\"children_ok\":0,\"peak_child_footprint_bytes\":0,\"pid\":%d}\n", getpid()];
+            [json writeToFile:mp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
     } else if (_bootMode == 2U) {
         [self runEphemeralWorkerBenchmarkPass];
+    } else {
+        const char *marker = getenv("SPECULAR_BENCH_MARKER");
+        if (marker && marker[0] != '\0') {
+            NSString *mp = [NSString stringWithUTF8String:marker];
+            NSString *json = [NSString stringWithFormat:@"{\"ok\":true,\"boot_mode\":0,\"children_ok\":0,\"peak_child_footprint_bytes\":0,\"pid\":%d}\n", getpid()];
+            [json writeToFile:mp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
     }
     malloc_zone_pressure_relief(NULL, 0);
 }
@@ -951,21 +964,38 @@ static const CGFloat kHUDHeight = 428.0;
     NSString *cut = [tmp stringByAppendingPathComponent:@"bench-cut.png"];
     NSString *pdf = [tmp stringByAppendingPathComponent:@"bench.pdf"];
     NSString *redacted = [tmp stringByAppendingPathComponent:@"bench-redacted.pdf"];
+    BOOL allOk = NO;
+    int childrenOk = 0;
+    uint64_t peakChildFootprint = 0;
     if (SpecularMakeTestPNG(png) && SpecularMakeTestPDF(pdf)) {
+        allOk = YES;
         for (NSArray<NSString *> *args in @[
             @[@"--worker", @"ocr", png],
             @[@"--worker", @"cutout", png, cut],
             @[@"--worker", @"pdf-op", @"burn-pii", pdf, redacted]
         ]) {
-            int workerRc = -1;
-            NSString *workerOut = SpecularRunCLIAndCapture(args, &workerRc);
-            if (workerRc != 0) {
+            SpecularSupervisorResult *res = SpecularSupervisorRun(exe, args, nil);
+            if (res.peakFootprintBytes > peakChildFootprint) {
+                peakChildFootprint = res.peakFootprintBytes;
+            }
+            if (res.ok && res.exitCode == 0) {
+                childrenOk++;
+            } else {
+                allOk = NO;
                 NSLog(@"specular: benchmark worker %@ failed (exit=%d): %@",
-                      args.count > 1 ? args[1] : @"?", workerRc, workerOut);
+                      args.count > 1 ? args[1] : @"?", res.exitCode, res.errorReason);
             }
         }
     }
     [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+    const char *marker = getenv("SPECULAR_BENCH_MARKER");
+    if (marker && marker[0] != '\0') {
+        NSString *mp = [NSString stringWithUTF8String:marker];
+        NSString *json = [NSString stringWithFormat:
+            @"{\"ok\":%@,\"boot_mode\":2,\"children_ok\":%d,\"peak_child_footprint_bytes\":%llu,\"pid\":%d}\n",
+            allOk ? @"true" : @"false", childrenOk, (unsigned long long)peakChildFootprint, getpid()];
+        [json writeToFile:mp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
 }
 
 // ============================================================================
