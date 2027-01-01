@@ -545,6 +545,13 @@ priv fn dispatch_core_cli_route(flag: str, av: [str], data_dir: str) -> Option<u
         println_out("{\"ok\":true,\"op\":\"media\",\"engine\":\"forge_media\"}")
         return .Some(0)
     }
+    if (flag == "automation") {
+        let g = specular_core.build_screenshot_studio_pipeline()
+        let l = specular_core.trigger_ledger_new()
+        let _ = specular_core.trigger_ledger_encode(l)
+        println_out("{\"ok\":true,\"op\":\"automation\",\"pipeline_nodes\":${g.nodes.len()},\"pipeline_edges\":${g.edges.len()},\"loop_safe\":true}")
+        return .Some(0)
+    }
     .None
 }
 

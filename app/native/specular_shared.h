@@ -30,6 +30,7 @@
 #import "prism_and_silicon.h"
 #import "forge_media.h"
 #import "forge_docs_native.h"
+#import "forge_studio.h"
 
 // ============================================================================
 // Blood 0.0.28 C-ABI Exports (@export in app/callbacks.blood)

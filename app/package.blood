@@ -1,6 +1,6 @@
 Package {
     name: "specular"
-    version: "2.0.0"
+    version: "3.0.0"
     entry: "specular.main"
     deps: [
         Dep { name: "specular_core" }
@@ -26,6 +26,7 @@ Package {
                 "native/prism_and_silicon.m"
                 "native/forge_media.m"
                 "native/forge_docs_native.m"
+                "native/forge_studio.m"
             ]
             c_flags: ["-fobjc-arc"]
             frameworks: [

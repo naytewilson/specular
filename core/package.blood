@@ -1,5 +1,5 @@
 Package {
     name: "specular_core"
-    version: "2.0.0"
+    version: "3.0.0"
     deps: [Dep { name: "yaml", source: .Blood }, Dep { name: "zip", source: .Blood }]
 }
