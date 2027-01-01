@@ -3215,6 +3215,10 @@ NSString *SpecularCollisionSafeOutputPath(NSString *dir, NSString *stem, NSStrin
     return [baseDir stringByAppendingPathComponent:safeName];
 }
 
+extern NSString *SpecularMediaDispatchWorkerJSON(NSString *subOp, NSString *argsJson, BOOL *okOut);
+extern NSString *SpecularDocsDispatchWorkerJSON(NSString *subOp, NSString *argsJson, BOOL *okOut);
+extern NSString *SpecularExtDispatchWorkerJSON(NSString *subOp, NSString *argsJson, BOOL *okOut);
+
 int64_t specular_host_run_worker(
     const uint8_t *op_ptr,
     size_t op_len,
@@ -3300,6 +3304,18 @@ int64_t specular_host_run_worker(
                 [hex appendFormat:@"%02x", dig[i]];
             }
             return SpecularEmitJson([NSString stringWithFormat:@"{\"ok\":true,\"sha256\":\"%@\"}", hex], YES, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"media-op"]) {
+            BOOL ok = NO;
+            return SpecularEmitJson(SpecularMediaDispatchWorkerJSON(a1, a2, &ok), ok, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"docs-op"]) {
+            BOOL ok = NO;
+            return SpecularEmitJson(SpecularDocsDispatchWorkerJSON(a1, a2, &ok), ok, out_ptr, out_cap);
+        }
+        if ([op isEqualToString:@"ext-op"]) {
+            BOOL ok = NO;
+            return SpecularEmitJson(SpecularExtDispatchWorkerJSON(a1, a2, &ok), ok, out_ptr, out_cap);
         }
         return SpecularEmitJson(@"{\"ok\":false,\"error\":\"unknown_worker\"}", NO, out_ptr, out_cap);
     }
