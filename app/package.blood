@@ -4,6 +4,7 @@ Package {
     entry: "specular.main"
     deps: [
         Dep { name: "specular_core" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
     ffi: Ffi {
         symbols: [
